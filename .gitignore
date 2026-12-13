@@ -5,6 +5,8 @@
 .env.*
 *.env
 .proxy.env
+.vless*
+*.uri
 .vault_key
 .bridge_secret
 secrets/

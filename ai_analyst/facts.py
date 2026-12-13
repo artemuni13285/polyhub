@@ -1,0 +1,652 @@
+"""Strictly Read-Only Python fact aggregator for PolyHub AI Analyst.
+
+ALL financial math (equity, realized/unrealized PnL, 24h/7d/all-time windows, city/horizon
+calibration, whale slippage/winrate, filter funnels) is computed strictly in Python so the LLM
+never invents or estimates numbers.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+MIN_SAMPLE_SIZE = 15
+
+
+def _sf(val: Any, default: float = 0.0) -> float:
+    if val is None:
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _si(val: Any, default: int = 0) -> int:
+    if val is None:
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _r2(val: float) -> float:
+    return round(float(val), 2)
+
+
+def _r4(val: float) -> float:
+    return round(float(val), 4)
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if len(s) == 10 and s[4] == "-" and s[7] == "-":
+        s = f"{s}T23:59:59+00:00"
+    elif s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    elif " " in s and "T" not in s:
+        s = s.replace(" ", "T", 1)
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _open_sqlite_ro(db_path: str) -> sqlite3.Connection | None:
+    if not db_path or not os.path.exists(db_path):
+        return None
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 3000;")
+    conn.execute("PRAGMA query_only = ON;")
+    return conn
+
+
+def _get_tables(conn: sqlite3.Connection) -> set[str]:
+    return {str(r["name"]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+
+
+def _enrich_db_extras(db_paths: dict[str, str]) -> dict[str, Any]:
+    """Read granular analytics directly from :ro SQLite DBs (slippage, weather calibration, skips, feeds)."""
+    extras: dict[str, Any] = {
+        "copy_whale_slippage": {},
+        "weather_city_stats": [],
+        "weather_horizon_stats": [],
+        "weather_calibration": {},
+        "crypto_skips": {},
+        "crypto_feed": {},
+        "sport_skips": {},
+        "sport_feed": {},
+        "buys_by_window": {"24h": 0, "7d": 0, "all": 0},
+    }
+    now_utc = datetime.now(timezone.utc)
+    cut_24h = now_utc - timedelta(hours=24)
+    cut_7d = now_utc - timedelta(days=7)
+
+    # 1. poly_copy: whale slippage + BUY counts
+    copy_conn = _open_sqlite_ro(db_paths.get("poly_copy", ""))
+    if copy_conn is not None:
+        try:
+            tbls = _get_tables(copy_conn)
+            labels: dict[str, str] = {}
+            if "tracked_wallets" in tbls:
+                for r in copy_conn.execute("SELECT LOWER(address) AS a, label FROM tracked_wallets").fetchall():
+                    labels[str(r["a"])] = str(r["label"] or r["a"][:10])
+            if "trades_log" in tbls:
+                for r in copy_conn.execute(
+                    """
+                    SELECT LOWER(COALESCE(source_wallet, '')) AS w,
+                           COUNT(*) AS buys,
+                           AVG(COALESCE(slippage_pct, 0.0)) AS avg_slip,
+                           MAX(COALESCE(slippage_pct, 0.0)) AS max_slip
+                      FROM trades_log
+                     WHERE action = 'BUY' AND source_wallet IS NOT NULL AND source_wallet != ''
+                     GROUP BY LOWER(source_wallet)
+                    """
+                ).fetchall():
+                    wa = str(r["w"])
+                    extras["copy_whale_slippage"][wa] = {
+                        "label": labels.get(wa, wa[:10]),
+                        "buys": _si(r["buys"]),
+                        "avg_slippage_pct": _r2(_sf(r["avg_slip"])),
+                        "max_slippage_pct": _r2(_sf(r["max_slip"])),
+                    }
+                for r in copy_conn.execute("SELECT timestamp FROM trades_log WHERE action = 'BUY'").fetchall():
+                    dt = _parse_iso_utc(r["timestamp"])
+                    extras["buys_by_window"]["all"] += 1
+                    if dt and dt >= cut_7d:
+                        extras["buys_by_window"]["7d"] += 1
+                    if dt and dt >= cut_24h:
+                        extras["buys_by_window"]["24h"] += 1
+        except Exception:
+            pass
+        finally:
+            copy_conn.close()
+
+    # 2. poly_weather: city & horizon calibration (model_prob vs actual winrate)
+    w_conn = _open_sqlite_ro(db_paths.get("poly_weather", ""))
+    if w_conn is not None:
+        try:
+            tbls = _get_tables(w_conn)
+            if "trades_log" in tbls:
+                for r in w_conn.execute("SELECT timestamp FROM trades_log WHERE action = 'BUY'").fetchall():
+                    dt = _parse_iso_utc(r["timestamp"])
+                    extras["buys_by_window"]["all"] += 1
+                    if dt and dt >= cut_7d:
+                        extras["buys_by_window"]["7d"] += 1
+                    if dt and dt >= cut_24h:
+                        extras["buys_by_window"]["24h"] += 1
+            if "positions" in tbls:
+                pnl_by_token: dict[str, float] = defaultdict(float)
+                if "trades_log" in tbls:
+                    for tr in w_conn.execute(
+                        "SELECT token_id, COALESCE(pnl_usd, 0.0) AS p FROM trades_log WHERE action IN ('RESOLVE','SELL','TAKE_PROFIT')"
+                    ).fetchall():
+                        pnl_by_token[str(tr["token_id"] or "")] += _sf(tr["p"])
+
+                city_agg: dict[str, dict[str, Any]] = {}
+                hor_agg: dict[int, dict[str, Any]] = {}
+                all_probs: list[float] = []
+                all_wins = 0
+                all_closed = 0
+
+                for r in w_conn.execute(
+                    "SELECT city, horizon_days, model_prob, cost_usd, status, token_id FROM positions"
+                ).fetchall():
+                    city = str(r["city"] or "Unknown").strip()
+                    h = _si(r["horizon_days"], 0)
+                    mp = _sf(r["model_prob"], 0.0)
+                    st = str(r["status"] or "").upper()
+                    tid = str(r["token_id"] or "")
+
+                    ca = city_agg.setdefault(
+                        city,
+                        {"city": city, "open": 0, "closed": 0, "wins": 0, "losses": 0, "realized_pnl_usd": 0.0, "_probs": []},
+                    )
+                    ha = hor_agg.setdefault(
+                        h,
+                        {"horizon": f"+{h}d", "open": 0, "closed": 0, "wins": 0, "losses": 0, "realized_pnl_usd": 0.0, "_probs": []},
+                    )
+                    if st == "OPEN":
+                        ca["open"] += 1
+                        ha["open"] += 1
+                    else:
+                        pnl = pnl_by_token.get(tid, 0.0)
+                        is_win = pnl > 0.005
+                        ca["closed"] += 1
+                        ha["closed"] += 1
+                        ca["realized_pnl_usd"] += pnl
+                        ha["realized_pnl_usd"] += pnl
+                        if is_win:
+                            ca["wins"] += 1
+                            ha["wins"] += 1
+                            all_wins += 1
+                        elif pnl < -0.005:
+                            ca["losses"] += 1
+                            ha["losses"] += 1
+                        all_closed += 1
+                        if 0.0 < mp <= 1.0:
+                            ca["_probs"].append(mp)
+                            ha["_probs"].append(mp)
+                            all_probs.append(mp)
+
+                def _finalize(d: dict[str, Any]) -> dict[str, Any]:
+                    probs = d.pop("_probs")
+                    cl = d["closed"]
+                    d["realized_pnl_usd"] = _r2(d["realized_pnl_usd"])
+                    d["winrate_pct"] = _r2((d["wins"] / cl) * 100.0) if cl > 0 else None
+                    d["avg_model_prob_pct"] = _r2((sum(probs) / len(probs)) * 100.0) if probs else None
+                    if d["winrate_pct"] is not None and d["avg_model_prob_pct"] is not None:
+                        d["calibration_gap_pct"] = _r2(d["winrate_pct"] - d["avg_model_prob_pct"])
+                    else:
+                        d["calibration_gap_pct"] = None
+                    d["sample_sufficient"] = cl >= MIN_SAMPLE_SIZE
+                    return d
+
+                extras["weather_city_stats"] = sorted(
+                    [_finalize(v) for v in city_agg.values()],
+                    key=lambda x: (x["realized_pnl_usd"], -x["closed"]),
+                )
+                extras["weather_horizon_stats"] = [
+                    _finalize(hor_agg[k]) for k in sorted(hor_agg.keys())
+                ]
+                extras["weather_calibration"] = {
+                    "closed_trades": all_closed,
+                    "wins": all_wins,
+                    "actual_winrate_pct": _r2((all_wins / all_closed) * 100.0) if all_closed > 0 else None,
+                    "avg_model_prob_pct": _r2((sum(all_probs) / len(all_probs)) * 100.0) if all_probs else None,
+                    "sample_sufficient": all_closed >= MIN_SAMPLE_SIZE,
+                }
+        except Exception:
+            pass
+        finally:
+            w_conn.close()
+
+    # 3. poly_crypto & poly_sport: skip funnels & feed status
+    for bot_key, skip_key, feed_key in (
+        ("poly_crypto", "crypto_skips", "crypto_feed"),
+        ("poly_sport", "sport_skips", "sport_feed"),
+    ):
+        conn = _open_sqlite_ro(db_paths.get(bot_key, ""))
+        if conn is None:
+            continue
+        try:
+            tbls = _get_tables(conn)
+            if "trades_log" in tbls:
+                skips: dict[str, int] = {}
+                for r in conn.execute(
+                    "SELECT action, COUNT(*) AS cnt FROM trades_log WHERE action LIKE 'SKIP_%' GROUP BY action ORDER BY cnt DESC LIMIT 12"
+                ).fetchall():
+                    skips[str(r["action"])] = _si(r["cnt"])
+                extras[skip_key] = skips
+                for r in conn.execute("SELECT timestamp FROM trades_log WHERE action = 'BUY'").fetchall():
+                    dt = _parse_iso_utc(r["timestamp"])
+                    extras["buys_by_window"]["all"] += 1
+                    if dt and dt >= cut_7d:
+                        extras["buys_by_window"]["7d"] += 1
+                    if dt and dt >= cut_24h:
+                        extras["buys_by_window"]["24h"] += 1
+            if "bot_meta" in tbls:
+                meta = {
+                    str(r["meta_key"]): str(r["meta_value"])
+                    for r in conn.execute("SELECT meta_key, meta_value FROM bot_meta").fetchall()
+                }
+                if "last_scan_summary_json" in meta:
+                    try:
+                        extras[feed_key] = json.loads(meta["last_scan_summary_json"])
+                    except Exception:
+                        pass
+                elif "last_scan_at" in meta:
+                    extras[feed_key] = {"last_scan_at": meta["last_scan_at"]}
+        except Exception:
+            pass
+        finally:
+            conn.close()
+
+    return extras
+
+
+def _window_stats(closed_items: list[dict[str, Any]], now_utc: datetime, hours: float | None) -> dict[str, Any]:
+    cutoff = (now_utc - timedelta(hours=hours)) if hours is not None else None
+    count = 0
+    wins = 0
+    losses = 0
+    pnl = 0.0
+    turnover = 0.0
+    for item in closed_items:
+        dt = _parse_iso_utc(item.get("closed_at"))
+        if cutoff is not None and (dt is None or dt < cutoff):
+            continue
+        p = _sf(item.get("realized_pnl_usd"))
+        c = _sf(item.get("entry_cost_usd") or item.get("cost_usd"))
+        count += 1
+        pnl += p
+        turnover += c
+        if p > 0.005:
+            wins += 1
+        elif p < -0.005:
+            losses += 1
+    return {
+        "closed_trades": count,
+        "wins": wins,
+        "losses": losses,
+        "winrate_pct": _r2((wins / count) * 100.0) if count > 0 else None,
+        "realized_pnl_usd": _r2(pnl),
+        "closed_turnover_usd": _r2(turnover),
+        "roi_on_turnover_pct": _r2((pnl / turnover) * 100.0) if turnover > 0 else None,
+    }
+
+
+def build_facts_from_snapshot(
+    snapshot: dict[str, Any],
+    *,
+    db_paths: dict[str, str] | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Build exact, LLM-ready read-only facts JSON from a hub_collector.py snapshot."""
+    now = now_utc or datetime.now(timezone.utc)
+    bots = [b for b in (snapshot.get("bots") or []) if isinstance(b, dict)]
+    summary = snapshot.get("summary") or {}
+
+    resolved_dbs: dict[str, str] = dict(db_paths or {})
+    for b in bots:
+        bid = str(b.get("id") or "")
+        if bid and bid not in resolved_dbs and b.get("db_path"):
+            resolved_dbs[bid] = str(b["db_path"])
+    extras = _enrich_db_extras(resolved_dbs)
+
+    all_closed: list[dict[str, Any]] = []
+    all_open: list[dict[str, Any]] = []
+    strategies_summary: list[dict[str, Any]] = []
+
+    copy_whales: list[dict[str, Any]] = []
+    crypto_detail: dict[str, Any] = {}
+    sport_detail: dict[str, Any] = {}
+    weather_detail: dict[str, Any] = {}
+
+    for b in bots:
+        bid = str(b.get("id") or "")
+        bname = str(b.get("name") or bid)
+        m = b.get("metrics") or {}
+        st = b.get("state") or {}
+        det = b.get("details") or {}
+
+        b_closed_raw = b.get("closed_positions") or []
+        b_open_raw = b.get("open_positions") or []
+
+        b_closed_norm: list[dict[str, Any]] = []
+        for c in b_closed_raw:
+            entry_cost = _sf(c.get("entry_cost_usd") or c.get("cost_usd"))
+            realized = _sf(c.get("realized_pnl_usd"))
+            payout = _sf(c.get("payout_usd"), entry_cost + realized)
+            item = {
+                "bot_id": bid,
+                "bot_name": bname,
+                "market": str(c.get("market_label") or c.get("market_question") or c.get("question") or "-")[:90],
+                "outcome": str(c.get("outcome") or c.get("side") or ""),
+                "entry_cost_usd": _r2(entry_cost),
+                "payout_usd": _r2(payout),
+                "realized_pnl_usd": _r2(realized),
+                "roi_pct": _r2((realized / entry_cost) * 100.0) if entry_cost > 0 else None,
+                "status": str(c.get("close_status") or c.get("status") or "CLOSED"),
+                "closed_at": c.get("closed_at") or "",
+                "city": c.get("city") or None,
+                "horizon_days": c.get("horizon_days"),
+                "whale": c.get("source_wallet_label") or None,
+                "sport": c.get("sport") or None,
+                "asset": c.get("asset") or None,
+            }
+            b_closed_norm.append(item)
+            all_closed.append(item)
+
+        for op in b_open_raw:
+            cost = _sf(op.get("cost_usd"))
+            mtm_val = _sf(op.get("mtm_value_usd"), cost)
+            unreal = _sf(op.get("unrealized_pnl_usd"), mtm_val - cost)
+            all_open.append(
+                {
+                    "bot_id": bid,
+                    "bot_name": bname,
+                    "market": str(op.get("market_label") or op.get("market_question") or op.get("question") or "-")[:90],
+                    "outcome": str(op.get("outcome") or op.get("side") or ""),
+                    "cost_usd": _r2(cost),
+                    "mtm_value_usd": _r2(mtm_val),
+                    "unrealized_pnl_usd": _r2(unreal),
+                    "unrealized_pnl_pct": _r2((unreal / cost) * 100.0) if cost > 0 else 0.0,
+                    "city": op.get("city") or None,
+                    "whale": op.get("source_wallet_label") or None,
+                    "sport": op.get("sport") or None,
+                    "asset": op.get("asset") or None,
+                }
+            )
+
+        w_all = _window_stats(b_closed_norm, now, None)
+        w_24h = _window_stats(b_closed_norm, now, 24.0)
+        w_7d = _window_stats(b_closed_norm, now, 168.0)
+
+        init_bal = _sf(m.get("initial_balance_usd"), 2000.0)
+        realized_pnl = _sf(m.get("realized_pnl_usd"))
+        unreal_pnl = _sf(m.get("unrealized_pnl_usd"))
+        mtm_eq = _sf(m.get("mtm_equity_usd"), init_bal + realized_pnl + unreal_pnl)
+
+        strategies_summary.append(
+            {
+                "id": bid,
+                "name": bname,
+                "is_active": bool(st.get("is_active", False)),
+                "pause_reason": st.get("pause_reason"),
+                "initial_deposit_usd": _r2(init_bal),
+                "current_mtm_equity_usd": _r2(mtm_eq),
+                "cash_usd": _r2(_sf(m.get("cash_usd"))),
+                "open_cost_usd": _r2(_sf(m.get("open_cost_usd"))),
+                "open_mtm_value_usd": _r2(_sf(m.get("open_mtm_value_usd"))),
+                "realized_pnl_usd": _r2(realized_pnl),
+                "unrealized_pnl_usd": _r2(unreal_pnl),
+                "total_pnl_usd": _r2(realized_pnl + unreal_pnl),
+                "total_pnl_pct": _r2(((realized_pnl + unreal_pnl) / init_bal) * 100.0) if init_bal > 0 else 0.0,
+                "open_positions_count": _si(m.get("open_positions_count")),
+                "closed_positions_count": w_all["closed_trades"],
+                "winrate_pct": w_all["winrate_pct"],
+                "sample_sufficient": w_all["closed_trades"] >= MIN_SAMPLE_SIZE,
+                "pnl_24h_closed_usd": w_24h["realized_pnl_usd"],
+                "closed_24h_count": w_24h["closed_trades"],
+                "pnl_7d_closed_usd": w_7d["realized_pnl_usd"],
+                "closed_7d_count": w_7d["closed_trades"],
+            }
+        )
+
+        if bid == "poly_copy":
+            slip_map = extras["copy_whale_slippage"]
+            for w in det.get("wallets") or []:
+                addr = str(w.get("address") or w.get("wallet") or "").lower()
+                cl = _si(w.get("closed_count") or w.get("closed_trades") or (w.get("wins", 0) + w.get("losses", 0)))
+                wins = _si(w.get("wins"))
+                losses = _si(w.get("losses"))
+                if cl == 0 and (wins + losses) > 0:
+                    cl = wins + losses
+                sl = slip_map.get(addr, {})
+                copy_whales.append(
+                    {
+                        "label": str(w.get("label") or sl.get("label") or addr[:10]),
+                        "is_active": bool(w.get("is_active", True)),
+                        "closed_trades": cl,
+                        "open_positions": _si(w.get("open_positions_count")),
+                        "wins": wins,
+                        "losses": losses,
+                        "winrate_pct": _r2((wins / cl) * 100.0) if cl > 0 else None,
+                        "realized_pnl_usd": _r2(_sf(w.get("realized_pnl_usd"))),
+                        "unrealized_pnl_usd": _r2(_sf(w.get("unrealized_pnl_usd"))),
+                        "total_pnl_usd": _r2(_sf(w.get("realized_pnl_usd")) + _sf(w.get("unrealized_pnl_usd"))),
+                        "avg_slippage_pct": sl.get("avg_slippage_pct"),
+                        "sample_sufficient": cl >= MIN_SAMPLE_SIZE,
+                    }
+                )
+            copy_whales.sort(key=lambda x: x["total_pnl_usd"], reverse=True)
+
+        elif bid == "poly_weather":
+            weather_detail = {
+                "calibration": extras["weather_calibration"],
+                "by_horizon": extras["weather_horizon_stats"],
+                "by_city": extras["weather_city_stats"],
+            }
+
+        elif bid == "poly_crypto":
+            skips = extras["crypto_skips"] or {
+                str(s.get("action")): _si(s.get("count"))
+                for s in (det.get("skip_summary") or [])
+                if isinstance(s, dict)
+            }
+            crypto_detail = {
+                "open_positions_count": _si(m.get("open_positions_count")),
+                "closed_positions_count": w_all["closed_trades"],
+                "feed_status": extras["crypto_feed"] or {"last_scan_at": det.get("last_scan_at")},
+                "skip_funnel": skips,
+            }
+
+        elif bid == "poly_sport":
+            skips = extras["sport_skips"] or {
+                str(s.get("action")): _si(s.get("count"))
+                for s in (det.get("skip_summary") or [])
+                if isinstance(s, dict)
+            }
+            feed = extras["sport_feed"] or det.get("last_scan_summary") or {}
+            sport_detail = {
+                "open_positions_count": _si(m.get("open_positions_count")),
+                "closed_positions_count": w_all["closed_trades"],
+                "feed_status": {
+                    "mode": feed.get("mode"),
+                    "provider_used": feed.get("provider_used"),
+                    "provider_status": feed.get("provider_status"),
+                    "sharp_events_count": feed.get("sharp_events_count"),
+                    "poly_matches_parsed": feed.get("poly_matches_parsed"),
+                    "matched_events_count": feed.get("matched_events_count"),
+                    "scanned_at": feed.get("scanned_at"),
+                },
+                "skip_funnel": skips or (feed.get("skip_counts") or {}),
+            }
+
+    init_total = _sf(summary.get("initial_balance_usd"), sum(s["initial_deposit_usd"] for s in strategies_summary))
+    realized_total = _sf(summary.get("realized_pnl_usd"), sum(s["realized_pnl_usd"] for s in strategies_summary))
+    unreal_total = _sf(summary.get("unrealized_pnl_usd"), sum(s["unrealized_pnl_usd"] for s in strategies_summary))
+    mtm_total = _r2(init_total + realized_total + unreal_total)
+    total_pnl = _r2(realized_total + unreal_total)
+    cash_total = _sf(summary.get("cash_usd"), sum(s["cash_usd"] for s in strategies_summary))
+    open_cost_total = _sf(summary.get("open_cost_usd"), sum(s["open_cost_usd"] for s in strategies_summary))
+    open_mtm_total = _sf(summary.get("open_mtm_value_usd"), open_cost_total + unreal_total)
+
+    all_closed_sorted = sorted(all_closed, key=lambda x: str(x.get("closed_at") or ""), reverse=True)
+    open_by_pnl = sorted(all_open, key=lambda x: x["unrealized_pnl_usd"])
+    worst_open = open_by_pnl[:5]
+    best_open = list(reversed(open_by_pnl[-5:]))
+    seen_open_keys: set[tuple[str, str, str]] = set()
+    top_10_open: list[dict[str, Any]] = []
+    for item in best_open + worst_open:
+        k = (item["bot_id"], item["market"], item["outcome"])
+        if k not in seen_open_keys:
+            seen_open_keys.add(k)
+            top_10_open.append(item)
+
+    geo = (snapshot.get("system") or {}).get("geoblock") or {}
+
+    return {
+        "generated_at_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "min_sample_size_rule": MIN_SAMPLE_SIZE,
+        "portfolio": {
+            "mode": "PAPER_SIMULATION",
+            "initial_deposit_usd": _r2(init_total),
+            "current_mtm_equity_usd": mtm_total,
+            "realized_balance_excl_open_usd": _r2(init_total + realized_total),
+            "cash_usd": _r2(cash_total),
+            "open_cost_usd": _r2(open_cost_total),
+            "open_mtm_value_usd": _r2(open_mtm_total),
+            "realized_pnl_usd": _r2(realized_total),
+            "realized_pnl_pct": _r2((realized_total / init_total) * 100.0) if init_total > 0 else 0.0,
+            "unrealized_pnl_usd": _r2(unreal_total),
+            "total_pnl_usd": total_pnl,
+            "total_pnl_pct": _r2((total_pnl / init_total) * 100.0) if init_total > 0 else 0.0,
+            "open_positions_count": len(all_open),
+            "closed_positions_count": len(all_closed),
+            "active_strategies": sum(1 for s in strategies_summary if s["is_active"]),
+            "total_strategies": len(strategies_summary),
+        },
+        "windows": {
+            "24h": {**_window_stats(all_closed, now, 24.0), "buys": extras["buys_by_window"]["24h"]},
+            "7d": {**_window_stats(all_closed, now, 168.0), "buys": extras["buys_by_window"]["7d"]},
+            "all_time": {**_window_stats(all_closed, now, None), "buys": extras["buys_by_window"]["all"]},
+        },
+        "geoblock_preflight": {
+            "blocked": geo.get("blocked"),
+            "country": geo.get("country"),
+            "via_proxy": geo.get("via_proxy"),
+        },
+        "strategies": strategies_summary,
+        "weather_analytics": weather_detail,
+        "copy_whales": {
+            "top_5": copy_whales[:5],
+            "bottom_5": list(reversed(copy_whales[-5:])) if len(copy_whales) > 5 else [],
+            "total_tracked": len(copy_whales),
+        },
+        "crypto_analytics": crypto_detail,
+        "sport_analytics": sport_detail,
+        "recent_25_closed": all_closed_sorted[:25],
+        "top_10_open_movers": top_10_open[:10],
+    }
+
+
+def build_facts_from_sqlite(
+    portfolio: Any,
+    db_paths: dict[str, str],
+    *,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Adapter for poly_tg_hub PortfolioSnapshot -> canonical facts dict (same schema as Web)."""
+    bots_list: list[dict[str, Any]] = []
+    for b in portfolio.bots:
+        bid = b.target.id
+        open_list = [
+            {
+                "market_label": p.market_label,
+                "outcome": p.outcome,
+                "cost_usd": p.cost_usd,
+                "mtm_value_usd": p.mtm_value_usd,
+                "unrealized_pnl_usd": p.unrealized_pnl_usd,
+                "city": p.city,
+                "source_wallet_label": p.source_wallet_label,
+                "sport": p.sport,
+                "asset": p.asset,
+            }
+            for p in b.open_positions
+        ]
+        closed_list = [
+            {
+                "market_label": p.market_label,
+                "outcome": p.outcome,
+                "entry_cost_usd": p.entry_cost_usd or p.cost_usd,
+                "cost_usd": p.cost_usd,
+                "payout_usd": p.payout_usd,
+                "realized_pnl_usd": p.realized_pnl_usd,
+                "close_status": p.close_status,
+                "closed_at": p.closed_at,
+                "city": p.city,
+                "source_wallet_label": p.source_wallet_label,
+                "sport": p.sport,
+                "asset": p.asset,
+            }
+            for p in b.closed_positions
+        ]
+        details: dict[str, Any] = {}
+        if bid == "poly_copy":
+            details["wallets"] = b.top_whales
+        elif bid == "poly_sport":
+            details["last_scan_summary"] = b.sport_summary
+        bots_list.append(
+            {
+                "id": bid,
+                "name": b.target.name,
+                "db_path": db_paths.get(bid, b.target.db_path),
+                "state": {"is_active": b.is_active, "pause_reason": b.pause_reason},
+                "metrics": {
+                    "initial_balance_usd": b.initial_balance_usd,
+                    "cash_usd": b.cash_usd,
+                    "open_cost_usd": b.open_cost_usd,
+                    "open_mtm_value_usd": b.open_mtm_value_usd,
+                    "realized_pnl_usd": b.realized_pnl_usd,
+                    "unrealized_pnl_usd": b.unrealized_pnl_usd,
+                    "mtm_equity_usd": b.mtm_equity_usd,
+                    "open_positions_count": len(b.open_positions),
+                },
+                "open_positions": open_list,
+                "closed_positions": closed_list,
+                "details": details,
+            }
+        )
+
+    pseudo_snapshot = {
+        "summary": {
+            "initial_balance_usd": portfolio.initial_deposit_usd,
+            "cash_usd": portfolio.cash_usd,
+            "open_cost_usd": portfolio.open_cost_usd,
+            "open_mtm_value_usd": portfolio.open_cost_usd + portfolio.unrealized_pnl_usd,
+            "realized_pnl_usd": portfolio.realized_pnl_usd,
+            "unrealized_pnl_usd": portfolio.unrealized_pnl_usd,
+        },
+        "bots": bots_list,
+        "system": {},
+    }
+    return build_facts_from_snapshot(pseudo_snapshot, db_paths=db_paths, now_utc=now_utc)
+
+
+def render_facts_json(facts: dict[str, Any]) -> str:
+    return json.dumps(facts, ensure_ascii=False, separators=(",", ":"))

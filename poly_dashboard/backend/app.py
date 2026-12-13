@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from .assistant import AssistantService
 from .auth import AuthStore, LoginRateLimiter, SESSION_COOKIE_NAME, SESSION_TTL_DAYS, env_flag
 from .bot_settings import BotSettingsManager
 from .registry import BASE_DIR, BotRegistry
@@ -81,6 +82,10 @@ class BotSettingsUpdateRequest(BaseModel):
     values: dict[str, Any]
     restart_container: bool = False
 
+
+class AssistantChatRequest(BaseModel):
+    message: str
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -95,6 +100,7 @@ def create_app(
     auth_store: AuthStore | None = None,
     wallet_store: WalletStore | None = None,
     bot_settings_mgr: BotSettingsManager | None = None,
+    assistant_service: AssistantService | None = None,
     enable_background_refresh: bool = True,
     prod_mode: bool | None = None,
     disable_registration: bool | None = None,
@@ -203,6 +209,7 @@ def create_app(
         db_path=auth.db_path,
         ssh_runner=mgr._ssh_runner,
     )
+    assistant = assistant_service or AssistantService(db_path=auth.db_path)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -213,6 +220,7 @@ def create_app(
         finally:
             if enable_background_refresh:
                 await mgr.stop()
+            await assistant.aclose()
 
     app = FastAPI(
         title="PolyHub — Центр управления ботами",
@@ -671,6 +679,33 @@ def create_app(
             "total": len(events),
             "events": events[:limit],
         }
+
+    @app.get("/api/assistant/history")
+    async def api_assistant_history(request: Request) -> dict[str, Any]:
+        _session, user = _require_auth(request)
+        return assistant.get_history(user["id"])
+
+    @app.delete("/api/assistant/history")
+    async def api_assistant_clear(request: Request) -> dict[str, Any]:
+        _session, user = _require_auth(request)
+        return assistant.clear_history(user["id"])
+
+    @app.post("/api/assistant/chat")
+    async def api_assistant_chat(body: AssistantChatRequest, request: Request) -> dict[str, Any]:
+        _session, user = _require_auth(request)
+        try:
+            snap = await mgr.get_snapshot()
+            return await assistant.chat(user["id"], body.message, snap)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except PermissionError as exc:
+            msg = str(exc)
+            retry = msg.split(":", 1)[1] if ":" in msg else "60"
+            raise HTTPException(
+                status_code=429,
+                detail="rate_limited",
+                headers={"Retry-After": retry},
+            ) from exc
 
     # Static assets & SPA fallback (mounted after API routes)
     assets_dir = FRONTEND_DIST / "assets"

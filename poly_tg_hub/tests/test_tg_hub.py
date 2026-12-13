@@ -12,6 +12,7 @@ from bot_poly_tg_hub import PolyTgHub
 from src.config import BotTarget, HubConfig, parse_allowed_chat_ids
 from src.control_client import ControlBridgeClient
 from src.formatter import (
+    BTN_AI,
     BTN_CLOSED,
     BTN_CONTROL,
     BTN_NOTIFS,
@@ -143,14 +144,15 @@ def test_allowed_chat_ids_strict_access_control() -> None:
     assert empty_cfg.is_chat_allowed(735744300) is False
 
 
-def test_reply_keyboard_is_strictly_2_columns_by_3_rows() -> None:
+def test_reply_keyboard_layout_with_ai_assistant_row() -> None:
     kb = build_main_reply_keyboard()
     assert kb["resize_keyboard"] is True
     assert kb["is_persistent"] is True
     rows = kb["keyboard"]
-    assert len(rows) == 3
-    assert all(len(row) == 2 for row in rows)
-    assert [btn["text"] for row in rows for btn in row] == [
+    assert len(rows) == 4
+    assert all(len(row) == 2 for row in rows[:3])
+    assert rows[3] == [{"text": BTN_AI}]
+    assert [btn["text"] for row in rows[:3] for btn in row] == [
         BTN_OVERVIEW,
         BTN_STRATEGIES,
         BTN_OPEN,
@@ -322,5 +324,92 @@ async def test_hub_ignores_unauthorized_chat_and_routes_control_toggle(tmp_path:
         )
         assert handled_cb is True
         assert toggled == [("poly_weather", "resume")]
+    finally:
+        await hub.close()
+
+
+@pytest.mark.asyncio
+async def test_tg_hub_ai_assistant_menu_ask_and_daily_2200_brief(tmp_path: Path) -> None:
+    import sys
+
+    repo_root = str(Path(__file__).resolve().parent.parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+
+    from ai_analyst import PortfolioAnalyst
+    from ai_analyst.vertex_client import VertexReply
+    from src.formatter import BTN_AI, format_notifications_panel
+
+    bots = _make_four_bots(tmp_path)
+    calls_llm: list[str] = []
+
+    async def fake_llm(system_instruction: str, messages: list[dict[str, str]]) -> VertexReply:
+        calls_llm.append(messages[-1]["content"])
+        return VertexReply(
+            text="1) **Главное за день**: депозит `$8,000`. Выборка мала (<15 сделок), только наблюдать.",
+            model="gemini-3-flash-preview",
+        )
+
+    cfg = HubConfig(
+        bot_token="dummy",
+        allowed_chat_ids=frozenset({735744300}),
+        state_db_path=str(tmp_path / "hub_state_ai.db"),
+        bots=bots,
+    )
+    hub = PolyTgHub(
+        cfg,
+        control_client=ControlBridgeClient("", "", executor_override=lambda b, a: {"ok": True}),
+        analyst=PortfolioAnalyst(llm_transport=fake_llm),
+        enable_network=False,
+    )
+    sent: list[tuple[str, dict[str, Any]]] = []
+
+    async def _fake_api(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+        sent.append((method, payload))
+        return {"ok": True, "result": {}}
+
+    hub.api_call = _fake_api  # type: ignore[method-assign]
+    try:
+        # 1. Notifications panel includes 🧠 AI-сводка 22:00 toggle
+        prefs = hub.state_db.get_prefs()
+        assert prefs["ai_daily_brief"] is True
+        _ntxt, nkb = format_notifications_panel(prefs, bots)
+        cb_keys = [btn["callback_data"] for row in nkb["inline_keyboard"] for btn in row]
+        assert "nf:tog:ai_daily_brief" in cb_keys
+
+        # 2. Tap BTN_AI -> activates dialog mode & sends AI menu with quick buttons
+        await hub.handle_update({"message": {"chat": {"id": 735744300}, "text": BTN_AI}})
+        assert any("AI-Ассистент PolyHub" in p.get("text", "") for m, p in sent if m == "sendMessage")
+
+        # 3. Free-form text while in AI mode -> calls Vertex AI analyst
+        sent.clear()
+        await hub.handle_update({"message": {"chat": {"id": 735744300}, "text": "Где сейчас убытки?"}})
+        assert len(calls_llm) == 1
+        assert any("<b>Главное за день</b>" in p.get("text", "") for m, p in sent if m == "sendMessage")
+
+        # 4. /ask direct question works even after exiting AI mode
+        await hub.handle_update(
+            {
+                "callback_query": {
+                    "id": "cb_exit",
+                    "from": {"id": 735744300},
+                    "message": {"chat": {"id": 735744300}, "message_id": 22},
+                    "data": "ai:exit",
+                }
+            }
+        )
+        sent.clear()
+        await hub.handle_update({"message": {"chat": {"id": 735744300}, "text": "/ask Итоги за 24ч"}})
+        assert len(calls_llm) == 2
+        assert any("AI-Ассистент PolyHub" in p.get("text", "") for m, p in sent if m == "sendMessage")
+
+        # 5. Daily 22:00 Tomsk summary sends BOTH numeric summary AND AI brief
+        sent.clear()
+        # 22:05 Asia/Tomsk (UTC+7) = 15:05 UTC
+        ran = await hub.watcher.check_daily_summary(now_utc=datetime(2026, 12, 13, 15, 5, tzinfo=timezone.utc))
+        assert ran is True
+        msg_texts = [p.get("text", "") for m, p in sent if m == "sendMessage"]
+        assert len(msg_texts) == 2
+        assert any("Ежедневный AI-разбор" in t for t in msg_texts)
     finally:
         await hub.close()

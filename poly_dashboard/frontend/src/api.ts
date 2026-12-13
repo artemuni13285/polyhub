@@ -231,3 +231,53 @@ export function updateBotSettings(
     body: JSON.stringify(payload),
   });
 }
+
+/* AI Portfolio Assistant APIs (Read-Only Vertex AI) */
+
+export interface AssistantMessage {
+  id: number;
+  role: 'user' | 'assistant';
+  content: string;
+  model?: string;
+  latency_ms?: number;
+  created_at: string;
+}
+
+export interface AssistantStatus {
+  configured: boolean;
+  status: string;
+  model: string;
+  location: string;
+  detail: string;
+  credentials_hint?: string;
+}
+
+export function fetchAssistantHistory(): Promise<{
+  ok: boolean;
+  status: AssistantStatus;
+  messages: AssistantMessage[];
+}> {
+  return requestJson('/api/assistant/history');
+}
+
+export function sendAssistantMessage(message: string): Promise<{
+  ok: boolean;
+  status: AssistantStatus;
+  reply: AssistantMessage;
+  error?: string | null;
+  messages: AssistantMessage[];
+}> {
+  return requestJson('/api/assistant/chat', {
+    method: 'POST',
+    body: JSON.stringify({ message }),
+  });
+}
+
+export function clearAssistantHistory(): Promise<{
+  ok: boolean;
+  deleted: number;
+  status: AssistantStatus;
+  messages: AssistantMessage[];
+}> {
+  return requestJson('/api/assistant/history', { method: 'DELETE' });
+}

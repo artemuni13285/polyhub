@@ -12,6 +12,7 @@ DEFAULT_PREFS: dict[str, bool] = {
     "event_close": True,
     "event_kill_switch": True,  # Always locked ON
     "daily_summary": True,
+    "ai_daily_brief": True,
     "bot_poly_copy": True,
     "bot_poly_weather": True,
     "bot_poly_crypto": True,
@@ -57,6 +58,15 @@ CREATE TABLE IF NOT EXISTS hub_meta (
     meta_key TEXT PRIMARY KEY,
     meta_value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS ai_chat_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_chat_history_chat ON ai_chat_history (chat_id, id DESC);
 """
 
 
@@ -186,4 +196,27 @@ class HubStateDB:
             """,
             (key, value),
         )
+        self._conn.commit()
+
+    def get_ai_history(self, chat_id: int, limit: int = 10) -> list[dict[str, str]]:
+        rows = self._conn.execute(
+            """
+            SELECT role, content FROM ai_chat_history
+             WHERE chat_id = ?
+             ORDER BY id DESC
+             LIMIT ?
+            """,
+            (int(chat_id), int(limit)),
+        ).fetchall()
+        return [{"role": str(r["role"]), "content": str(r["content"])} for r in reversed(rows)]
+
+    def append_ai_message(self, chat_id: int, role: str, content: str) -> None:
+        self._conn.execute(
+            "INSERT INTO ai_chat_history (chat_id, role, content, created_at) VALUES (?, ?, ?, ?)",
+            (int(chat_id), str(role), str(content), utc_now_iso()),
+        )
+        self._conn.commit()
+
+    def clear_ai_history(self, chat_id: int) -> None:
+        self._conn.execute("DELETE FROM ai_chat_history WHERE chat_id = ?", (int(chat_id),))
         self._conn.commit()

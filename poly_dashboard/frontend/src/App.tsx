@@ -10,6 +10,7 @@ import {
   updateUserProfile,
 } from './api';
 import { AccountScreen } from './components/AccountScreen';
+import { AssistantWidget } from './components/AssistantWidget';
 import { AuthScreen } from './components/AuthScreen';
 import { BackgroundLayer } from './components/BackgroundLayer';
 import { BotDetailScreen } from './components/BotDetailScreen';
@@ -326,6 +327,9 @@ export const App: React.FC = () => {
       />
 
       <AddBotModal open={addBotOpen} onClose={() => setAddBotOpen(false)} />
+
+      {/* Floating Read-Only Vertex AI Assistant Widget (authenticated owner only) */}
+      {user && <AssistantWidget />}
     </div>
   );
 };

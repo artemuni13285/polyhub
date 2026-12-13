@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import html
 import math
+import re
 from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -23,6 +24,7 @@ BTN_OPEN = "📈 Открытые сделки"
 BTN_CLOSED = "📜 Закрытия"
 BTN_CONTROL = "⏸ Управление"
 BTN_NOTIFS = "🔔 Уведомления"
+BTN_AI = "🧠 AI-Ассистент"
 
 
 def esc(val: Any) -> str:
@@ -60,12 +62,13 @@ def status_badge(display_status: str) -> str:
 
 
 def build_main_reply_keyboard() -> dict[str, Any]:
-    """Strict 2 columns × 3 rows persistent ReplyKeyboardMarkup."""
+    """2-column core menu + full-width AI Assistant row."""
     return {
         "keyboard": [
             [{"text": BTN_OVERVIEW}, {"text": BTN_STRATEGIES}],
             [{"text": BTN_OPEN}, {"text": BTN_CLOSED}],
             [{"text": BTN_CONTROL}, {"text": BTN_NOTIFS}],
+            [{"text": BTN_AI}],
         ],
         "resize_keyboard": True,
         "is_persistent": True,
@@ -467,8 +470,67 @@ def format_notifications_panel(
             }
         ]
     )
+    kb_rows.append(
+        [
+            {
+                "text": f"🧠 AI-сводка 22:00: {_tag(prefs.get('ai_daily_brief', True))}",
+                "callback_data": "nf:tog:ai_daily_brief",
+            }
+        ]
+    )
     kb_rows.append([{"text": "📤 Прислать сводку сейчас", "callback_data": "nf:send_daily"}])
     return "\n".join(lines), {"inline_keyboard": kb_rows}
+
+
+# ---------------------------------------------------------------------------
+# 6b. AI Portfolio Assistant Menu & Safe HTML Renderer
+# ---------------------------------------------------------------------------
+
+
+def format_ai_menu(ai_status: dict[str, Any], active_mode: bool = True) -> tuple[str, dict[str, Any]]:
+    configured = bool(ai_status.get("configured"))
+    badge = "🟢 Онлайн · Google Vertex AI" if configured else "🟡 Ожидает /root/sim_bots/secrets/vertex_sa.json"
+    mode_hint = (
+        "💬 <b>Режим диалога включён</b> — просто напишите любой вопрос по портфелю в этот чат "
+        "(или используйте <code>/ask ваш вопрос</code>)."
+        if active_mode
+        else "Напишите <code>/ask ваш вопрос</code> или выберите быстрый разбор ниже:"
+    )
+    text = (
+        "🧠 <b>AI-Ассистент PolyHub</b> (<i>строго Read-Only</i>)\n"
+        f"Статус: {badge}\n\n"
+        "Анализирую живые данные всех 4 стратегий (балансы, города Погоды v2, китов, фильтры Крипто/Спорта) "
+        "без изменения настроек и сделок.\n\n"
+        f"{mode_hint}"
+    )
+    kb = {
+        "inline_keyboard": [
+            [
+                {"text": "📊 Разбор за 24ч", "callback_data": "ai:quick:24h"},
+                {"text": "📅 Аудит за 7д", "callback_data": "ai:quick:7d"},
+            ],
+            [{"text": "⚠️ Где убытки и почему?", "callback_data": "ai:quick:losses"}],
+            [
+                {"text": "🗑 Очистить диалог", "callback_data": "ai:clear"},
+                {"text": "✖️ Выйти из AI-режима", "callback_data": "ai:exit"},
+            ],
+        ]
+    }
+    return text, kb
+
+
+def format_ai_reply_html(raw_text: str, header: str = "🧠 <b>AI-Ассистент PolyHub</b>") -> str:
+    """Safely convert Markdown-ish LLM output (**bold**, `code`) into Telegram HTML."""
+    safe = html.escape((raw_text or "").strip())
+    # Convert **bold** and `code` cleanly after escaping all raw HTML characters
+    safe = re.sub(r"\*\*([^\n*]+?)\*\*", r"<b>\1</b>", safe)
+    safe = re.sub(r"`([^`\n]+?)`", r"<code>\1</code>", safe)
+    # Strip markdown heading hashes at start of line
+    safe = re.sub(r"(?m)^#{1,3}\s+(.+)$", r"<b>\1</b>", safe)
+    body = f"{header}\n\n{safe}"
+    if len(body) > 4000:
+        body = body[:3985] + "\n…"
+    return body
 
 
 # ---------------------------------------------------------------------------

@@ -18,6 +18,7 @@ from .formatter import (
     format_kill_switch_alert,
 )
 from .reader import (
+    PortfolioSnapshot,
     TelemetryReader,
     get_table_names,
     open_sqlite_ro,
@@ -29,6 +30,7 @@ from .state_db import HubStateDB
 logger = logging.getLogger("poly_tg_hub.watcher")
 
 SendFn = Callable[[str, dict[str, Any] | None], Awaitable[None]]
+AiBriefFn = Callable[[PortfolioSnapshot], Awaitable[str | None]]
 
 
 @dataclass(slots=True)
@@ -160,11 +162,13 @@ class EventWatcher:
         state_db: HubStateDB,
         reader: TelemetryReader,
         send_alert: SendFn,
+        ai_brief_generator: AiBriefFn | None = None,
     ) -> None:
         self.cfg = cfg
         self.state_db = state_db
         self.reader = reader
         self.send_alert = send_alert
+        self._ai_brief_generator = ai_brief_generator
         self._tz = ZoneInfo(cfg.timezone)
 
     async def poll_once(self) -> list[WatchEvent]:
@@ -284,6 +288,13 @@ class EventWatcher:
         portfolio = await self.reader.collect_portfolio(now_utc=now_utc)
         text = format_daily_summary(portfolio)
         await self.send_alert(text, None)
+        if prefs.get("ai_daily_brief", True) and self._ai_brief_generator is not None:
+            try:
+                ai_text = await self._ai_brief_generator(portfolio)
+                if ai_text:
+                    await self.send_alert(ai_text, None)
+            except Exception as exc:
+                logger.warning("Daily AI brief generation failed: %s", exc)
         self.state_db.set_meta("last_daily_summary_date", today_key)
         logger.info("Sent daily summary for %s", today_key)
         return True

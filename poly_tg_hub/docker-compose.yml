@@ -10,6 +10,8 @@ services:
     volumes:
       - ./data:/app/data
       - ./config.json:/app/config.json:ro
+      - /root/sim_bots/ai_analyst:/app/ai_analyst:ro
+      - /root/sim_bots/secrets/vertex_sa.json:/app/secrets/vertex_sa.json:ro
       - /root/sim_bots/poly_copy/data:/ro_dbs/poly_copy:ro
       - /root/sim_bots/poly_weather/data:/ro_dbs/poly_weather:ro
       - /root/sim_bots/poly_crypto/data:/ro_dbs/poly_crypto:ro

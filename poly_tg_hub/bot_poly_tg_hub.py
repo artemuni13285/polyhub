@@ -12,13 +12,24 @@ import asyncio
 import json
 import logging
 import signal
+import sys
+from pathlib import Path
 from typing import Any
 
 import httpx
 
+# Ensure shared read-only `ai_analyst` package is importable both in Docker (/app/ai_analyst) and local dev
+_HERE = Path(__file__).resolve().parent
+for _cand in (_HERE, _HERE.parent):
+    if (_cand / "ai_analyst").is_dir() and str(_cand) not in sys.path:
+        sys.path.insert(0, str(_cand))
+
+from ai_analyst import PortfolioAnalyst, build_facts_from_sqlite  # noqa: E402
+
 from src.config import HubConfig, load_config
 from src.control_client import ControlBridgeClient
 from src.formatter import (
+    BTN_AI,
     BTN_CLOSED,
     BTN_CONTROL,
     BTN_NOTIFS,
@@ -26,6 +37,8 @@ from src.formatter import (
     BTN_OVERVIEW,
     BTN_STRATEGIES,
     build_main_reply_keyboard,
+    format_ai_menu,
+    format_ai_reply_html,
     format_closed_positions_page,
     format_control_panel,
     format_daily_summary,
@@ -36,11 +49,17 @@ from src.formatter import (
     format_strategy_card,
     format_welcome_message,
 )
-from src.reader import TelemetryReader
+from src.reader import PortfolioSnapshot, TelemetryReader
 from src.state_db import HubStateDB
 from src.watcher import EventWatcher
 
 logger = logging.getLogger("poly_tg_hub")
+
+AI_QUICK_PROMPTS: dict[str, str] = {
+    "24h": "Сделай разбор итогов портфеля за последние 24 часа: капитал, закрытый и плавающий PnL, лучшие и худшие сделки.",
+    "7d": "Сделай аудит портфеля за последние 7 дней по всем 4 стратегиям, городам Погоды v2 и китам Копитрейдера (учитывая правило <15 сделок).",
+    "losses": "Где сейчас основные убытки (закрытые и в открытых позициях) и почему? Что стоит только наблюдать из-за малой выборки?",
+}
 
 
 class PolyTgHub:
@@ -48,6 +67,7 @@ class PolyTgHub:
         self,
         cfg: HubConfig,
         control_client: ControlBridgeClient | None = None,
+        analyst: PortfolioAnalyst | None = None,
         enable_network: bool = True,
     ) -> None:
         self.cfg = cfg
@@ -61,6 +81,7 @@ class PolyTgHub:
             socket_path=cfg.control_socket_path,
             secret=cfg.control_bridge_secret,
         )
+        self.analyst = analyst or PortfolioAnalyst()
         self._base_url = f"https://api.telegram.org/bot{cfg.bot_token}"
         self._tg = httpx.AsyncClient(
             timeout=httpx.Timeout(35.0, connect=10.0),
@@ -74,12 +95,54 @@ class PolyTgHub:
             state_db=self.state_db,
             reader=self.reader,
             send_alert=self.broadcast_alert,
+            ai_brief_generator=self._generate_daily_ai_brief,
         )
+
+    def _bot_db_map(self) -> dict[str, str]:
+        return {b.id: b.db_path for b in self.cfg.bots}
+
+    async def _generate_daily_ai_brief(self, portfolio: PortfolioSnapshot) -> str | None:
+        if not self.analyst.is_configured:
+            return None
+        facts = build_facts_from_sqlite(portfolio, self._bot_db_map())
+        reply = await self.analyst.generate_daily_brief(facts, channel="telegram")
+        if not reply.ok or not reply.answer:
+            return None
+        return format_ai_reply_html(reply.answer, header="🧠 <b>Ежедневный AI-разбор (22:00 Томск)</b>")
+
+    async def _answer_ai_question(self, chat_id: int, question: str) -> None:
+        await self.api_call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+        portfolio = await self.reader.collect_portfolio()
+        facts = build_facts_from_sqlite(portfolio, self._bot_db_map())
+        history = self.state_db.get_ai_history(chat_id, limit=10)
+        reply = await self.analyst.ask(question, facts, history=history, channel="telegram")
+        if reply.ok:
+            self.state_db.append_ai_message(chat_id, "user", question)
+            self.state_db.append_ai_message(chat_id, "assistant", reply.answer)
+        html_msg = format_ai_reply_html(reply.answer)
+        kb = {
+            "inline_keyboard": [
+                [
+                    {"text": "📊 24ч", "callback_data": "ai:quick:24h"},
+                    {"text": "📅 7д", "callback_data": "ai:quick:7d"},
+                    {"text": "⚠️ Убытки", "callback_data": "ai:quick:losses"},
+                ],
+                [{"text": "✖️ Выйти из AI-режима", "callback_data": "ai:exit"}],
+            ]
+        }
+        await self.send_message(chat_id, html_msg, reply_markup=kb)
+
+    def _set_ai_mode(self, chat_id: int, enabled: bool) -> None:
+        self.state_db.set_meta(f"ai_mode_{chat_id}", "1" if enabled else "0")
+
+    def _is_ai_mode(self, chat_id: int) -> bool:
+        return self.state_db.get_meta(f"ai_mode_{chat_id}", "0") == "1"
 
     def request_stop(self) -> None:
         self._stop_event.set()
 
     async def close(self) -> None:
+        await self.analyst.aclose()
         await self._tg.aclose()
         await self.reader.aclose()
         self.state_db.close()
@@ -194,6 +257,7 @@ class PolyTgHub:
         cmd = text.split()[0].lower().split("@")[0]
 
         if cmd in ("/start", "/menu"):
+            self._set_ai_mode(chat_id, False)
             portfolio = await self.reader.collect_portfolio()
             await self.send_message(
                 chat_id,
@@ -202,46 +266,74 @@ class PolyTgHub:
             )
             return
 
+        if text == BTN_AI or cmd == "/ai":
+            self._set_ai_mode(chat_id, True)
+            body, kb = format_ai_menu(self.analyst.status_info, active_mode=True)
+            await self.send_message(chat_id, body, reply_markup=kb)
+            return
+
+        if cmd == "/ask":
+            parts_q = text.split(None, 1)
+            q_text = parts_q[1].strip() if len(parts_q) > 1 else ""
+            if not q_text:
+                self._set_ai_mode(chat_id, True)
+                body, kb = format_ai_menu(self.analyst.status_info, active_mode=True)
+                await self.send_message(chat_id, body, reply_markup=kb)
+                return
+            await self._answer_ai_question(chat_id, q_text)
+            return
+
         if text == BTN_OVERVIEW or cmd in ("/overview", "/status"):
+            self._set_ai_mode(chat_id, False)
             portfolio = await self.reader.collect_portfolio()
             body, kb = format_overview(portfolio)
             await self.send_message(chat_id, body, reply_markup=kb)
             return
 
         if text == BTN_STRATEGIES or cmd == "/strategies":
+            self._set_ai_mode(chat_id, False)
             portfolio = await self.reader.collect_portfolio()
             body, kb = format_strategies_menu(portfolio)
             await self.send_message(chat_id, body, reply_markup=kb)
             return
 
         if text == BTN_OPEN or cmd == "/positions":
+            self._set_ai_mode(chat_id, False)
             portfolio = await self.reader.collect_portfolio()
             body, kb = format_open_positions_page(portfolio, self.cfg.bots, bot_filter="all", page=1)
             await self.send_message(chat_id, body, reply_markup=kb)
             return
 
         if text == BTN_CLOSED or cmd == "/closed":
+            self._set_ai_mode(chat_id, False)
             portfolio = await self.reader.collect_portfolio()
             body, kb = format_closed_positions_page(portfolio, self.cfg.bots, bot_filter="all", page=1)
             await self.send_message(chat_id, body, reply_markup=kb)
             return
 
         if text == BTN_CONTROL or cmd == "/control":
+            self._set_ai_mode(chat_id, False)
             portfolio = await self.reader.collect_portfolio()
             body, kb = format_control_panel(portfolio)
             await self.send_message(chat_id, body, reply_markup=kb)
             return
 
         if text == BTN_NOTIFS or cmd == "/notifications":
+            self._set_ai_mode(chat_id, False)
             prefs = self.state_db.get_prefs()
             body, kb = format_notifications_panel(prefs, self.cfg.bots)
             await self.send_message(chat_id, body, reply_markup=kb)
             return
 
+        # Free-form question while AI dialog mode is active
+        if self._is_ai_mode(chat_id) and not text.startswith("/"):
+            await self._answer_ai_question(chat_id, text)
+            return
+
         # Fallback: show persistent keyboard hint
         await self.send_message(
             chat_id,
-            "Выберите раздел в меню ниже 👇 (или введите /menu).",
+            "Выберите раздел в меню ниже 👇 (или напишите <code>/ask ваш вопрос</code> для AI-Ассистента).",
             reply_markup=build_main_reply_keyboard(),
         )
 
@@ -366,10 +458,38 @@ class PolyTgHub:
             if sub == "send_daily":
                 portfolio = await self.reader.collect_portfolio()
                 await self.send_message(chat_id, format_daily_summary(portfolio))
+                prefs = self.state_db.get_prefs()
+                if prefs.get("ai_daily_brief", True):
+                    ai_msg = await self._generate_daily_ai_brief(portfolio)
+                    if ai_msg:
+                        await self.send_message(chat_id, ai_msg)
                 await self.answer_callback(callback_id, "Сводка отправлена")
                 return
             if sub == "noop":
                 await self.answer_callback(callback_id, "Kill-Switch алерты всегда включены для безопасности")
+                return
+
+        if prefix == "ai":
+            sub = parts[1] if len(parts) > 1 else ""
+            if sub == "quick" and len(parts) >= 3:
+                q_key = parts[2]
+                prompt = AI_QUICK_PROMPTS.get(q_key)
+                if prompt:
+                    await self.answer_callback(callback_id, "Анализирую…")
+                    await self._answer_ai_question(chat_id, prompt)
+                    return
+            if sub == "clear":
+                self.state_db.clear_ai_history(chat_id)
+                await self.answer_callback(callback_id, "Контекст диалога очищен")
+                return
+            if sub == "exit":
+                self._set_ai_mode(chat_id, False)
+                await self.answer_callback(callback_id, "AI-режим выключен")
+                await self.send_message(
+                    chat_id,
+                    "Режим диалога с AI-Ассистентом выключен. В любой момент можно вернуться кнопкой <b>🧠 AI-Ассистент</b> или командой <code>/ask</code>.",
+                    reply_markup=build_main_reply_keyboard(),
+                )
                 return
 
         if prefix == "ks" and len(parts) >= 3 and parts[1] == "resume":
@@ -483,6 +603,8 @@ class PolyTgHub:
                     {"command": "closed", "description": "Последние закрытия"},
                     {"command": "control", "description": "Пауза и запуск стратегий"},
                     {"command": "notifications", "description": "Настройки уведомлений"},
+                    {"command": "ai", "description": "Открыть AI-Ассистента PolyHub"},
+                    {"command": "ask", "description": "Задать вопрос AI-Ассистенту"},
                 ]
             },
         )

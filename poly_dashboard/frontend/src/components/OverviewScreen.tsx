@@ -68,24 +68,37 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
     () => bots.reduce((sum, b) => sum + (b.closed_positions?.length || 0), 0),
     [bots]
   );
-  const realizedCapitalUsd = summary.initial_balance_usd + summary.realized_pnl_usd;
+  const realizedCapitalUsd = Number((summary.initial_balance_usd + summary.realized_pnl_usd).toFixed(2));
   const realizedPctOfDeposit =
     summary.initial_balance_usd > 0
       ? (summary.realized_pnl_usd / summary.initial_balance_usd) * 100
       : 0;
-  // Exact-cent reconciliation with Upcoming Settlements ("All" tab) & Open Positions footer
-  const floatingPnlUsd = useMemo(
+  // Exact-cent reconciliation: Current Capital (MTM) matches the sum of the 4 strategy cards below
+  const strategiesMtmSumUsd = useMemo(
+    () =>
+      bots.length > 0
+        ? Number(bots.reduce((sum, b) => sum + (b.metrics?.mtm_equity_usd ?? 0), 0).toFixed(2))
+        : null,
+    [bots]
+  );
+  const rawFloatingPnlUsd = useMemo(
     () =>
       open_positions.length > 0
         ? computeSettlementFeedSummary(open_positions, 'all', countdownNowMs).mtmPnlUsd
         : Number((summary.unrealized_pnl_usd ?? 0).toFixed(2)),
     [open_positions, countdownNowMs, summary.unrealized_pnl_usd]
   );
+  const currentMtmEquityUsd =
+    strategiesMtmSumUsd !== null
+      ? strategiesMtmSumUsd
+      : Number((realizedCapitalUsd + rawFloatingPnlUsd).toFixed(2));
+  const floatingPnlUsd = Number((currentMtmEquityUsd - realizedCapitalUsd).toFixed(2));
+  const openMtmValueUsd = Number(Math.max(0, currentMtmEquityUsd - summary.cash_usd).toFixed(2));
   const floatingPctOfOpen =
     summary.open_cost_usd > 0
       ? (floatingPnlUsd / summary.open_cost_usd) * 100
       : 0;
-  const totalProfitUsd = Number((summary.realized_pnl_usd + floatingPnlUsd).toFixed(2));
+  const totalProfitUsd = Number((currentMtmEquityUsd - summary.initial_balance_usd).toFixed(2));
   const totalProfitPct =
     summary.initial_balance_usd > 0
       ? (totalProfitUsd / summary.initial_balance_usd) * 100
@@ -124,6 +137,12 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
     all: t.overview.forPeriodAll,
   };
   const activePeriodCaption = periodCaptionMap[chartPeriod];
+  const periodLower = activePeriodCaption.toLowerCase();
+  const chartRealizedLegendLabel = `${t.overview.chartClosedPrefix} ${periodLower}`;
+  const chartTotalLegendLabel =
+    chartPeriod === 'all'
+      ? `${t.overview.chartTotalPrefix} ${periodLower}`
+      : `${t.overview.chartTotalPrefix} ${periodLower} ${t.overview.chartInclOpenSuffix}`;
 
   const periodActivity = useMemo(
     () => buildPeriodActivitySeries(snapshot, locale, timezone, chartPeriod),
@@ -154,7 +173,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
         <div className="flex-1 min-w-0 space-y-6">
           {/* 1. STRICTLY SEPARATED 4-CARD KPI STRIP (Actual Capital | Realized Profit | Floating Result | Max Potential) */}
           <section className="grid grid-cols-1 sm:grid-cols-2 2xl:grid-cols-4 gap-5">
-            {/* KPI 1: Actual Capital (Deposit + Realized Profit, excl. floating MTM) */}
+            {/* KPI 1: Current Capital (Mark-to-Market Equity — exact match to sum of 4 strategy cards) */}
             <div className="glass-card glass-card-hover p-6 flex flex-col justify-between">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300/85">
@@ -172,12 +191,33 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
               </div>
 
               <div className="mt-4 tabular-nums">
-                <span className="text-[28px] font-bold tracking-tight text-slate-900 dark:text-white leading-none">
-                  {fmtUsd(realizedCapitalUsd)}
-                </span>
-                <div className="mt-2 text-xs text-slate-500 dark:text-slate-300/80">
-                  {t.overview.freeLabel} <strong className="text-slate-800 dark:text-slate-100 font-semibold">{fmtUsd(summary.cash_usd, 0)}</strong> · {t.overview.inDeals}{' '}
-                  <strong className="text-slate-800 dark:text-slate-100 font-semibold">{fmtUsd(summary.open_cost_usd, 0)}</strong>
+                <div className="flex items-baseline gap-2.5 flex-wrap">
+                  <span
+                    data-testid="kpi-current-capital"
+                    className="text-[28px] font-bold tracking-tight text-slate-900 dark:text-white leading-none"
+                  >
+                    {fmtUsd(currentMtmEquityUsd)}
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${pnlBadgeClass(
+                      totalProfitUsd
+                    )}`}
+                  >
+                    {fmtSignedPct(totalProfitPct)}
+                  </span>
+                </div>
+                <div className="mt-2 text-xs text-slate-500 dark:text-slate-300/80 leading-relaxed">
+                  {t.overview.freeLabel}{' '}
+                  <strong className="text-slate-800 dark:text-slate-100 font-semibold">
+                    {fmtUsd(summary.cash_usd, 0)}
+                  </strong>{' '}
+                  · {t.overview.inDeals}{' '}
+                  <strong className="text-slate-800 dark:text-slate-100 font-semibold">
+                    {fmtUsd(openMtmValueUsd, 0)}
+                  </strong>{' '}
+                  <span className="text-slate-400 dark:text-slate-400">
+                    ({t.overview.entryShort} {fmtUsd(summary.open_cost_usd, 0)})
+                  </span>
                 </div>
               </div>
 
@@ -219,13 +259,13 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
               </div>
             </div>
 
-            {/* KPI 2: Realized Profit (Strictly settled cash PnL + FACT badge) */}
+            {/* KPI 2: Closed Profit (Strictly settled cash PnL + ALL TIME badge) */}
             <div className="glass-card glass-card-hover p-6 flex flex-col justify-between">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300/85 min-w-0">
                   <span className="truncate">{t.overview.realizedProfit}</span>
                   <span className="px-1.5 py-0.5 rounded-md text-[9.5px] font-bold tracking-wider uppercase bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25 shrink-0">
-                    {t.overview.factBadge}
+                    {t.overview.allTimeBadge}
                   </span>
                   <GlassTooltip text={t.overview.realizedProfitTip} />
                 </div>
@@ -251,12 +291,20 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                 </span>
               </div>
 
-              <div className="mt-4 text-xs text-slate-500 dark:text-slate-300/75 tabular-nums">
-                {t.overview.inCashClosedPrefix} {formatDeals(closedDealsCount)}
+              <div className="mt-4 space-y-1 tabular-nums">
+                <div className="text-xs text-slate-500 dark:text-slate-300/80">
+                  {t.overview.inCashClosedPrefix} {formatDeals(closedDealsCount)}
+                </div>
+                <div className="text-[11px] text-slate-400 dark:text-slate-400">
+                  {t.overview.balanceExclOpenLabel}:{' '}
+                  <span className="font-semibold text-slate-600 dark:text-slate-300">
+                    {fmtUsd(realizedCapitalUsd)}
+                  </span>
+                </div>
               </div>
             </div>
 
-            {/* KPI 3: Floating Result (Strictly unrealized MTM on open deals + IN PLAY badge) */}
+            {/* KPI 3: In Open Deals (Strictly unrealized MTM on open deals + IN PLAY badge) */}
             <div className="glass-card glass-card-hover p-6 flex flex-col justify-between">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300/85 min-w-0">
@@ -298,7 +346,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
               </div>
 
               <div className="mt-4 text-xs text-slate-500 dark:text-slate-300/75 tabular-nums">
-                {t.overview.totalWithFact}:{' '}
+                {t.overview.totalAllTimeLabel}:{' '}
                 <strong className={`font-semibold ${pnlColorClass(totalProfitUsd)}`}>
                   {fmtSignedUsd(totalProfitUsd)}
                 </strong>{' '}
@@ -620,7 +668,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                 >
                   <span className="h-2 w-2 rounded-full bg-[#10b981] shadow-[0_0_8px_rgba(16,185,129,0.85)] shrink-0" />
                   <span className="text-slate-600 dark:text-slate-300 font-medium">
-                    {t.overview.realizedSeries}
+                    {chartRealizedLegendLabel}:
                   </span>
                   <span className={`font-bold ${pnlColorClass(legendActualVal)}`}>
                     {fmtSignedUsd(legendActualVal)}
@@ -640,7 +688,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                 >
                   <span className="h-2 w-2 rounded-full bg-[#3b82f6] shadow-[0_0_8px_rgba(59,130,246,0.85)] shrink-0" />
                   <span className="text-slate-600 dark:text-slate-300 font-medium">
-                    {t.overview.totalProfitSeries}
+                    {chartTotalLegendLabel}:
                   </span>
                   <span
                     className={`font-bold ${
@@ -660,8 +708,8 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                 <PortfolioProfitChart
                   data={profitSeries}
                   theme={theme}
-                  totalProfitLabel={t.overview.totalProfitSeries}
-                  realizedLabel={t.overview.realizedSeries}
+                  totalProfitLabel={chartTotalLegendLabel}
+                  realizedLabel={chartRealizedLegendLabel}
                   showActual={showActualLine}
                   showForecast={showForecastLine}
                 />
