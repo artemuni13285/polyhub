@@ -11,9 +11,14 @@
     color-scheme: dark;
   }
 
+  html,
+  body {
+    max-width: 100%;
+    overflow-x: clip;
+  }
+
   body {
     @apply bg-[#eef0f6] text-slate-900 dark:bg-[#050811] dark:text-slate-100 font-sans min-h-screen antialiased;
-    overflow-x: clip;
   }
 }
 

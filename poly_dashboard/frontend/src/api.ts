@@ -49,6 +49,15 @@ export function fetchRegistry(): Promise<RegistryOnboardingInfo> {
 
 /* Auth & Account APIs */
 
+export function fetchAuthConfig(): Promise<{
+  ok: boolean;
+  demo_enabled: boolean;
+  registration_enabled: boolean;
+  prod_mode: boolean;
+}> {
+  return requestJson('/api/auth/config');
+}
+
 export function fetchMe(): Promise<{ ok: boolean; user: AuthUser }> {
   return requestJson('/api/auth/me');
 }

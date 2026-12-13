@@ -1,0 +1,54 @@
+services:
+  poly_dashboard:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: poly_dashboard
+    hostname: equicore-server
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:8081:8081"
+    volumes:
+      - ./data:/app/data
+      - /root/sim_bots/hub_collector.py:/root/sim_bots/hub_collector.py:ro
+      - /root/sim_bots/.proxy.env:/root/sim_bots/.proxy.env:ro
+      - /root/sim_bots/poly_copy:/root/sim_bots/poly_copy
+      - /root/sim_bots/poly_weather:/root/sim_bots/poly_weather
+      - /root/sim_bots/poly_crypto:/root/sim_bots/poly_crypto
+      - /root/sim_bots/poly_sport:/root/sim_bots/poly_sport
+      - /root/sim_bots/poly_news:/root/sim_bots/poly_news:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - default
+      - n8n_default
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=n8n_default"
+      - "traefik.http.routers.polyhub.rule=Host(`poly.prod-n8n.ru`)"
+      - "traefik.http.routers.polyhub.entrypoints=websecure"
+      - "traefik.http.routers.polyhub.tls=true"
+      - "traefik.http.routers.polyhub.tls.certresolver=mytlschallenge"
+      - "traefik.http.services.polyhub.loadbalancer.server.port=8081"
+      - "traefik.http.middlewares.polyhub-headers.headers.stsSeconds=31536000"
+      - "traefik.http.middlewares.polyhub-headers.headers.stsIncludeSubdomains=true"
+      - "traefik.http.middlewares.polyhub-headers.headers.contentTypeNosniff=true"
+      - "traefik.http.middlewares.polyhub-headers.headers.frameDeny=true"
+      - "traefik.http.middlewares.polyhub-headers.headers.referrerPolicy=strict-origin-when-cross-origin"
+      - "traefik.http.routers.polyhub.middlewares=polyhub-headers@docker"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/api/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+networks:
+  n8n_default:
+    external: true

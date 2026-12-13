@@ -55,17 +55,46 @@ def _run_ssh_sync(
     return proc.returncode, proc.stdout, proc.stderr, elapsed_ms
 
 
+def _run_local_sync(
+    _ssh_host: str,
+    remote_cmd: str,
+    stdin_payload: str | None = None,
+    timeout_sec: float = 25.0,
+) -> tuple[int, str, str, int]:
+    """Execute collector / config command locally on equicore-server (no SSH hop)."""
+    t0 = time.perf_counter()
+    proc = subprocess.run(
+        ["/bin/sh", "-c", remote_cmd],
+        input=stdin_payload,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout_sec,
+    )
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    return proc.returncode, proc.stdout, proc.stderr, elapsed_ms
+
+
+def get_default_command_runner() -> Callable[..., tuple[int, str, str, int]]:
+    mode = os.getenv("POLYHUB_EXEC_MODE", "ssh").strip().lower()
+    if mode == "local":
+        return _run_local_sync
+    return _run_ssh_sync
+
+
 class TelemetryManager:
-    """Manages SSH telemetry collection, in-memory cache, periodic background refresh, and safe pause/resume."""
+    """Manages SSH or local telemetry collection, in-memory cache, periodic background refresh, and safe pause/resume."""
 
     def __init__(
         self,
         registry: BotRegistry,
-        ssh_runner: Callable[..., tuple[int, str, str, int]] = _run_ssh_sync,
+        ssh_runner: Callable[..., tuple[int, str, str, int]] | None = None,
         settlement_cache: GammaSettlementCache | None = None,
     ) -> None:
         self.registry = registry
-        self._ssh_runner = ssh_runner
+        self._ssh_runner = ssh_runner or get_default_command_runner()
+        self._exec_mode = "local" if self._ssh_runner is _run_local_sync else "ssh"
         self._settlement_cache = settlement_cache or GammaSettlementCache()
         self._lock = asyncio.Lock()
         self._snapshot: dict[str, Any] | None = None
@@ -111,6 +140,7 @@ class TelemetryManager:
         next_in = max(0, interval - age_sec) if age_sec is not None else 0
         return {
             "host": self.registry.get_ssh_host(),
+            "mode": getattr(self, "_exec_mode", "ssh"),
             "status": self._status,
             "last_success_at": self._last_success_at,
             "last_attempt_at": self._last_attempt_at,

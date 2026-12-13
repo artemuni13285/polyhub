@@ -221,7 +221,7 @@ export const App: React.FC = () => {
               onOpenMobileMenu={() => setMobileMenuOpen(true)}
             />
 
-            <main className="flex-1 px-5 sm:px-7 py-6 max-w-[1860px] w-full mx-auto">
+            <main className="flex-1 px-3.5 sm:px-7 py-4 sm:py-6 max-w-[1860px] w-full mx-auto overflow-x-clip">
               {error && (
                 <div className="mb-6 p-4 rounded-2xl bg-rose-500/15 border border-rose-400/35 text-xs text-rose-700 dark:text-rose-200 flex items-center justify-between gap-3 backdrop-blur-xl">
                   <div className="flex items-center gap-2">

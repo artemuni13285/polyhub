@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from .auth import AuthStore, SESSION_COOKIE_NAME, SESSION_TTL_DAYS
+from .auth import AuthStore, LoginRateLimiter, SESSION_COOKIE_NAME, SESSION_TTL_DAYS, env_flag
 from .bot_settings import BotSettingsManager
 from .registry import BASE_DIR, BotRegistry
 from .ssh_client import TelemetryManager
@@ -95,10 +96,37 @@ def create_app(
     wallet_store: WalletStore | None = None,
     bot_settings_mgr: BotSettingsManager | None = None,
     enable_background_refresh: bool = True,
+    prod_mode: bool | None = None,
+    disable_registration: bool | None = None,
+    require_auth_all: bool | None = None,
+    cookie_secure: bool | None = None,
+    login_rate_limiter: LoginRateLimiter | None = None,
 ) -> FastAPI:
+    is_prod = env_flag("POLYHUB_PROD_MODE", False) if prod_mode is None else bool(prod_mode)
+    reg_disabled = (
+        env_flag("POLYHUB_DISABLE_REGISTRATION", is_prod)
+        if disable_registration is None
+        else bool(disable_registration)
+    )
+    auth_required_all = (
+        env_flag("POLYHUB_REQUIRE_AUTH", is_prod)
+        if require_auth_all is None
+        else bool(require_auth_all)
+    )
+    secure_cookie_default = (
+        env_flag("POLYHUB_COOKIE_SECURE", is_prod)
+        if cookie_secure is None
+        else bool(cookie_secure)
+    )
+    rate_limiter = login_rate_limiter or LoginRateLimiter(
+        max_attempts=int(os.getenv("POLYHUB_LOGIN_MAX_ATTEMPTS", "5") or "5"),
+        window_seconds=int(os.getenv("POLYHUB_LOGIN_WINDOW_SEC", "300") or "300"),
+        block_seconds=int(os.getenv("POLYHUB_LOGIN_BLOCK_SEC", "300") or "300"),
+    )
+
     reg = registry or BotRegistry()
     mgr = telemetry or TelemetryManager(reg)
-    auth = auth_store or AuthStore()
+    auth = auth_store or AuthStore(disable_demo=env_flag("POLYHUB_DISABLE_DEMO", is_prod))
 
     async def _server_geoblock_checker(proxy_url: str | None) -> dict[str, Any]:
         checked_at = utc_now_iso()
@@ -192,18 +220,49 @@ def create_app(
         lifespan=lifespan,
     )
 
+    allowed_origins_raw = os.getenv("POLYHUB_ALLOWED_ORIGINS", "").strip()
+    allowed_origins = [o.strip() for o in allowed_origins_raw.split(",") if o.strip()]
+
     app.add_middleware(
         CORSMiddleware,
+        allow_origins=allowed_origins,
         allow_origin_regex=r"^http://(127\.0\.0\.1|localhost):\d+$",
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
     )
 
+    @app.middleware("http")
+    async def security_headers_middleware(request: Request, call_next):
+        resp = await call_next(request)
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("X-Frame-Options", "DENY")
+        resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        resp.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        is_https = (
+            secure_cookie_default
+            or request.url.scheme == "https"
+            or request.headers.get("x-forwarded-proto", "").lower() == "https"
+        )
+        if is_https:
+            resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+        return resp
+
     app.state.registry = reg
     app.state.telemetry = mgr
     app.state.auth = auth
     app.state.wallet = wallet
+
+    def _client_ip(request: Request) -> str:
+        xff = (request.headers.get("x-forwarded-for") or "").strip()
+        if xff:
+            first = xff.split(",")[0].strip()
+            if first:
+                return first
+        xri = (request.headers.get("x-real-ip") or "").strip()
+        if xri:
+            return xri
+        return request.client.host if request.client else "127.0.0.1"
 
     def _extract_token(request: Request) -> str | None:
         header = request.headers.get("Authorization") or ""
@@ -213,11 +272,17 @@ def create_app(
                 return tok
         return request.cookies.get(SESSION_COOKIE_NAME)
 
-    def _set_session_cookie(response: Response, token: str) -> None:
+    def _set_session_cookie(request: Request, response: Response, token: str) -> None:
+        is_https = (
+            secure_cookie_default
+            or request.url.scheme == "https"
+            or request.headers.get("x-forwarded-proto", "").lower() == "https"
+        )
         response.set_cookie(
             key=SESSION_COOKIE_NAME,
             value=token,
             httponly=True,
+            secure=is_https,
             samesite="lax",
             max_age=SESSION_TTL_DAYS * 86400,
             path="/",
@@ -229,8 +294,19 @@ def create_app(
             raise HTTPException(status_code=401, detail="not_authenticated")
         return res
 
+    @app.get("/api/auth/config")
+    async def api_auth_config() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "demo_enabled": not auth.disable_demo,
+            "registration_enabled": not reg_disabled,
+            "prod_mode": is_prod,
+        }
+
     @app.post("/api/auth/register")
     async def api_auth_register(body: RegisterRequest, request: Request, response: Response) -> dict[str, Any]:
+        if reg_disabled:
+            raise HTTPException(status_code=403, detail="registration_disabled")
         try:
             user = auth.register_user(
                 first_name=body.first_name,
@@ -249,39 +325,58 @@ def create_app(
         token, session = auth.create_session(
             user["id"],
             user_agent=request.headers.get("User-Agent"),
-            ip_address=request.client.host if request.client else "127.0.0.1",
+            ip_address=_client_ip(request),
         )
-        _set_session_cookie(response, token)
+        _set_session_cookie(request, response, token)
         return {"ok": True, "user": user, "token": token, "session": session}
 
     @app.post("/api/auth/login")
     async def api_auth_login(body: LoginRequest, request: Request, response: Response) -> dict[str, Any]:
+        client_ip = _client_ip(request)
+        allowed, retry_after = rate_limiter.check(client_ip)
+        if not allowed:
+            raise HTTPException(
+                status_code=429,
+                detail="rate_limited",
+                headers={"Retry-After": str(retry_after)},
+            )
         user = auth.authenticate(body.email, body.password)
         if user is None:
+            rate_limiter.record_failure(client_ip)
             raise HTTPException(status_code=401, detail="invalid_credentials")
+        rate_limiter.reset(client_ip)
         token, session = auth.create_session(
             user["id"],
             user_agent=request.headers.get("User-Agent"),
-            ip_address=request.client.host if request.client else "127.0.0.1",
+            ip_address=client_ip,
         )
-        _set_session_cookie(response, token)
+        _set_session_cookie(request, response, token)
         return {"ok": True, "user": user, "token": token, "session": session}
 
     @app.post("/api/auth/demo")
     async def api_auth_demo(request: Request, response: Response) -> dict[str, Any]:
-        user = auth.get_demo_user()
+        try:
+            user = auth.get_demo_user()
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         token, session = auth.create_session(
             user["id"],
             user_agent=request.headers.get("User-Agent"),
-            ip_address=request.client.host if request.client else "127.0.0.1",
+            ip_address=_client_ip(request),
         )
-        _set_session_cookie(response, token)
+        _set_session_cookie(request, response, token)
         return {"ok": True, "user": user, "token": token, "session": session}
 
     @app.post("/api/auth/logout")
     async def api_auth_logout(request: Request, response: Response) -> dict[str, Any]:
         auth.delete_session(_extract_token(request))
-        response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+        response.delete_cookie(
+            key=SESSION_COOKIE_NAME,
+            path="/",
+            httponly=True,
+            secure=secure_cookie_default,
+            samesite="lax",
+        )
         return {"ok": True}
 
     @app.get("/api/auth/me")
@@ -419,8 +514,15 @@ def create_app(
         data = await wallet.delete_clob_credentials(user["id"])
         return {"ok": True, "wallet": data}
 
-    @app.get("/api/health")
+    @app.api_route("/api/health", methods=["GET", "HEAD"])
     async def api_health() -> dict[str, Any]:
+        if is_prod:
+            return {
+                "ok": True,
+                "service": "poly_dashboard",
+                "mode": mgr.get_ssh_meta().get("mode", "local"),
+                "frontend_built": (FRONTEND_DIST / "index.html").exists(),
+            }
         return {
             "ok": True,
             "service": "poly_dashboard",
@@ -429,19 +531,27 @@ def create_app(
         }
 
     @app.get("/api/snapshot")
-    async def api_snapshot() -> dict[str, Any]:
+    async def api_snapshot(request: Request) -> dict[str, Any]:
+        if auth_required_all:
+            _require_auth(request)
         return await mgr.get_snapshot()
 
     @app.post("/api/refresh")
-    async def api_refresh() -> dict[str, Any]:
+    async def api_refresh(request: Request) -> dict[str, Any]:
+        if auth_required_all:
+            _require_auth(request)
         return await mgr.refresh(force=True)
 
     @app.get("/api/registry")
-    async def api_registry() -> dict[str, Any]:
+    async def api_registry(request: Request) -> dict[str, Any]:
+        if auth_required_all:
+            _require_auth(request)
         return reg.get_onboarding_info()
 
     @app.get("/api/bots/{bot_id}")
-    async def api_bot_detail(bot_id: str) -> dict[str, Any]:
+    async def api_bot_detail(bot_id: str, request: Request) -> dict[str, Any]:
+        if auth_required_all:
+            _require_auth(request)
         snap = await mgr.get_snapshot()
         bot = next((b for b in snap.get("bots", []) if b.get("id") == bot_id), None)
         if bot is None:
@@ -497,7 +607,9 @@ def create_app(
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.post("/api/bots/{bot_id}/pause")
-    async def api_pause_bot(bot_id: str) -> dict[str, Any]:
+    async def api_pause_bot(bot_id: str, request: Request) -> dict[str, Any]:
+        if auth_required_all:
+            _require_auth(request)
         try:
             return await mgr.toggle_bot(bot_id, "pause")
         except LookupError as exc:
@@ -508,7 +620,9 @@ def create_app(
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.post("/api/bots/{bot_id}/resume")
-    async def api_resume_bot(bot_id: str) -> dict[str, Any]:
+    async def api_resume_bot(bot_id: str, request: Request) -> dict[str, Any]:
+        if auth_required_all:
+            _require_auth(request)
         try:
             return await mgr.toggle_bot(bot_id, "resume")
         except LookupError as exc:
@@ -520,12 +634,15 @@ def create_app(
 
     @app.get("/api/events")
     async def api_events(
+        request: Request,
         bot_id: str | None = Query(default=None),
         action: str | None = Query(default=None),
         hide_skips: bool = Query(default=False),
         q: str | None = Query(default=None),
         limit: int = Query(default=150, ge=1, le=500),
     ) -> dict[str, Any]:
+        if auth_required_all:
+            _require_auth(request)
         snap = await mgr.get_snapshot()
         events: list[dict[str, Any]] = list(snap.get("events", []))
 
@@ -560,7 +677,7 @@ def create_app(
     if assets_dir.exists():
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
-    @app.get("/{full_path:path}", include_in_schema=False)
+    @app.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
     async def serve_spa(full_path: str):
         if full_path.startswith("api/"):
             return JSONResponse({"detail": "Not found"}, status_code=404)

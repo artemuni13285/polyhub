@@ -188,3 +188,129 @@ def test_quick_demo_login(tmp_path: Path) -> None:
         me = client.get("/api/auth/me")
         assert me.status_code == 200
         assert me.json()["user"]["id"] == user["id"]
+
+
+def test_prod_mode_disables_demo_enforces_auth_rate_limit_and_secure_cookies(tmp_path: Path) -> None:
+    from backend.auth import DEMO_USER_EMAIL, DEMO_USER_PASSWORD, LoginRateLimiter
+
+    reg_path = tmp_path / "bots_registry.json"
+    reg_path.write_text(
+        json.dumps(
+            {
+                "ssh_host": "equicore-server",
+                "collector_remote_path": "~/sim_bots/hub_collector.py",
+                "refresh_interval_seconds": 30,
+                "bots": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    reg = BotRegistry(reg_path)
+    mgr = TelemetryManager(reg, ssh_runner=lambda *a, **kw: (0, '{"ok": true, "bots": []}', "", 5))
+
+    # First create a DB with demo user present, then re-open in prod mode to prove cleanup!
+    db_path = tmp_path / "prod_users.db"
+    AuthStore(db_path, disable_demo=False)
+
+    owner_email = "owner@polyhub.example"
+    owner_pass = "UltraStrongOwnerPass!2026#99"
+    prod_auth = AuthStore(
+        db_path,
+        disable_demo=True,
+        owner_email=owner_email,
+        owner_password=owner_pass,
+        owner_first_name="Артём",
+        owner_last_name="Владелец",
+    )
+    app = create_app(
+        registry=reg,
+        telemetry=mgr,
+        auth_store=prod_auth,
+        enable_background_refresh=False,
+        prod_mode=True,
+        disable_registration=True,
+        require_auth_all=True,
+        cookie_secure=True,
+        login_rate_limiter=LoginRateLimiter(max_attempts=3, window_seconds=300, block_seconds=300),
+    )
+
+    with TestClient(app, base_url="https://poly.prod-n8n.ru") as client:
+        # Public auth config reports locked-down prod mode
+        cfg = client.get("/api/auth/config")
+        assert cfg.status_code == 200
+        assert cfg.json()["demo_enabled"] is False
+        assert cfg.json()["registration_enabled"] is False
+        assert cfg.headers.get("x-content-type-options") == "nosniff"
+        assert cfg.headers.get("x-frame-options") == "DENY"
+        assert "max-age=31536000" in (cfg.headers.get("strict-transport-security") or "")
+
+        # Telemetry & control endpoints strictly require auth in prod
+        assert client.get("/api/snapshot").status_code == 401
+        assert client.post("/api/refresh").status_code == 401
+        assert client.post("/api/bots/poly_copy/pause").status_code == 401
+
+        # Demo endpoint & public registration disabled
+        assert client.post("/api/auth/demo").status_code == 403
+        assert (
+            client.post(
+                "/api/auth/register",
+                json={
+                    "first_name": "Evil",
+                    "last_name": "Bot",
+                    "email": "evil@example.com",
+                    "password": "Password123!",
+                    "confirm_password": "Password123!",
+                },
+            ).status_code
+            == 403
+        )
+
+        # Demo email login strictly returns 401
+        bad_demo = client.post(
+            "/api/auth/login",
+            json={"email": DEMO_USER_EMAIL, "password": DEMO_USER_PASSWORD},
+            headers={"X-Forwarded-For": "203.0.113.10"},
+        )
+        assert bad_demo.status_code == 401
+
+        # Rate limiter blocks brute-force after 3 failed attempts from same IP
+        assert (
+            client.post(
+                "/api/auth/login",
+                json={"email": owner_email, "password": "wrong1"},
+                headers={"X-Forwarded-For": "203.0.113.10"},
+            ).status_code
+            == 401
+        )
+        assert (
+            client.post(
+                "/api/auth/login",
+                json={"email": owner_email, "password": "wrong2"},
+                headers={"X-Forwarded-For": "203.0.113.10"},
+            ).status_code
+            == 401
+        )
+        blocked = client.post(
+            "/api/auth/login",
+            json={"email": owner_email, "password": owner_pass},
+            headers={"X-Forwarded-For": "203.0.113.10"},
+        )
+        assert blocked.status_code == 429
+        assert blocked.json()["detail"] == "rate_limited"
+        assert "retry-after" in {k.lower() for k in blocked.headers.keys()}
+
+        # Real owner login from non-blocked IP succeeds with Secure + HttpOnly cookie
+        ok = client.post(
+            "/api/auth/login",
+            json={"email": owner_email, "password": owner_pass},
+            headers={"X-Forwarded-For": "203.0.113.20"},
+        )
+        assert ok.status_code == 200
+        set_cookie = ok.headers.get("set-cookie") or ""
+        assert "HttpOnly" in set_cookie
+        assert "Secure" in set_cookie
+        assert "SameSite=lax" in set_cookie or "samesite=lax" in set_cookie.lower()
+
+        # Authenticated snapshot now succeeds
+        snap = client.get("/api/snapshot")
+        assert snap.status_code == 200

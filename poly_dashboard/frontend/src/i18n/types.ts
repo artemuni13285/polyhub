@@ -397,6 +397,9 @@ export interface TranslationDict {
       password_too_short: string;
       password_mismatch: string;
       current_password_invalid: string;
+      rate_limited: string;
+      demo_disabled: string;
+      registration_disabled: string;
       generic: string;
     };
   };

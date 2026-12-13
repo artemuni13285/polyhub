@@ -75,24 +75,24 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   return (
     <header className="sticky top-0 z-40 h-16 glass-topbar">
-      <div className="h-full px-5 sm:px-7 flex items-center justify-between gap-3">
+      <div className="h-full px-3 sm:px-7 flex items-center justify-between gap-2 sm:gap-3">
         {/* Left: Section Title */}
-        <div className="flex items-center gap-3 min-w-0">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
           <button
             type="button"
             onClick={onOpenMobileMenu}
-            className="glass-control lg:hidden p-2 rounded-xl text-slate-700 dark:text-slate-200 focus:outline-none"
+            className="glass-control lg:hidden p-2 rounded-xl text-slate-700 dark:text-slate-200 shrink-0 focus:outline-none"
             aria-label={t.nav.openMenu}
           >
             <Menu size={18} />
           </button>
-          <h1 className="text-lg sm:text-xl font-bold tracking-tight text-slate-900 dark:text-white truncate">
+          <h1 className="text-base sm:text-xl font-bold tracking-tight text-slate-900 dark:text-white truncate">
             {title}
           </h1>
         </div>
 
         {/* Right Controls */}
-        <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
           {/* Clickable Trading Mode Status Pill -> Wallet & Live Mode */}
           <button
             type="button"

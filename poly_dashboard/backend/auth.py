@@ -6,6 +6,9 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
+import time
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -22,6 +25,66 @@ EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 DEMO_USER_EMAIL = "demo@polyhub.local"
 DEMO_USER_PASSWORD = "DemoUser2026!"
+
+
+def env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+class LoginRateLimiter:
+    """In-memory per-IP sliding-window rate limiter for login attempts."""
+
+    def __init__(
+        self,
+        max_attempts: int = 5,
+        window_seconds: int = 300,
+        block_seconds: int = 300,
+    ) -> None:
+        self.max_attempts = max(1, int(max_attempts))
+        self.window_seconds = max(10, int(window_seconds))
+        self.block_seconds = max(10, int(block_seconds))
+        self._lock = threading.Lock()
+        self._failures: dict[str, deque[float]] = {}
+        self._blocked_until: dict[str, float] = {}
+
+    def _prune(self, key: str, now: float) -> deque[float]:
+        dq = self._failures.get(key)
+        if dq is None:
+            dq = deque()
+            self._failures[key] = dq
+        cutoff = now - self.window_seconds
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+        return dq
+
+    def check(self, key: str) -> tuple[bool, int]:
+        now = time.monotonic()
+        with self._lock:
+            until = self._blocked_until.get(key, 0.0)
+            if until > now:
+                return False, max(1, int(until - now))
+            if until > 0.0:
+                self._blocked_until.pop(key, None)
+            self._prune(key, now)
+            return True, 0
+
+    def record_failure(self, key: str) -> int:
+        now = time.monotonic()
+        with self._lock:
+            dq = self._prune(key, now)
+            dq.append(now)
+            if len(dq) >= self.max_attempts:
+                self._blocked_until[key] = now + self.block_seconds
+                return self.block_seconds
+            return 0
+
+    def reset(self, key: str) -> None:
+        with self._lock:
+            self._failures.pop(key, None)
+            self._blocked_until.pop(key, None)
 
 
 def utc_now_iso() -> str:
@@ -83,9 +146,32 @@ def parse_device_label(user_agent: str | None) -> str:
 class AuthStore:
     """Local isolated SQLite store for PolyHub user accounts, profiles, and sessions."""
 
-    def __init__(self, db_path: Path | str = DEFAULT_USERS_DB_PATH) -> None:
+    def __init__(
+        self,
+        db_path: Path | str = DEFAULT_USERS_DB_PATH,
+        *,
+        disable_demo: bool | None = None,
+        owner_email: str | None = None,
+        owner_password: str | None = None,
+        owner_first_name: str | None = None,
+        owner_last_name: str | None = None,
+    ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        prod_mode = env_flag("POLYHUB_PROD_MODE", False)
+        self.disable_demo = env_flag("POLYHUB_DISABLE_DEMO", prod_mode) if disable_demo is None else bool(disable_demo)
+        self._owner_email = (
+            owner_email if owner_email is not None else os.getenv("POLYHUB_OWNER_EMAIL", "")
+        ).strip().lower()
+        self._owner_password = (
+            owner_password if owner_password is not None else os.getenv("POLYHUB_OWNER_PASSWORD", "")
+        )
+        self._owner_first_name = (
+            owner_first_name if owner_first_name is not None else os.getenv("POLYHUB_OWNER_FIRST_NAME", "Артём")
+        ).strip() or "Owner"
+        self._owner_last_name = (
+            owner_last_name if owner_last_name is not None else os.getenv("POLYHUB_OWNER_LAST_NAME", "Владелец")
+        ).strip() or "Admin"
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -128,32 +214,101 @@ class AuthStore:
                 CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
                 """
             )
-            # Pre-seed owner demo account if missing
-            existing = conn.execute(
-                "SELECT id FROM users WHERE LOWER(email) = ?", (DEMO_USER_EMAIL,)
-            ).fetchone()
-            if existing is None:
-                now = utc_now_iso()
+            if self.disable_demo:
+                # Production mode: strictly remove any demo user & sessions so demo@polyhub.local can never sign in
                 conn.execute(
+                    "DELETE FROM users WHERE is_demo = 1 OR LOWER(email) = ?",
+                    (DEMO_USER_EMAIL,),
+                )
+            else:
+                # Pre-seed owner demo account in local development mode only
+                existing = conn.execute(
+                    "SELECT id FROM users WHERE LOWER(email) = ?", (DEMO_USER_EMAIL,)
+                ).fetchone()
+                if existing is None:
+                    now = utc_now_iso()
+                    conn.execute(
+                        """
+                        INSERT INTO users (
+                            first_name, last_name, email, password_hash, plan_name,
+                            language, timezone, two_factor_enabled, is_demo, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?)
+                        """,
+                        (
+                            "Артём",
+                            "Владелец",
+                            DEMO_USER_EMAIL,
+                            hash_password(DEMO_USER_PASSWORD),
+                            "Pro Demo",
+                            "ru",
+                            "Asia/Tomsk",
+                            now,
+                            now,
+                        ),
+                    )
+            conn.commit()
+        finally:
+            conn.close()
+
+        if self._owner_email and self._owner_password:
+            self.ensure_owner_account(
+                email=self._owner_email,
+                password=self._owner_password,
+                first_name=self._owner_first_name,
+                last_name=self._owner_last_name,
+            )
+
+    def ensure_owner_account(
+        self,
+        *,
+        email: str,
+        password: str,
+        first_name: str = "Артём",
+        last_name: str = "Владелец",
+        language: str = "ru",
+        timezone_name: str = "Asia/Tomsk",
+    ) -> dict[str, Any]:
+        """Idempotently provision or sync the real owner account from chmod-600 .env."""
+        em = email.strip().lower()
+        if not EMAIL_RE.match(em):
+            raise ValueError("owner_email_invalid")
+        if len(password) < 12:
+            raise ValueError("owner_password_too_short")
+        now = utc_now_iso()
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM users WHERE LOWER(email) = ?", (em,)).fetchone()
+            if row is None:
+                cur = conn.execute(
                     """
                     INSERT INTO users (
                         first_name, last_name, email, password_hash, plan_name,
                         language, timezone, two_factor_enabled, is_demo, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?)
+                    ) VALUES (?, ?, ?, ?, 'Owner Pro', ?, ?, 0, 0, ?, ?)
                     """,
                     (
-                        "Артём",
-                        "Владелец",
-                        DEMO_USER_EMAIL,
-                        hash_password(DEMO_USER_PASSWORD),
-                        "Pro Demo",
-                        "ru",
-                        "Asia/Tomsk",
+                        first_name.strip() or "Owner",
+                        last_name.strip() or "Admin",
+                        em,
+                        hash_password(password),
+                        language,
+                        timezone_name,
                         now,
                         now,
                     ),
                 )
-            conn.commit()
+                conn.commit()
+                row = conn.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
+            else:
+                if not verify_password(password, str(row["password_hash"])):
+                    conn.execute(
+                        "UPDATE users SET password_hash = ?, is_demo = 0, updated_at = ? WHERE id = ?",
+                        (hash_password(password), now, row["id"]),
+                    )
+                    conn.commit()
+                    row = conn.execute("SELECT * FROM users WHERE id = ?", (row["id"],)).fetchone()
+            assert row is not None
+            return self._serialize_user(row)
         finally:
             conn.close()
 
@@ -227,10 +382,14 @@ class AuthStore:
         em = email.strip().lower()
         if not em or not password:
             return None
+        if self.disable_demo and em == DEMO_USER_EMAIL:
+            return None
         conn = self._connect()
         try:
             row = conn.execute("SELECT * FROM users WHERE LOWER(email) = ?", (em,)).fetchone()
             if row is None:
+                return None
+            if self.disable_demo and bool(row["is_demo"]):
                 return None
             if not verify_password(password, str(row["password_hash"])):
                 return None
@@ -239,6 +398,8 @@ class AuthStore:
             conn.close()
 
     def get_demo_user(self) -> dict[str, Any]:
+        if self.disable_demo:
+            raise PermissionError("demo_disabled")
         conn = self._connect()
         try:
             row = conn.execute(
