@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowRight, Moon, Radio, Sparkles, Sun } from 'lucide-react';
+import { ArrowRight, Moon, Sparkles, Sun } from 'lucide-react';
 import { fetchAuthConfig, loginUser, quickDemoLogin, registerUser } from '../api';
 import { useI18n } from '../i18n';
 import type { AuthUser } from '../types';
@@ -102,8 +102,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       {/* Top Bar Controls — Fixed Height, Never Pushes Content */}
       <header className="h-16 px-4 sm:px-6 flex items-center justify-between shrink-0 relative z-40">
         <div className="flex items-center gap-3 select-none">
-          <div className="h-9 w-9 rounded-xl bg-gradient-to-br from-sky-400 via-blue-600 to-indigo-600 flex items-center justify-center shadow-[0_8px_22px_-4px_rgba(59,130,246,0.55)] text-white">
-            <Radio size={18} strokeWidth={2.3} />
+          <div className="h-9 w-9 shrink-0 rounded-[22%] overflow-hidden ring-1 ring-slate-900/10 dark:ring-white/15 shadow-[0_8px_20px_-4px_rgba(37,99,235,0.45)] bg-[#070B14]">
+            <img
+              src="/logo-rounded-128.png?v=2"
+              alt="PolyHub"
+              width={36}
+              height={36}
+              className="h-full w-full object-cover block"
+            />
           </div>
           <div>
             <div className="text-[16px] font-bold tracking-tight text-slate-900 dark:text-white leading-none">
@@ -132,6 +138,15 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       <div className="flex-1 flex items-center justify-center px-4 pb-12 pt-2">
         <div className="glass-card w-full max-w-[440px] p-5 sm:p-8 space-y-6">
           <div className="text-center space-y-1.5">
+            <div className="h-16 w-16 mx-auto mb-3 rounded-[22%] overflow-hidden ring-1 ring-slate-900/10 dark:ring-white/15 shadow-[0_14px_34px_-6px_rgba(56,189,248,0.45)] bg-[#070B14]">
+              <img
+                src="/logo-rounded-512.png?v=2"
+                alt="PolyHub"
+                width={64}
+                height={64}
+                className="h-full w-full object-cover block"
+              />
+            </div>
             <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
               PolyHub
             </h1>

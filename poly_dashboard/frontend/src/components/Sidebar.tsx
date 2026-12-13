@@ -7,7 +7,6 @@ import {
   Layers,
   LayoutDashboard,
   Moon,
-  Radio,
   Server,
   Sparkles,
   Sun,
@@ -64,8 +63,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
           }}
           className="flex items-center gap-3 cursor-pointer select-none focus:outline-none group"
         >
-          <div className="h-9 w-9 rounded-xl bg-gradient-to-br from-sky-400 via-blue-600 to-fuchsia-600 flex items-center justify-center shadow-[0_8px_22px_-4px_rgba(79,70,229,0.65)] text-white transition-transform duration-200 group-hover:scale-105">
-            <Radio size={18} strokeWidth={2.3} />
+          <div className="h-9 w-9 shrink-0 rounded-[22%] overflow-hidden ring-1 ring-slate-900/10 dark:ring-white/15 shadow-[0_8px_20px_-4px_rgba(37,99,235,0.45)] bg-[#070B14] transition-transform duration-200 group-hover:scale-105">
+            <img
+              src="/logo-rounded-128.png?v=2"
+              alt="PolyHub"
+              width={36}
+              height={36}
+              className="h-full w-full object-cover block"
+            />
           </div>
           <div className="min-w-0">
             <div className="text-[16px] font-bold tracking-tight text-slate-900 dark:text-white leading-none">

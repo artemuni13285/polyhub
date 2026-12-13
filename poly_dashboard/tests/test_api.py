@@ -309,3 +309,52 @@ def test_gamma_settlement_enrichment_and_caching(tmp_path: Path) -> None:
         r2 = client.get("/api/snapshot")
         assert r2.status_code == 200
         assert gamma_calls["count"] == 1
+
+
+def test_public_brand_icons_and_manifest_served_without_auth(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("POLYHUB_REQUIRE_AUTH", "1")
+    reg_path = tmp_path / "bots_registry.json"
+    reg_path.write_text(
+        json.dumps(
+            {
+                "ssh_host": "equicore-server",
+                "collector_remote_path": "~/sim_bots/hub_collector.py",
+                "refresh_interval_seconds": 30,
+                "bots": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    reg = BotRegistry(reg_path)
+    mgr = TelemetryManager(reg, ssh_runner=lambda *a, **kw: (0, json.dumps(_sample_snapshot()), "", 10))
+    app = create_app(registry=reg, telemetry=mgr, enable_background_refresh=False, require_auth_all=True)
+
+    expected = [
+        ("/favicon.ico", "image/x-icon"),
+        ("/favicon-16x16.png", "image/png"),
+        ("/favicon-32x32.png", "image/png"),
+        ("/favicon-48x48.png", "image/png"),
+        ("/logo-rounded-128.png", "image/png"),
+        ("/logo-rounded-512.png", "image/png"),
+        ("/apple-touch-icon.png", "image/png"),
+        ("/icon-192.png", "image/png"),
+        ("/icon-512.png", "image/png"),
+        ("/manifest.webmanifest", "application/manifest+json"),
+    ]
+    with TestClient(app) as client:
+        # Protected API still requires auth
+        assert client.get("/api/snapshot").status_code == 401
+        for path, mime in expected:
+            resp = client.get(path)
+            assert resp.status_code == 200, f"{path} returned {resp.status_code}"
+            ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+            assert ctype == mime, f"{path} had content-type {ctype}, expected {mime}"
+            assert len(resp.content) > 100
+        # HEAD must also succeed for curl -I checks
+        head_ico = client.head("/favicon.ico")
+        assert head_ico.status_code == 200
+        assert "image/" in (head_ico.headers.get("content-type") or "")
+        # Non-existent PNG must NOT silently fall back to index.html
+        missing = client.get("/nonexistent-brand-icon.png")
+        assert missing.status_code == 404
+

@@ -27,6 +27,7 @@ interface TopBarProps {
   onLogout: () => void;
   onSelectLanguage: (code: LangCode) => void;
   onOpenMobileMenu: () => void;
+  onOpenOverview?: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -42,6 +43,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onLogout,
   onSelectLanguage,
   onOpenMobileMenu,
+  onOpenOverview,
 }) => {
   const { t } = useI18n();
   const [menuOpen, setMenuOpen] = useState(false);
@@ -85,6 +87,20 @@ export const TopBar: React.FC<TopBarProps> = ({
             aria-label={t.nav.openMenu}
           >
             <Menu size={18} />
+          </button>
+          <button
+            type="button"
+            onClick={onOpenOverview}
+            aria-label="PolyHub"
+            className="lg:hidden h-8 w-8 shrink-0 rounded-[22%] overflow-hidden ring-1 ring-slate-900/10 dark:ring-white/15 shadow-[0_6px_16px_-4px_rgba(37,99,235,0.45)] bg-[#070B14] focus:outline-none active:scale-95 transition-transform"
+          >
+            <img
+              src="/logo-rounded-128.png?v=2"
+              alt="PolyHub"
+              width={32}
+              height={32}
+              className="h-full w-full object-cover block"
+            />
           </button>
           <h1 className="text-base sm:text-xl font-bold tracking-tight text-slate-900 dark:text-white truncate">
             {title}

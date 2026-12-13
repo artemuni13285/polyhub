@@ -712,10 +712,46 @@ def create_app(
     if assets_dir.exists():
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
+    public_media_types = {
+        ".ico": "image/x-icon",
+        ".png": "image/png",
+        ".webmanifest": "application/manifest+json",
+        ".webp": "image/webp",
+        ".svg": "image/svg+xml",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+    }
+
+    public_brand_files = {
+        "favicon.ico",
+        "favicon-16x16.png",
+        "favicon-32x32.png",
+        "favicon-48x48.png",
+        "logo-rounded-128.png",
+        "logo-rounded-512.png",
+        "apple-touch-icon.png",
+        "icon-192.png",
+        "icon-512.png",
+        "manifest.webmanifest",
+    }
+
     @app.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
     async def serve_spa(full_path: str):
         if full_path.startswith("api/"):
             return JSONResponse({"detail": "Not found"}, status_code=404)
+
+        dist_root = FRONTEND_DIST.resolve()
+        clean_path = full_path.lstrip("/")
+        if clean_path:
+            candidate = (FRONTEND_DIST / clean_path).resolve()
+            is_inside_dist = candidate == dist_root or dist_root in candidate.parents
+            if is_inside_dist and candidate.is_file():
+                media_type = public_media_types.get(candidate.suffix.lower())
+                headers = {"Cache-Control": "public, max-age=86400"} if clean_path in public_brand_files else None
+                return FileResponse(str(candidate), media_type=media_type, headers=headers)
+            if clean_path in public_brand_files or candidate.suffix.lower() in public_media_types:
+                return JSONResponse({"detail": "Asset not found"}, status_code=404)
+
         index_html = FRONTEND_DIST / "index.html"
         if not index_html.exists():
             return JSONResponse(
@@ -724,9 +760,6 @@ def create_app(
                 },
                 status_code=503,
             )
-        candidate = (FRONTEND_DIST / full_path).resolve()
-        if full_path and candidate.is_file() and str(candidate).startswith(str(FRONTEND_DIST.resolve())):
-            return FileResponse(str(candidate))
         return FileResponse(str(index_html))
 
     return app

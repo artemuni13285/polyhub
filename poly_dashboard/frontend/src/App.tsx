@@ -220,6 +220,7 @@ export const App: React.FC = () => {
               onLogout={handleLogout}
               onSelectLanguage={handleSelectLanguage}
               onOpenMobileMenu={() => setMobileMenuOpen(true)}
+              onOpenOverview={() => setRoute({ view: 'overview' })}
             />
 
             <main className="flex-1 px-3.5 sm:px-7 py-4 sm:py-6 max-w-[1860px] w-full mx-auto overflow-x-clip">
