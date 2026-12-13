@@ -1,0 +1,23 @@
+services:
+  poly_tg_hub:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: poly_tg_hub
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+      - ./config.json:/app/config.json:ro
+      - /root/sim_bots/poly_copy/data:/ro_dbs/poly_copy:ro
+      - /root/sim_bots/poly_weather/data:/ro_dbs/poly_weather:ro
+      - /root/sim_bots/poly_crypto/data:/ro_dbs/poly_crypto:ro
+      - /root/sim_bots/poly_sport/data:/ro_dbs/poly_sport:ro
+      - /root/sim_bots/poly_weather/stations.json:/ro_meta/stations.json:ro
+      - /run/poly_control:/run/poly_control
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"

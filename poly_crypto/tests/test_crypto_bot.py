@@ -1,0 +1,578 @@
+from __future__ import annotations
+
+import math
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from src.config import CryptoBotConfig
+from src.db import CryptoDB
+from src.deribit_client import parse_deribit_book_summary, parse_deribit_instrument_name
+from src.market_parser import (
+    MarketType,
+    check_already_touched,
+    parse_crypto_market,
+)
+from src.polymarket_api import resolve_position_from_sources
+from src.pricing_engine import (
+    IVSurface,
+    OptionQuote,
+    norm_cdf,
+    price_parsed_market,
+    prob_expiry_above,
+    prob_expiry_below,
+    prob_expiry_range,
+    prob_one_touch_down,
+    prob_one_touch_up,
+)
+from src.sizing import evaluate_side_entry, pick_best_side
+
+
+NOW = datetime(2026, 12, 13, 10, 0, 0, tzinfo=timezone.utc)
+
+
+def _iso_after(hours: float) -> str:
+    return (NOW + timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _make_book(bid: float, ask: float, size_shares: float = 5000.0) -> dict:
+    return {
+        "bids": [{"price": str(bid), "size": str(size_shares)}],
+        "asks": [{"price": str(ask), "size": str(size_shares)}],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 1. Market Parser Tests
+# ---------------------------------------------------------------------------
+
+
+def test_parse_expiry_above_variants() -> None:
+    cases = [
+        ("Will BTC be above $100,000 on Dec 18?", "BTC", 100000.0),
+        ("BTC above $98k at 12:00 UTC?", "BTC", 98000.0),
+        ("Will the price of Bitcoin be above $48,000 on December 14?", "BTC", 48000.0),
+        ("Will the price of Bitcoin be greater than $56,000 on December 14?", "BTC", 56000.0),
+        ("Will the price of Solana be above $60 on December 19?", "SOL", 60.0),
+    ]
+    for q, exp_asset, exp_strike in cases:
+        res = parse_crypto_market(question=q, end_date_raw=_iso_after(48), now_utc=NOW)
+        assert res.ok, f"Expected ok for {q!r}, got {res}"
+        assert res.parsed is not None
+        assert res.parsed.asset == exp_asset
+        assert res.parsed.market_type == MarketType.EXPIRY_ABOVE
+        assert res.parsed.strike_low == pytest.approx(exp_strike)
+        assert res.parsed.strike_high is None
+
+
+def test_parse_expiry_below_variants() -> None:
+    cases = [
+        ("Will ETH close below $3,200 on Dec 16?", "ETH", 3200.0),
+        ("Will the price of Bitcoin be less than $38,000 on December 14?", "BTC", 38000.0),
+        ("Will the price of Solana be less than $20 on December 17?", "SOL", 20.0),
+    ]
+    for q, exp_asset, exp_strike in cases:
+        res = parse_crypto_market(question=q, end_date_raw=_iso_after(72), now_utc=NOW)
+        assert res.ok, f"Expected ok for {q!r}, got {res}"
+        assert res.parsed is not None
+        assert res.parsed.asset == exp_asset
+        assert res.parsed.market_type == MarketType.EXPIRY_BELOW
+        assert res.parsed.strike_low == pytest.approx(exp_strike)
+
+
+def test_parse_expiry_range_variants() -> None:
+    cases = [
+        ("BTC price on Dec 18: between $96,000 and $98,000?", "BTC", 96000.0, 98000.0),
+        ("BTC price on Dec 18: $96k–$98k?", "BTC", 96000.0, 98000.0),
+        ("Will the price of Ethereum be between $1,400 and $1,500 on December 16?", "ETH", 1400.0, 1500.0),
+        ("Will the price of Solana be between $50 and $60 on December 19?", "SOL", 50.0, 60.0),
+    ]
+    for q, exp_asset, k1, k2 in cases:
+        res = parse_crypto_market(question=q, end_date_raw=_iso_after(72), now_utc=NOW)
+        assert res.ok, f"Expected ok for {q!r}, got {res}"
+        assert res.parsed is not None
+        assert res.parsed.asset == exp_asset
+        assert res.parsed.market_type == MarketType.EXPIRY_RANGE
+        assert res.parsed.strike_low == pytest.approx(k1)
+        assert res.parsed.strike_high == pytest.approx(k2)
+
+
+def test_parse_one_touch_up_and_down() -> None:
+    up_cases = [
+        ("Will BTC hit $105,000 before Dec 20?", "BTC", 105000.0),
+        ("Will Bitcoin reach $62,000 December 7-13?", "BTC", 62000.0),
+        ("Will Solana reach $80 on December 13?", "SOL", 80.0),
+    ]
+    for q, exp_asset, barrier in up_cases:
+        res = parse_crypto_market(question=q, end_date_raw=_iso_after(24), now_utc=NOW)
+        assert res.ok, f"Expected ok for {q!r}, got {res}"
+        assert res.parsed is not None
+        assert res.parsed.asset == exp_asset
+        assert res.parsed.market_type == MarketType.ONE_TOUCH_UP
+        assert res.parsed.strike_low == pytest.approx(barrier)
+
+    down_cases = [
+        ("Will ETH dip to $3,000 by Sunday?", "ETH", 3000.0),
+        ("Will ETH drop to $1,200 by Dec 18?", "ETH", 1200.0),
+        ("Will Solana dip to $55 on December 13?", "SOL", 55.0),
+    ]
+    for q, exp_asset, barrier in down_cases:
+        res = parse_crypto_market(question=q, end_date_raw=_iso_after(24), now_utc=NOW)
+        assert res.ok, f"Expected ok for {q!r}, got {res}"
+        assert res.parsed is not None
+        assert res.parsed.asset == exp_asset
+        assert res.parsed.market_type == MarketType.ONE_TOUCH_DOWN
+        assert res.parsed.strike_low == pytest.approx(barrier)
+
+
+def test_reject_short_term_horizon_and_ambiguous_titles() -> None:
+    # Up or Down / 5m / 15m / 1h / 4h -> SKIP_SHORT_TERM
+    for q in [
+        "Bitcoin Up or Down - December 13, 12:00PM-12:15PM ET",
+        "BTC 15m Up or Down",
+        "Will ETH go up in the next 1h?",
+        "SOL 4h candle green?",
+        "BTC 5m price action",
+    ]:
+        res = parse_crypto_market(question=q, end_date_raw=_iso_after(48), now_utc=NOW)
+        assert not res.ok
+        assert res.skip_action == "SKIP_SHORT_TERM", f"{q!r} -> {res}"
+
+    # < 6h expiry -> SKIP_SHORT_TERM
+    res_3h = parse_crypto_market(
+        question="Will the price of Bitcoin be above $48,000 on December 13?",
+        end_date_raw=_iso_after(3.0),
+        now_utc=NOW,
+    )
+    assert not res_3h.ok and res_3h.skip_action == "SKIP_SHORT_TERM"
+
+    # > 14d expiry or missing endDate -> SKIP_HORIZON
+    res_20d = parse_crypto_market(
+        question="Will BTC be above $100,000 on Jan 3?",
+        end_date_raw=_iso_after(20 * 24),
+        now_utc=NOW,
+    )
+    assert not res_20d.ok and res_20d.skip_action == "SKIP_HORIZON"
+
+    res_no_end = parse_crypto_market(
+        question="Will BTC be above $100,000?",
+        end_date_raw=None,
+        now_utc=NOW,
+    )
+    assert not res_no_end.ok and res_no_end.skip_action == "SKIP_HORIZON"
+
+    # Ambiguous / non-price / cross-pair / race markets -> SKIP_PARSE
+    bad_questions = [
+        "Will ETH/BTC reach 0.0355 December 7-13?",
+        "Will Bitcoin dominance be between 53.00% and 54.00% on December 18?",
+        "Bitcoin ETF Flows on December 14?",
+        "Will the Bitcoin difficulty adjustment at block 979,776 be down more than 7%?",
+        "Will Bitcoin have 4 green days the week of December 7?",
+        "Will BTC hit $100k before dropping to $50k?",
+        "Will BTC not be above $50,000 on Dec 18?",
+        "Will SOL flip ETH by Dec 19?",
+        "Will Bitcoin reach a new all-time high this week?",
+        "Will Bitcoin rally strongly on December 18?",
+    ]
+    for q in bad_questions:
+        res = parse_crypto_market(question=q, end_date_raw=_iso_after(48), now_utc=NOW)
+        assert not res.ok, f"Should reject {q!r}"
+        assert res.skip_action == "SKIP_PARSE", f"{q!r} -> {res}"
+
+
+def test_already_touched_barrier_filter() -> None:
+    up = parse_crypto_market(
+        question="Will BTC reach $50,000 before Dec 18?",
+        end_date_raw=_iso_after(48),
+        now_utc=NOW,
+    ).parsed
+    assert up is not None
+    # Spot above barrier -> touched
+    assert check_already_touched(up, spot_price=50100.0, buffer_pct=0.0025)[0] is True
+    # Spot within 0.25% (49900 >= 50000 * 0.9975 = 49875) -> touched
+    assert check_already_touched(up, spot_price=49900.0, buffer_pct=0.0025)[0] is True
+    # Spot safely below -> ok
+    assert check_already_touched(up, spot_price=48000.0, buffer_pct=0.0025)[0] is False
+
+    down = parse_crypto_market(
+        question="Will ETH dip to $1,400 before Dec 18?",
+        end_date_raw=_iso_after(48),
+        now_utc=NOW,
+    ).parsed
+    assert down is not None
+    assert check_already_touched(down, spot_price=1395.0, buffer_pct=0.0025)[0] is True
+    assert check_already_touched(down, spot_price=1402.0, buffer_pct=0.0025)[0] is True
+    assert check_already_touched(down, spot_price=1500.0, buffer_pct=0.0025)[0] is False
+
+
+# ---------------------------------------------------------------------------
+# 2. Mathematical Pricing Engine & IV Surface Tests
+# ---------------------------------------------------------------------------
+
+
+def test_expiry_probability_symmetry_and_partition() -> None:
+    F = 50000.0
+    K = 52000.0
+    T = 7.0 / 365.0
+    sigma = 0.65
+
+    assert norm_cdf(0.0) == pytest.approx(0.5, abs=1e-12)
+    assert norm_cdf(1.5) + norm_cdf(-1.5) == pytest.approx(1.0, abs=1e-12)
+
+    p_above = prob_expiry_above(F, K, T, sigma)
+    p_below = prob_expiry_below(F, K, T, sigma)
+    assert p_above + p_below == pytest.approx(1.0, abs=1e-9)
+
+    # Full partition: (< 46k) + [46k, 54k] + (> 54k) == 1.0
+    p_lo = prob_expiry_below(F, 46000.0, T, sigma)
+    p_mid = prob_expiry_range(F, 46000.0, 54000.0, T, sigma)
+    p_hi = prob_expiry_above(F, 54000.0, T, sigma)
+    assert p_lo + p_mid + p_hi == pytest.approx(1.0, abs=1e-9)
+
+
+def test_one_touch_properties_and_overflow_safety() -> None:
+    F = 50000.0
+    T = 7.0 / 365.0
+    sigma = 0.60
+
+    # Near strike: ONE_TOUCH strictly > EXPIRY and ~2x EXPIRY
+    H = 52000.0
+    p_exp_up = prob_expiry_above(F, H, T, sigma)
+    p_ot_up = prob_one_touch_up(F, H, T, sigma)
+    assert p_ot_up > p_exp_up
+    assert 1.85 < (p_ot_up / p_exp_up) < 2.15
+
+    L = 48000.0
+    p_exp_dn = prob_expiry_below(F, L, T, sigma)
+    p_ot_dn = prob_one_touch_down(F, L, T, sigma)
+    assert p_ot_dn > p_exp_dn
+    assert 1.85 < (p_ot_dn / p_exp_dn) < 2.15
+
+    # Approaches 1.0 (clamped to 0.999) as barrier approaches spot/forward
+    assert prob_one_touch_up(F, F * 1.0001, T, sigma) > 0.99
+    assert prob_one_touch_down(F, F * 0.9999, T, sigma) > 0.99
+
+    # Far deep downward barrier: no overflow, clean clamped 0.001
+    p_extreme_dn = prob_one_touch_down(50000.0, 50.0, T, sigma)
+    assert math.isfinite(p_extreme_dn)
+    assert p_extreme_dn == pytest.approx(0.001)
+
+
+def test_iv_surface_smile_and_total_variance_interpolation() -> None:
+    t1_dt = NOW + timedelta(days=2)
+    t2_dt = NOW + timedelta(days=10)
+    t_mid_dt = NOW + timedelta(days=6)
+
+    quotes = [
+        # T1 = 2d, F1 = 50000
+        OptionQuote(expiry_utc=t1_dt, strike=45000.0, mark_iv=0.70, underlying_price=50000.0, option_type="P"),
+        OptionQuote(expiry_utc=t1_dt, strike=50000.0, mark_iv=0.60, underlying_price=50000.0, option_type="C"),
+        OptionQuote(expiry_utc=t1_dt, strike=55000.0, mark_iv=0.68, underlying_price=50000.0, option_type="C"),
+        # T2 = 10d, F2 = 50200
+        OptionQuote(expiry_utc=t2_dt, strike=45000.0, mark_iv=0.76, underlying_price=50200.0, option_type="P"),
+        OptionQuote(expiry_utc=t2_dt, strike=50200.0, mark_iv=0.64, underlying_price=50200.0, option_type="C"),
+        OptionQuote(expiry_utc=t2_dt, strike=55000.0, mark_iv=0.72, underlying_price=50200.0, option_type="C"),
+    ]
+    surface = IVSurface.from_quotes(asset="BTC", spot_price=49950.0, quotes=quotes, now_utc=NOW)
+
+    # Check exact total variance interpolation at T = 6d (alpha = 0.5 between 2d and 10d) at K = 45000
+    t1 = 2.0 / 365.0
+    t2 = 10.0 / 365.0
+    t_mid = 6.0 / 365.0
+    expected_w = 0.5 * (0.70**2 * t1) + 0.5 * (0.76**2 * t2)
+    expected_iv = math.sqrt(expected_w / t_mid)
+
+    pt = surface.interpolate(strike=45000.0, t_years=t_mid)
+    assert pt.ok
+    assert pt.iv == pytest.approx(expected_iv, rel=1e-4)
+    assert pt.forward == pytest.approx(50100.0, rel=1e-4)
+
+    # Wing clamping: strike far below 45000 clamps safely to left wing IV
+    pt_wing = surface.interpolate(strike=20000.0, t_years=t1)
+    assert pt_wing.ok
+    assert pt_wing.iv == pytest.approx(0.70, abs=1e-6)
+
+    # T < T1 (1 day < 2 days, nearest expiry <= 7d) -> uses nearest expiry cleanly
+    pt_front = surface.interpolate(strike=50000.0, t_years=1.0 / 365.0)
+    assert pt_front.ok
+    assert pt_front.iv == pytest.approx(0.60, abs=1e-6)
+
+    # T > T_max (15d > 10d) -> unavailable
+    pt_far = surface.interpolate(strike=50000.0, t_years=15.0 / 365.0)
+    assert not pt_far.ok
+
+    # Full pricing pipeline through price_parsed_market
+    parsed = parse_crypto_market(
+        question="Will BTC be above $50,000 on Dec 19?",
+        end_date_raw=t_mid_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        now_utc=NOW,
+    ).parsed
+    assert parsed is not None
+    priced = price_parsed_market(parsed, surface, now_utc=NOW)
+    assert priced.ok and priced.prob_yes is not None and priced.prob_no is not None
+    assert priced.prob_yes + priced.prob_no == pytest.approx(1.0, abs=1e-6)
+
+
+def test_deribit_instrument_parsing() -> None:
+    btc = parse_deribit_instrument_name("BTC-18DEC26-50000-C")
+    assert btc == ("BTC", datetime(2026, 12, 18, 8, 0, tzinfo=timezone.utc), 50000.0, "C")
+
+    sol = parse_deribit_instrument_name("SOL_USDC-25DEC26-57d5-P")
+    assert sol == ("SOL", datetime(2026, 12, 25, 8, 0, tzinfo=timezone.utc), 57.5, "P")
+
+    quotes = parse_deribit_book_summary(
+        [
+            {"instrument_name": "SOL_USDC-25DEC26-60-C", "mark_iv": 110.5, "underlying_price": 58.0, "open_interest": 100},
+            {"instrument_name": "BTC-25DEC26-50000-C", "mark_iv": 60.0, "underlying_price": 48000.0},
+            {"instrument_name": "SOL_USDC-25DEC26-99-C", "mark_iv": 0.0, "underlying_price": 58.0},
+        ],
+        target_asset="SOL",
+    )
+    assert len(quotes) == 1
+    assert quotes[0].mark_iv == pytest.approx(1.105)
+    assert quotes[0].strike == pytest.approx(60.0)
+
+
+# ---------------------------------------------------------------------------
+# 3. Risk Management, Resolver & Accounting Tests
+# ---------------------------------------------------------------------------
+
+
+def test_risk_filters_asset_cap_suspect_edge_and_spread() -> None:
+    cfg = CryptoBotConfig()
+
+    # Wide spread -> SKIP_SPREAD
+    ev_spr = evaluate_side_entry(
+        side="YES",
+        asset="BTC",
+        book=_make_book(0.40, 0.48),
+        p_side=0.65,
+        current_equity_usd=2000.0,
+        cash_usd=2000.0,
+        current_asset_exposure_usd=0.0,
+        current_total_exposure_usd=0.0,
+        cfg=cfg,
+    )
+    assert not ev_spr.eligible and ev_spr.action == "SKIP_SPREAD"
+
+    # Thin book (< $100) -> SKIP_LIQUIDITY
+    ev_liq = evaluate_side_entry(
+        side="YES",
+        asset="BTC",
+        book=_make_book(0.48, 0.50, size_shares=80.0),  # $40 depth
+        p_side=0.65,
+        current_equity_usd=2000.0,
+        cash_usd=2000.0,
+        current_asset_exposure_usd=0.0,
+        current_total_exposure_usd=0.0,
+        cfg=cfg,
+    )
+    assert not ev_liq.eligible and ev_liq.action == "SKIP_LIQUIDITY"
+
+    # Suspect edge (> 35%) -> SKIP_SUSPECT_EDGE
+    ev_susp = evaluate_side_entry(
+        side="YES",
+        asset="ETH",
+        book=_make_book(0.28, 0.30),
+        p_side=0.80,  # ~49.6% edge
+        current_equity_usd=2000.0,
+        cash_usd=2000.0,
+        current_asset_exposure_usd=0.0,
+        current_total_exposure_usd=0.0,
+        cfg=cfg,
+    )
+    assert not ev_susp.eligible and ev_susp.action == "SKIP_SUSPECT_EDGE"
+
+    # Anti-correlation per-asset cap (SOL max $200, already at $195 -> < $10 room) -> SKIP_ASSET_CAP
+    ev_cap = evaluate_side_entry(
+        side="YES",
+        asset="SOL",
+        book=_make_book(0.48, 0.50),
+        p_side=0.62,
+        current_equity_usd=2000.0,
+        cash_usd=1805.0,
+        current_asset_exposure_usd=195.0,
+        current_total_exposure_usd=195.0,
+        cfg=cfg,
+    )
+    assert not ev_cap.eligible and ev_cap.action == "SKIP_ASSET_CAP"
+
+    # Clean valid entry -> BUY capped at max_trade_usd ($45)
+    ev_ok = evaluate_side_entry(
+        side="NO",
+        asset="BTC",
+        book=_make_book(0.48, 0.50),
+        p_side=0.62,
+        current_equity_usd=2000.0,
+        cash_usd=2000.0,
+        current_asset_exposure_usd=0.0,
+        current_total_exposure_usd=0.0,
+        cfg=cfg,
+    )
+    assert ev_ok.eligible and ev_ok.action == "BUY"
+    assert ev_ok.size_usd == pytest.approx(45.0)
+    assert ev_ok.net_edge is not None and ev_ok.net_edge >= 0.07
+
+    # pick_best_side picks the eligible NO side over ineligible YES side
+    ev_bad_yes = evaluate_side_entry(
+        side="YES",
+        asset="BTC",
+        book=_make_book(0.48, 0.50),
+        p_side=0.38,
+        current_equity_usd=2000.0,
+        cash_usd=2000.0,
+        current_asset_exposure_usd=0.0,
+        current_total_exposure_usd=0.0,
+        cfg=cfg,
+    )
+    best = pick_best_side(ev_bad_yes, ev_ok)
+    assert best.side == "NO" and best.eligible
+
+
+def test_two_circuit_resolver_clob_and_gamma() -> None:
+    clob_win = {
+        "closed": True,
+        "tokens": [
+            {"token_id": "tok_yes", "outcome": "Yes", "price": 1.0, "winner": True},
+            {"token_id": "tok_no", "outcome": "No", "price": 0.0, "winner": False},
+        ],
+    }
+    ok_w, px_w, note_w = resolve_position_from_sources(clob_win, None, "tok_yes", "YES")
+    assert ok_w and px_w == 1.0 and "WIN" in note_w
+
+    ok_l, px_l, note_l = resolve_position_from_sources(clob_win, None, "tok_no", "NO")
+    assert ok_l and px_l == 0.0 and "LOSS" in note_l
+
+    gamma_win = {
+        "closed": True,
+        "clobTokenIds": '["tok_yes", "tok_no"]',
+        "outcomes": '["Yes", "No"]',
+        "outcomePrices": '["0", "1"]',
+    }
+    ok_g, px_g, note_g = resolve_position_from_sources(None, gamma_win, "tok_no", "NO")
+    assert ok_g and px_g == 1.0 and "WIN" in note_g
+
+
+@pytest.mark.asyncio
+async def test_db_buy_resolve_and_accounting_invariant(tmp_path: Path) -> None:
+    db = CryptoDB(tmp_path / "sim_crypto.db")
+    await db.connect()
+    try:
+        await db.init_bot_state("poly_crypto", 2000.0)
+        acc0 = await db.check_accounting("poly_crypto")
+        assert acc0["accounting_ok"] is True
+
+        # Open 2 positions (BTC + ETH)
+        p1_id, cash1 = await db.open_position_and_log_buy(
+            bot_id="poly_crypto",
+            event_slug="btc-dec18",
+            condition_id="0xcond_btc",
+            question="Will BTC be above $50,000 on Dec 18?",
+            asset="BTC",
+            market_type="EXPIRY_ABOVE",
+            strike_low=50000.0,
+            strike_high=None,
+            strike_label="> $50,000",
+            end_date="2026-12-18T17:00:00Z",
+            spot_at_entry=48000.0,
+            forward_at_entry=48050.0,
+            iv_at_entry=0.62,
+            side="YES",
+            token_id="tok_btc_yes",
+            shares=88.8889,
+            entry_vwap=0.50,
+            effective_price=0.50625,
+            model_prob=0.60,
+            edge_at_entry=0.09375,
+            cost_usd=45.0,
+            fee_usd=0.5556,
+            note="spot=48000;iv=62%",
+        )
+        assert p1_id > 0
+        assert cash1 == pytest.approx(1955.0)
+
+        # Duplicate open position on same condition_id must be rejected
+        with pytest.raises(ValueError, match="Open position already exists"):
+            await db.open_position_and_log_buy(
+                bot_id="poly_crypto",
+                event_slug="btc-dec18",
+                condition_id="0xcond_btc",
+                question="Will BTC be above $50,000 on Dec 18?",
+                asset="BTC",
+                market_type="EXPIRY_ABOVE",
+                strike_low=50000.0,
+                strike_high=None,
+                strike_label="> $50,000",
+                end_date="2026-12-18T17:00:00Z",
+                spot_at_entry=48000.0,
+                forward_at_entry=48050.0,
+                iv_at_entry=0.62,
+                side="NO",
+                token_id="tok_btc_no",
+                shares=40.0,
+                entry_vwap=0.50,
+                effective_price=0.50625,
+                model_prob=0.60,
+                edge_at_entry=0.09375,
+                cost_usd=20.0,
+                fee_usd=0.25,
+            )
+
+        p2_id, cash2 = await db.open_position_and_log_buy(
+            bot_id="poly_crypto",
+            event_slug="eth-dec18",
+            condition_id="0xcond_eth",
+            question="Will ETH dip to $1,300 before Dec 18?",
+            asset="ETH",
+            market_type="ONE_TOUCH_DOWN",
+            strike_low=1300.0,
+            strike_high=None,
+            strike_label="↓ $1,300",
+            end_date="2026-12-18T17:00:00Z",
+            spot_at_entry=1480.0,
+            forward_at_entry=1482.0,
+            iv_at_entry=0.75,
+            side="NO",
+            token_id="tok_eth_no",
+            shares=40.0,
+            entry_vwap=0.74,
+            effective_price=0.75,
+            model_prob=0.84,
+            edge_at_entry=0.09,
+            cost_usd=30.0,
+            fee_usd=0.37,
+            note="spot=1480;iv=75%",
+        )
+        assert p2_id > p1_id
+        assert cash2 == pytest.approx(1925.0)
+
+        acc1 = await db.check_accounting("poly_crypto")
+        assert acc1["accounting_ok"] is True
+
+        # Resolve #1 as WIN ($1.00) and #2 as LOSS ($0.00)
+        open_pos = await db.get_open_positions("poly_crypto")
+        pos_btc = next(p for p in open_pos if p["id"] == p1_id)
+        pos_eth = next(p for p in open_pos if p["id"] == p2_id)
+
+        payout1, pnl1, cash_after_1 = await db.resolve_position(
+            bot_id="poly_crypto", position=pos_btc, settlement_price=1.0, note="resolved_binary (WIN)"
+        )
+        assert payout1 == pytest.approx(88.8889)
+        assert pnl1 == pytest.approx(43.8889)
+        assert cash_after_1 == pytest.approx(1925.0 + 88.8889)
+
+        payout2, pnl2, cash_after_2 = await db.resolve_position(
+            bot_id="poly_crypto", position=pos_eth, settlement_price=0.0, note="resolved_binary (LOSS)"
+        )
+        assert payout2 == pytest.approx(0.0)
+        assert pnl2 == pytest.approx(-30.0)
+        assert cash_after_2 == pytest.approx(cash_after_1)
+
+        acc_final = await db.check_accounting("poly_crypto")
+        assert acc_final["accounting_ok"] is True
+        assert acc_final["realized_pnl_usd"] == pytest.approx(13.8889, abs=1e-3)
+        assert acc_final["actual_equity_usd"] == pytest.approx(2013.8889, abs=1e-3)
+        assert len(await db.get_open_positions("poly_crypto")) == 0
+    finally:
+        await db.close()

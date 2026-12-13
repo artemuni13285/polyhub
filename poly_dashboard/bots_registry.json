@@ -1,0 +1,91 @@
+{
+  "ssh_host": "equicore-server",
+  "proxy_ssh_host": "poly-riga",
+  "collector_remote_path": "~/sim_bots/hub_collector.py",
+  "refresh_interval_seconds": 30,
+  "bots": [
+    {
+      "id": "poly_copy",
+      "name": "Копитрейдер",
+      "subtitle": "Копирование сделок китов Polymarket",
+      "strategy_type": "Copy Trading",
+      "module_type": "poly_copy",
+      "icon": "users",
+      "accent_color": "#38bdf8",
+      "db_path": "/root/sim_bots/poly_copy/data/sim_bots.db",
+      "container_name": "sim_poly_copy",
+      "enabled": true,
+      "archived": false,
+      "extra_files": {
+        "config_path": "/root/sim_bots/poly_copy/config.json"
+      }
+    },
+    {
+      "id": "poly_weather",
+      "name": "Погода v2",
+      "subtitle": "Ансамблевый прогноз температур (METAR + Open-Meteo)",
+      "strategy_type": "Weather Quant",
+      "module_type": "poly_weather",
+      "icon": "cloud-sun",
+      "accent_color": "#10b981",
+      "db_path": "/root/sim_bots/poly_weather/data/sim_weather.db",
+      "container_name": "sim_poly_weather",
+      "enabled": true,
+      "archived": false,
+      "extra_files": {
+        "station_bias_path": "/root/sim_bots/poly_weather/data/station_bias.json",
+        "stations_path": "/root/sim_bots/poly_weather/stations.json",
+        "config_path": "/root/sim_bots/poly_weather/config.json"
+      }
+    },
+    {
+      "id": "poly_crypto",
+      "name": "Крипто-опционы",
+      "subtitle": "Опционная поверхность IV Deribit vs Polymarket (BTC / ETH / SOL, 6ч–14д)",
+      "strategy_type": "Crypto Options",
+      "module_type": "poly_crypto",
+      "icon": "candlestick",
+      "accent_color": "#8b5cf6",
+      "db_path": "/root/sim_bots/poly_crypto/data/sim_crypto.db",
+      "container_name": "sim_poly_crypto",
+      "enabled": true,
+      "archived": false,
+      "extra_files": {
+        "config_path": "/root/sim_bots/poly_crypto/config.json"
+      }
+    },
+    {
+      "id": "poly_sport",
+      "name": "Спорт-Value",
+      "subtitle": "Перекосы спортивных рынков Polymarket против sharp-линии Pinnacle (Power Devig)",
+      "strategy_type": "Sports Value",
+      "module_type": "poly_sport",
+      "icon": "trophy",
+      "accent_color": "#f59e0b",
+      "db_path": "/root/sim_bots/poly_sport/data/sim_sport.db",
+      "container_name": "sim_poly_sport",
+      "enabled": true,
+      "archived": false,
+      "extra_files": {
+        "config_path": "/root/sim_bots/poly_sport/config.json"
+      }
+    },
+    {
+      "id": "poly_news",
+      "name": "Снайпер новостей",
+      "subtitle": "RSS-триггеры + Vertex AI Stage 1 & Скептик с Grounding",
+      "strategy_type": "News AI Sniper",
+      "module_type": "poly_news",
+      "icon": "zap",
+      "accent_color": "#a855f7",
+      "db_path": "/root/sim_bots/poly_news/data/sim_news.db",
+      "container_name": "sim_poly_news",
+      "enabled": true,
+      "archived": true,
+      "extra_files": {
+        "feeds_path": "/root/sim_bots/poly_news/feeds.json",
+        "config_path": "/root/sim_bots/poly_news/config.json"
+      }
+    }
+  ]
+}

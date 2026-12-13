@@ -1,0 +1,1945 @@
+#!/usr/bin/env python3
+"""Module 1: Polymarket Paper-Mode Copy-Trading Simulator Daemon (bot_poly_copy.py).
+
+Strictly read-only / Paper Mode: no private keys, no real orders.
+Polls Polymarket Data API v2 for tracked wallets, simulates 8s reaction latency,
+calculates live CLOB orderbook VWAP & slippage, deducts 1.25% fees, checks Gamma API
+for market resolution, enforces risk kill-switches, and reports via Telegram.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import signal
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from src.config import BotConfig, load_config
+from src.cross_bot_guard import check_sibling_opposite_position
+from src.db import BotState, Position, SimDatabase, TrackedWallet
+from src.orderbook import (
+    get_best_bid,
+    simulate_buy_from_book,
+    simulate_sell_from_book,
+)
+from src.polymarket_api import (
+    PolymarketAPIError,
+    PolymarketClient,
+    evaluate_market_horizon,
+    parse_market_resolution,
+    resolve_position_from_sources,
+)
+from src.telegram_bot import (
+    TelegramNotifier,
+    esc,
+    format_position_win_potential_line,
+    format_positions_portfolio_summary,
+    short_addr,
+)
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+logger = logging.getLogger("poly_copy")
+
+
+@dataclass(slots=True)
+class PositionValuation:
+    position: Position
+    mark_price: float
+    mark_value_usd: float
+    unrealized_pnl_usd: float
+    price_source: str  # "best_bid" | "resolved" | "fallback_entry"
+
+
+@dataclass(slots=True)
+class PortfolioSnapshot:
+    state: BotState
+    valuations: list[PositionValuation]
+    open_cost_usd: float
+    open_value_usd: float
+    equity_usd: float
+    unrealized_pnl_usd: float
+    total_pnl_usd: float
+    total_pnl_pct: float
+    daily_pnl_usd: float
+    daily_pnl_pct: float
+    drawdown_usd: float
+    drawdown_pct: float
+
+
+class PolyCopyBot:
+    """Async Paper-Mode Copy-Trading Simulator for Polymarket."""
+
+    def __init__(self, cfg: BotConfig) -> None:
+        self.cfg = cfg
+        self.tz = ZoneInfo(cfg.timezone)
+        self.db = SimDatabase(cfg.db_path)
+        self.api = PolymarketClient(timeout=15.0, max_retries=2)
+        self.tg = TelegramNotifier(cfg.telegram_bot_token, cfg.telegram_chat_id)
+
+        self.stop_event = asyncio.Event()
+        self._trade_lock = asyncio.Lock()
+        self._in_flight_txs: set[str] = set()
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._consecutive_api_errors: int = 0
+        self._wallet_labels: dict[str, str] = {}
+
+    def _today_local_str(self) -> str:
+        return datetime.now(self.tz).strftime("%Y-%m-%d")
+
+    def _wallet_label(self, address: str) -> str:
+        return self._wallet_labels.get(address.lower(), short_addr(address))
+
+    def _spawn_bg_task(self, coro: Any) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+    async def startup(self) -> None:
+        await self.db.connect()
+        await self.api.start()
+        await self.tg.start()
+
+        today_str = self._today_local_str()
+        state = await self.db.ensure_bot_state(
+            bot_id=self.cfg.bot_id,
+            initial_balance_usd=self.cfg.initial_balance_usd,
+            today_local_date=today_str,
+        )
+
+        now_ts = int(time.time())
+        wallets = await self.db.sync_tracked_wallets(
+            wallets=self.cfg.tracked_wallets,
+            now_ts=now_ts,
+            max_catchup_sec=self.cfg.max_catchup_sec,
+        )
+        self._wallet_labels = {w.address.lower(): (w.label or short_addr(w.address)) for w in wallets}
+
+        logger.info(
+            "Инициализировано состояние бота %s: cash=$%.2f, peak=$%.2f, active=%s, wallets=%d, "
+            "trade_size=$%.2f, max_open_per_whale=%d, poll=%.1fs (step=%.2fs)",
+            state.bot_id,
+            state.cash_usd,
+            state.peak_equity_usd,
+            state.is_active,
+            len(wallets),
+            self.cfg.trade_size_usd,
+            self.cfg.max_open_positions_per_whale,
+            self.cfg.poll_interval_sec,
+            self.cfg.wallet_poll_delay_sec,
+        )
+        if not wallets:
+            logger.warning(
+                "Список tracked_wallets пуст! Добавьте 3-5 кошельков в config.json или через --add-wallet."
+            )
+
+        # Geoblock check at startup
+        try:
+            geoblock = await self.api.check_geoblock()
+            logger.info(
+                "Geoblock check: blocked=%s ip=%s country=%s region=%s",
+                geoblock["blocked"],
+                geoblock["ip"],
+                geoblock["country"],
+                geoblock["region"],
+            )
+        except PolymarketAPIError as exc:
+            logger.warning("Geoblock check failed: %s", exc)
+            geoblock = {"blocked": True, "ip": "error", "country": "?", "region": "?"}
+
+        # Register Telegram commands
+        self.tg.register_command("status", self.cmd_status)
+        self.tg.register_command("positions", self.cmd_positions)
+        self.tg.register_command("stats", self.cmd_stats)
+        self.tg.register_command("pause", self.cmd_pause)
+        self.tg.register_command("resume", self.cmd_resume)
+        self.tg.register_command("help", self.cmd_help)
+        self.tg.register_command("start", self.cmd_help)
+
+        tg_sent = await self.tg.notify_startup(
+            bot_id=self.cfg.bot_id,
+            geoblock=geoblock,
+            wallets_count=len(wallets),
+            cash_usd=state.cash_usd,
+            is_active=state.is_active,
+            pause_reason=state.pause_reason,
+        )
+        if tg_sent:
+            logger.info("Стартовое сообщение успешно отправлено в Telegram (chat_id=%s)", self.cfg.telegram_chat_id)
+        elif self.tg.enabled:
+            logger.warning("Не удалось отправить стартовое сообщение в Telegram (chat_id=%s)", self.cfg.telegram_chat_id)
+
+    async def shutdown(self) -> None:
+        logger.info("Остановка бота %s...", self.cfg.bot_id)
+        self.stop_event.set()
+        if self._bg_tasks:
+            for task in list(self._bg_tasks):
+                task.cancel()
+            await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
+        await self.tg.close()
+        await self.api.close()
+        await self.db.close()
+        logger.info("Бот %s корректно остановлен.", self.cfg.bot_id)
+
+    async def run_forever(self) -> None:
+        await self.startup()
+        loops = [
+            asyncio.create_task(self.poll_wallets_loop(), name="poll_wallets"),
+            asyncio.create_task(self.resolution_loop(), name="resolution_loop"),
+            asyncio.create_task(self.kill_switch_loop(), name="kill_switch_loop"),
+            asyncio.create_task(self.daily_report_loop(), name="daily_report_loop"),
+            asyncio.create_task(self.tg.run_polling_loop(self.stop_event), name="telegram_poll"),
+        ]
+        try:
+            await self.stop_event.wait()
+        finally:
+            for task in loops:
+                task.cancel()
+            await asyncio.gather(*loops, return_exceptions=True)
+            await self.shutdown()
+
+    async def _sleep_cancelable(self, seconds: float) -> None:
+        try:
+            await asyncio.wait_for(self.stop_event.wait(), timeout=seconds)
+        except asyncio.TimeoutError:
+            pass
+
+    # ------------------------------------------------------------------
+    # Error tracking & Kill-Switch
+    # ------------------------------------------------------------------
+    async def _record_api_success(self) -> None:
+        self._consecutive_api_errors = 0
+
+    async def _record_api_error(self, context: str, exc: Exception) -> None:
+        self._consecutive_api_errors += 1
+        logger.error(
+            "Критическая ошибка API (%d/%d) [%s]: %s",
+            self._consecutive_api_errors,
+            self.cfg.max_consecutive_api_errors,
+            context,
+            exc,
+        )
+        if self._consecutive_api_errors >= self.cfg.max_consecutive_api_errors:
+            state = await self.db.get_bot_state(self.cfg.bot_id)
+            if state and state.is_active:
+                reason = (
+                    f"{self._consecutive_api_errors} consecutive critical API errors "
+                    f"(last in {context}: {str(exc)[:140]})"
+                )
+                await self._trigger_kill_switch(reason, snapshot=None)
+
+    async def _trigger_kill_switch(
+        self,
+        reason: str,
+        snapshot: PortfolioSnapshot | None = None,
+    ) -> None:
+        await self.db.set_bot_active(self.cfg.bot_id, is_active=False, pause_reason=reason)
+        logger.critical("KILL-SWITCH СРАБОТАЛ: %s", reason)
+
+        if snapshot is None:
+            state = await self.db.get_bot_state(self.cfg.bot_id)
+            open_cost = await self.db.get_total_open_cost(self.cfg.bot_id)
+            cash = state.cash_usd if state else 0.0
+            equity = cash + open_cost
+            peak = state.peak_equity_usd if state else equity
+            daily_start = state.daily_start_equity_usd if state else equity
+            daily_pnl = equity - daily_start
+            daily_pct = (daily_pnl / daily_start * 100.0) if daily_start > 0 else 0.0
+            dd_pct = ((peak - equity) / peak * 100.0) if peak > 0 else 0.0
+        else:
+            equity = snapshot.equity_usd
+            cash = snapshot.state.cash_usd
+            daily_pnl = snapshot.daily_pnl_usd
+            daily_pct = snapshot.daily_pnl_pct
+            peak = snapshot.state.peak_equity_usd
+            dd_pct = snapshot.drawdown_pct
+
+        await self.tg.notify_kill_switch(
+            reason=reason,
+            equity_usd=equity,
+            cash_usd=cash,
+            daily_pnl_usd=daily_pnl,
+            daily_pnl_pct=daily_pct,
+            peak_equity_usd=peak,
+            drawdown_pct=dd_pct,
+        )
+
+    # ------------------------------------------------------------------
+    # Portfolio valuation (cash + live best bids)
+    # ------------------------------------------------------------------
+    async def compute_portfolio_snapshot(self, update_watermarks: bool = False) -> PortfolioSnapshot:
+        state = await self.db.get_bot_state(self.cfg.bot_id)
+        assert state is not None
+        open_positions = await self.db.get_open_positions(self.cfg.bot_id)
+
+        valuations: list[PositionValuation] = []
+        open_cost_usd = 0.0
+        open_value_usd = 0.0
+
+        # Cache books & market metadata within one valuation pass
+        book_cache: dict[str, dict[str, Any] | None] = {}
+        clob_market_cache: dict[str, dict[str, Any] | None] = {}
+        gamma_cache: dict[str, dict[str, Any] | None] = {}
+
+        for pos in open_positions:
+            open_cost_usd += pos.cost_usd
+            if pos.token_id not in book_cache:
+                try:
+                    book_cache[pos.token_id] = await self.api.get_orderbook(pos.token_id)
+                except PolymarketAPIError:
+                    book_cache[pos.token_id] = None
+
+            book = book_cache[pos.token_id]
+            best_bid = get_best_bid(book) if book is not None else None
+            price_source = "best_bid"
+
+            if best_bid is not None:
+                mark_price = best_bid
+            else:
+                # If CLOB book is missing/empty (e.g., market just closed), inspect CLOB & Gamma before defaulting
+                if pos.condition_id not in clob_market_cache:
+                    try:
+                        clob_market_cache[pos.condition_id] = await self.api.get_clob_market(
+                            pos.condition_id
+                        )
+                    except PolymarketAPIError:
+                        clob_market_cache[pos.condition_id] = None
+
+                clob_mkt = clob_market_cache[pos.condition_id]
+                is_res, settle_px, _ = resolve_position_from_sources(
+                    clob_mkt, None, pos.token_id, pos.outcome
+                )
+                if not is_res:
+                    if pos.condition_id not in gamma_cache:
+                        try:
+                            gamma_cache[pos.condition_id] = await self.api.get_market_by_condition(
+                                pos.condition_id, include_closed=True
+                            )
+                        except PolymarketAPIError:
+                            gamma_cache[pos.condition_id] = None
+                    is_res, settle_px, _ = resolve_position_from_sources(
+                        clob_mkt, gamma_cache[pos.condition_id], pos.token_id, pos.outcome
+                    )
+
+                if is_res and settle_px is not None:
+                    mark_price = settle_px
+                    price_source = "resolved"
+                else:
+                    mark_price = pos.avg_entry_price
+                    price_source = "fallback_entry"
+
+            val = pos.shares * mark_price
+            open_value_usd += val
+            valuations.append(
+                PositionValuation(
+                    position=pos,
+                    mark_price=mark_price,
+                    mark_value_usd=val,
+                    unrealized_pnl_usd=val - pos.cost_usd,
+                    price_source=price_source,
+                )
+            )
+
+        equity_usd = state.cash_usd + open_value_usd
+
+        # Midnight local-time reset for daily_start_equity_usd & peak watermark update
+        today_str = self._today_local_str()
+        peak_equity = max(state.peak_equity_usd, equity_usd)
+        daily_start = state.daily_start_equity_usd
+        reset_date = state.daily_reset_date or today_str
+
+        if state.daily_reset_date != today_str:
+            daily_start = equity_usd
+            reset_date = today_str
+            logger.info("Новый торговый день (%s): daily_start_equity_usd = $%.2f", today_str, daily_start)
+
+        if update_watermarks and (
+            peak_equity != state.peak_equity_usd
+            or daily_start != state.daily_start_equity_usd
+            or reset_date != state.daily_reset_date
+        ):
+            await self.db.update_equity_watermarks(
+                bot_id=self.cfg.bot_id,
+                peak_equity_usd=peak_equity,
+                daily_start_equity_usd=daily_start,
+                daily_reset_date=reset_date,
+            )
+            state.peak_equity_usd = peak_equity
+            state.daily_start_equity_usd = daily_start
+            state.daily_reset_date = reset_date
+
+        unrealized_pnl = open_value_usd - open_cost_usd
+        total_pnl = equity_usd - state.initial_balance_usd
+        total_pnl_pct = (total_pnl / state.initial_balance_usd * 100.0) if state.initial_balance_usd > 0 else 0.0
+        daily_pnl = equity_usd - daily_start
+        daily_pnl_pct = (daily_pnl / daily_start * 100.0) if daily_start > 0 else 0.0
+        drawdown_usd = max(0.0, peak_equity - equity_usd)
+        drawdown_pct = (drawdown_usd / peak_equity * 100.0) if peak_equity > 0 else 0.0
+
+        return PortfolioSnapshot(
+            state=state,
+            valuations=valuations,
+            open_cost_usd=open_cost_usd,
+            open_value_usd=open_value_usd,
+            equity_usd=equity_usd,
+            unrealized_pnl_usd=unrealized_pnl,
+            total_pnl_usd=total_pnl,
+            total_pnl_pct=total_pnl_pct,
+            daily_pnl_usd=daily_pnl,
+            daily_pnl_pct=daily_pnl_pct,
+            drawdown_usd=drawdown_usd,
+            drawdown_pct=drawdown_pct,
+        )
+
+    # ------------------------------------------------------------------
+    # Loop 1: Wallet Activity Polling (every 12s)
+    # ------------------------------------------------------------------
+    async def poll_wallets_loop(self) -> None:
+        logger.info("Запущен цикл опроса кошельков (интервал %.1f сек)", self.cfg.poll_interval_sec)
+        while not self.stop_event.is_set():
+            cycle_start = time.monotonic()
+            try:
+                wallets = await self.db.get_active_wallets()
+                self._wallet_labels = {
+                    w.address.lower(): (w.label or short_addr(w.address)) for w in wallets
+                }
+                if wallets:
+                    any_success = False
+                    for idx, wallet in enumerate(wallets):
+                        if self.stop_event.is_set():
+                            break
+                        ok = await self._poll_single_wallet(wallet)
+                        if ok:
+                            any_success = True
+                        if (
+                            self.cfg.wallet_poll_delay_sec > 0
+                            and idx < len(wallets) - 1
+                            and not self.stop_event.is_set()
+                        ):
+                            await self._sleep_cancelable(self.cfg.wallet_poll_delay_sec)
+                    if any_success:
+                        await self._record_api_success()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                await self._record_api_error("poll_wallets_loop", exc)
+
+            elapsed = time.monotonic() - cycle_start
+            sleep_for = max(0.5, self.cfg.poll_interval_sec - elapsed)
+            await self._sleep_cancelable(sleep_for)
+
+    async def _poll_single_wallet(self, wallet: TrackedWallet) -> bool:
+        try:
+            # Small 5s overlap catches late-indexed same-second fills; tx_hash UNIQUE prevents duplicates
+            query_start = max(0, wallet.last_processed_ts - 5)
+            events, _ = await self.api.get_user_activity(
+                user=wallet.address,
+                activity_type="TRADE",
+                limit=100,
+                start=query_start,
+            )
+        except PolymarketAPIError as exc:
+            await self._record_api_error(f"activity:{wallet.label}", exc)
+            return False
+
+        # Filter strictly >= wallet.last_processed_ts and sort chronologically
+        fresh: list[dict[str, Any]] = []
+        for ev in events:
+            if str(ev.get("type") or "").upper() != "TRADE":
+                continue
+            ts = int(ev.get("timestamp") or 0)
+            if ts < wallet.last_processed_ts:
+                continue
+            fresh.append(ev)
+
+        fresh.sort(key=lambda e: int(e.get("timestamp") or 0))
+        max_ts = wallet.last_processed_ts
+
+        for ev in fresh:
+            ts = int(ev.get("timestamp") or 0)
+            if ts > max_ts:
+                max_ts = ts
+
+            tx_hash = str(ev.get("transaction_hash") or "").strip()
+            if not tx_hash:
+                continue
+            if tx_hash in self._in_flight_txs or await self.db.tx_exists(tx_hash):
+                continue
+
+            side = str(ev.get("side") or "").upper()
+            if side == "BUY":
+                await self._handle_whale_buy(wallet, ev)
+            elif side == "SELL":
+                await self._handle_whale_sell(wallet, ev)
+
+        if max_ts > wallet.last_processed_ts:
+            await self.db.update_wallet_ts(wallet.address, max_ts)
+
+        return True
+
+    # ------------------------------------------------------------------
+    # BUY Signal Handling
+    # ------------------------------------------------------------------
+    async def _check_whale_open_cap(
+        self,
+        source_wallet: str,
+        token_id: str,
+    ) -> tuple[bool, str]:
+        """Enforce max_open_positions_per_whale for NEW markets only.
+
+        Adding to an already-open position `(source_wallet, token_id)` is always allowed
+        by this guard (subject to market/total exposure limits).
+        """
+        limit = int(self.cfg.max_open_positions_per_whale or 0)
+        if limit <= 0:
+            return True, "disabled"
+
+        existing = await self.db.get_open_position_for_wallet_token(
+            self.cfg.bot_id, source_wallet, token_id
+        )
+        if existing is not None:
+            return True, "same_position_add"
+
+        open_cnt = await self.db.get_whale_open_positions_count(self.cfg.bot_id, source_wallet)
+        if open_cnt >= limit:
+            return False, f"whale_open_cap ({open_cnt} >= {limit})"
+        return True, "ok"
+
+    async def _check_buy_filters(
+        self,
+        condition_id: str,
+        wallet_price: float,
+        whale_usdc: float,
+    ) -> tuple[bool, str]:
+        state = await self.db.get_bot_state(self.cfg.bot_id)
+        if state is None or not state.is_active:
+            reason = state.pause_reason if state and state.pause_reason else "paused"
+            return False, f"bot_inactive ({reason})"
+
+        if whale_usdc < self.cfg.min_whale_trade_usd:
+            return False, f"whale_size_low (${whale_usdc:.2f} < ${self.cfg.min_whale_trade_usd:.2f})"
+
+        if not (self.cfg.min_whale_price <= wallet_price <= self.cfg.max_whale_price):
+            return (
+                False,
+                f"price_out_of_range (${wallet_price:.4f} not in "
+                f"[${self.cfg.min_whale_price:.2f}, ${self.cfg.max_whale_price:.2f}])",
+            )
+
+        market_cost = await self.db.get_market_open_cost(self.cfg.bot_id, condition_id)
+        if market_cost + self.cfg.trade_size_usd > self.cfg.max_market_exposure_usd + 1e-9:
+            return (
+                False,
+                f"market_limit (${market_cost:.2f} + ${self.cfg.trade_size_usd:.2f} > "
+                f"${self.cfg.max_market_exposure_usd:.2f})",
+            )
+
+        total_open = await self.db.get_total_open_cost(self.cfg.bot_id)
+        if total_open + self.cfg.trade_size_usd > self.cfg.max_total_open_usd + 1e-9:
+            return (
+                False,
+                f"max_open_limit (${total_open:.2f} + ${self.cfg.trade_size_usd:.2f} > "
+                f"${self.cfg.max_total_open_usd:.2f})",
+            )
+
+        if state.cash_usd - self.cfg.trade_size_usd < self.cfg.min_cash_reserve_usd - 1e-9:
+            return (
+                False,
+                f"cash_reserve_limit (cash=${state.cash_usd:.2f} - ${self.cfg.trade_size_usd:.2f} < "
+                f"${self.cfg.min_cash_reserve_usd:.2f})",
+            )
+
+        return True, "ok"
+
+    async def _check_market_horizon(
+        self,
+        condition_id: str,
+        ev: dict[str, Any] | None = None,
+    ) -> tuple[bool, str]:
+        """Verify market endDate resolves within max_days_to_resolution (via event metadata or cached Gamma API)."""
+        raw_end: str | None = None
+        if isinstance(ev, dict):
+            val = ev.get("endDate") or ev.get("end_date") or ev.get("endDateIso") or ev.get("end_date_iso")
+            if val:
+                raw_end = str(val).strip()
+
+        if not raw_end:
+            try:
+                raw_end = await self.api.get_market_end_date(condition_id)
+                await self._record_api_success()
+            except PolymarketAPIError as exc:
+                logger.warning("Не удалось получить endDate для %s: %s", condition_id[:16], exc)
+                await self._record_api_error(f"gamma_horizon:{condition_id[:12]}", exc)
+                return False, f"horizon_lookup_failed ({str(exc)[:100]})"
+
+        allowed, _days, reason = evaluate_market_horizon(
+            raw_end,
+            max_days=self.cfg.max_days_to_resolution,
+        )
+        return allowed, reason
+
+    async def _handle_whale_buy(self, wallet: TrackedWallet, ev: dict[str, Any]) -> None:
+        tx_hash = str(ev.get("transaction_hash") or "").strip()
+        condition_id = str(ev.get("condition_id") or "").strip()
+        token_id = str(ev.get("token_id") or "").strip()
+        outcome = str(ev.get("outcome") or "").strip()
+        question = str(ev.get("title") or ev.get("slug") or condition_id).strip()
+        wallet_price = float(ev.get("price") or 0.0)
+        whale_shares = float(ev.get("size") or 0.0)
+        whale_usdc = float(ev.get("usdc_size") or 0.0)
+        if whale_usdc <= 0.0 and whale_shares > 0.0 and wallet_price > 0.0:
+            whale_usdc = whale_shares * wallet_price
+
+        if not token_id or not condition_id or wallet_price <= 0.0:
+            await self.db.record_skip(
+                bot_id=self.cfg.bot_id,
+                action="SKIP_FILTER",
+                source_wallet=wallet.address,
+                tx_hash=tx_hash,
+                market_question=question,
+                token_id=token_id,
+                outcome=outcome,
+                wallet_price=wallet_price,
+                sim_price=None,
+                slippage_pct=None,
+                size_usd=whale_usdc,
+                note="malformed_event_missing_fields",
+            )
+            return
+
+        opp = await self.db.get_opposite_open_position(self.cfg.bot_id, condition_id, token_id)
+        if opp is not None:
+            opp_note = (
+                f"opposite_position_open (existing={opp.outcome}, incoming={outcome}, pos_id={opp.id})"
+            )
+            inserted = await self.db.record_skip(
+                bot_id=self.cfg.bot_id,
+                action="SKIP_OPPOSITE_SIDE",
+                source_wallet=wallet.address,
+                tx_hash=tx_hash,
+                market_question=question,
+                token_id=token_id,
+                outcome=outcome,
+                wallet_price=wallet_price,
+                sim_price=None,
+                slippage_pct=None,
+                size_usd=whale_usdc,
+                note=opp_note,
+            )
+            if inserted:
+                logger.info(
+                    "SKIP_OPPOSITE_SIDE [%s] %s (%s vs open %s) @ $%.4f ($%.0f)",
+                    wallet.label,
+                    question[:50],
+                    outcome,
+                    opp.outcome,
+                    wallet_price,
+                    whale_usdc,
+                )
+            return
+
+        cross_opp = check_sibling_opposite_position(
+            self.cfg.sibling_sport_db_path, "poly_sport", condition_id, token_id
+        )
+        if cross_opp.blocked:
+            inserted = await self.db.record_skip(
+                bot_id=self.cfg.bot_id,
+                action="SKIP_CROSS_BOT_OPPOSITE",
+                source_wallet=wallet.address,
+                tx_hash=tx_hash,
+                market_question=question,
+                token_id=token_id,
+                outcome=outcome,
+                wallet_price=wallet_price,
+                sim_price=None,
+                slippage_pct=None,
+                size_usd=whale_usdc,
+                note=cross_opp.note,
+            )
+            if inserted:
+                logger.info(
+                    "SKIP_CROSS_BOT_OPPOSITE [%s] %s (%s) — %s",
+                    wallet.label,
+                    question[:50],
+                    outcome,
+                    cross_opp.note,
+                )
+            return
+
+        cap_ok, cap_reason = await self._check_whale_open_cap(wallet.address, token_id)
+        if not cap_ok:
+            inserted = await self.db.record_skip(
+                bot_id=self.cfg.bot_id,
+                action="SKIP_WHALE_CAP",
+                source_wallet=wallet.address,
+                tx_hash=tx_hash,
+                market_question=question,
+                token_id=token_id,
+                outcome=outcome,
+                wallet_price=wallet_price,
+                sim_price=None,
+                slippage_pct=None,
+                size_usd=whale_usdc,
+                note=cap_reason,
+            )
+            if inserted:
+                logger.info(
+                    "SKIP_WHALE_CAP [%s] %s (%s) @ $%.4f ($%.0f): %s",
+                    wallet.label,
+                    question[:50],
+                    outcome,
+                    wallet_price,
+                    whale_usdc,
+                    cap_reason,
+                )
+            return
+
+        passed, reason = await self._check_buy_filters(condition_id, wallet_price, whale_usdc)
+        if not passed:
+            inserted = await self.db.record_skip(
+                bot_id=self.cfg.bot_id,
+                action="SKIP_FILTER",
+                source_wallet=wallet.address,
+                tx_hash=tx_hash,
+                market_question=question,
+                token_id=token_id,
+                outcome=outcome,
+                wallet_price=wallet_price,
+                sim_price=None,
+                slippage_pct=None,
+                size_usd=whale_usdc,
+                note=reason,
+            )
+            if inserted:
+                logger.info(
+                    "SKIP_FILTER [%s] %s (%s) @ $%.4f ($%.0f): %s",
+                    wallet.label,
+                    question[:50],
+                    outcome,
+                    wallet_price,
+                    whale_usdc,
+                    reason,
+                )
+            return
+
+        horizon_ok, horizon_reason = await self._check_market_horizon(condition_id, ev)
+        if not horizon_ok:
+            inserted = await self.db.record_skip(
+                bot_id=self.cfg.bot_id,
+                action="SKIP_HORIZON",
+                source_wallet=wallet.address,
+                tx_hash=tx_hash,
+                market_question=question,
+                token_id=token_id,
+                outcome=outcome,
+                wallet_price=wallet_price,
+                sim_price=None,
+                slippage_pct=None,
+                size_usd=whale_usdc,
+                note=horizon_reason,
+            )
+            if inserted:
+                logger.info(
+                    "SKIP_HORIZON [%s] %s (%s) @ $%.4f ($%.0f): %s",
+                    wallet.label,
+                    question[:50],
+                    outcome,
+                    wallet_price,
+                    whale_usdc,
+                    horizon_reason,
+                )
+            return
+
+        self._in_flight_txs.add(tx_hash)
+        logger.info(
+            "Сигнал BUY от %s: %s [%s] whale=$%.0f @ $%.4f — ждём %.1f сек...",
+            wallet.label,
+            question[:55],
+            outcome,
+            whale_usdc,
+            wallet_price,
+            self.cfg.reaction_delay_sec,
+        )
+        self._spawn_bg_task(
+            self._execute_delayed_buy(
+                wallet=wallet,
+                tx_hash=tx_hash,
+                condition_id=condition_id,
+                token_id=token_id,
+                outcome=outcome,
+                question=question,
+                wallet_price=wallet_price,
+                whale_usdc=whale_usdc,
+            )
+        )
+
+    async def _execute_delayed_buy(
+        self,
+        wallet: TrackedWallet,
+        tx_hash: str,
+        condition_id: str,
+        token_id: str,
+        outcome: str,
+        question: str,
+        wallet_price: float,
+        whale_usdc: float,
+    ) -> None:
+        try:
+            await self._sleep_cancelable(self.cfg.reaction_delay_sec)
+            if self.stop_event.is_set():
+                return
+
+            try:
+                book = await self.api.get_orderbook(token_id)
+                await self._record_api_success()
+            except PolymarketAPIError as exc:
+                await self._record_api_error(f"clob_buy:{token_id[:12]}", exc)
+                return
+
+            if book is None:
+                await self.db.record_skip(
+                    bot_id=self.cfg.bot_id,
+                    action="SKIP_SLIPPAGE",
+                    source_wallet=wallet.address,
+                    tx_hash=tx_hash,
+                    market_question=question,
+                    token_id=token_id,
+                    outcome=outcome,
+                    wallet_price=wallet_price,
+                    sim_price=None,
+                    slippage_pct=None,
+                    size_usd=self.cfg.trade_size_usd,
+                    note="orderbook_404_unavailable",
+                )
+                logger.info("SKIP_SLIPPAGE (404 стакан): %s [%s]", question[:50], outcome)
+                return
+
+            sim = simulate_buy_from_book(
+                book=book,
+                order_usd=self.cfg.trade_size_usd,
+                wallet_price=wallet_price,
+                fee_rate=self.cfg.fee_rate,
+                max_slippage_pct=self.cfg.max_slippage_pct,
+                max_slippage_abs=self.cfg.max_slippage_abs,
+            )
+
+            if not sim.ok or sim.vwap_price is None or sim.slippage_pct is None:
+                await self.db.record_skip(
+                    bot_id=self.cfg.bot_id,
+                    action="SKIP_SLIPPAGE",
+                    source_wallet=wallet.address,
+                    tx_hash=tx_hash,
+                    market_question=question,
+                    token_id=token_id,
+                    outcome=outcome,
+                    wallet_price=wallet_price,
+                    sim_price=sim.vwap_price,
+                    slippage_pct=sim.slippage_pct,
+                    size_usd=self.cfg.trade_size_usd,
+                    note=sim.reason,
+                )
+                logger.info(
+                    "SKIP_SLIPPAGE [%s] %s [%s]: whale=$%.4f, %s",
+                    wallet.label,
+                    question[:50],
+                    outcome,
+                    wallet_price,
+                    sim.reason,
+                )
+                return
+
+            # Re-verify opposite-side & limits atomically under lock right before committing
+            async with self._trade_lock:
+                opp = await self.db.get_opposite_open_position(
+                    self.cfg.bot_id, condition_id, token_id
+                )
+                if opp is not None:
+                    opp_note = (
+                        f"post_delay_opposite_position_open "
+                        f"(existing={opp.outcome}, incoming={outcome}, pos_id={opp.id})"
+                    )
+                    await self.db.record_skip(
+                        bot_id=self.cfg.bot_id,
+                        action="SKIP_OPPOSITE_SIDE",
+                        source_wallet=wallet.address,
+                        tx_hash=tx_hash,
+                        market_question=question,
+                        token_id=token_id,
+                        outcome=outcome,
+                        wallet_price=wallet_price,
+                        sim_price=sim.vwap_price,
+                        slippage_pct=sim.slippage_pct,
+                        size_usd=self.cfg.trade_size_usd,
+                        note=opp_note,
+                    )
+                    logger.info(
+                        "SKIP_OPPOSITE_SIDE (после задержки) [%s] %s (%s vs open %s)",
+                        wallet.label,
+                        question[:50],
+                        outcome,
+                        opp.outcome,
+                    )
+                    return
+
+                cross_opp = check_sibling_opposite_position(
+                    self.cfg.sibling_sport_db_path, "poly_sport", condition_id, token_id
+                )
+                if cross_opp.blocked:
+                    await self.db.record_skip(
+                        bot_id=self.cfg.bot_id,
+                        action="SKIP_CROSS_BOT_OPPOSITE",
+                        source_wallet=wallet.address,
+                        tx_hash=tx_hash,
+                        market_question=question,
+                        token_id=token_id,
+                        outcome=outcome,
+                        wallet_price=wallet_price,
+                        sim_price=sim.vwap_price,
+                        slippage_pct=sim.slippage_pct,
+                        size_usd=self.cfg.trade_size_usd,
+                        note=f"post_delay_{cross_opp.note}",
+                    )
+                    logger.info(
+                        "SKIP_CROSS_BOT_OPPOSITE (после задержки) [%s] %s (%s) — %s",
+                        wallet.label,
+                        question[:50],
+                        outcome,
+                        cross_opp.note,
+                    )
+                    return
+
+                cap_ok, cap_reason = await self._check_whale_open_cap(wallet.address, token_id)
+                if not cap_ok:
+                    await self.db.record_skip(
+                        bot_id=self.cfg.bot_id,
+                        action="SKIP_WHALE_CAP",
+                        source_wallet=wallet.address,
+                        tx_hash=tx_hash,
+                        market_question=question,
+                        token_id=token_id,
+                        outcome=outcome,
+                        wallet_price=wallet_price,
+                        sim_price=sim.vwap_price,
+                        slippage_pct=sim.slippage_pct,
+                        size_usd=self.cfg.trade_size_usd,
+                        note=f"post_delay_{cap_reason}",
+                    )
+                    logger.info(
+                        "SKIP_WHALE_CAP (после задержки) [%s] %s (%s): %s",
+                        wallet.label,
+                        question[:50],
+                        outcome,
+                        cap_reason,
+                    )
+                    return
+
+                passed, reason = await self._check_buy_filters(condition_id, wallet_price, whale_usdc)
+                if not passed:
+                    await self.db.record_skip(
+                        bot_id=self.cfg.bot_id,
+                        action="SKIP_FILTER",
+                        source_wallet=wallet.address,
+                        tx_hash=tx_hash,
+                        market_question=question,
+                        token_id=token_id,
+                        outcome=outcome,
+                        wallet_price=wallet_price,
+                        sim_price=sim.vwap_price,
+                        slippage_pct=sim.slippage_pct,
+                        size_usd=self.cfg.trade_size_usd,
+                        note=f"post_delay_{reason}",
+                    )
+                    logger.info("SKIP_FILTER (после задержки) %s: %s", question[:50], reason)
+                    return
+
+                committed, new_cash = await self.db.commit_buy(
+                    bot_id=self.cfg.bot_id,
+                    source_wallet=wallet.address,
+                    tx_hash=tx_hash,
+                    condition_id=condition_id,
+                    market_question=question,
+                    token_id=token_id,
+                    outcome=outcome,
+                    wallet_price=wallet_price,
+                    sim_price=sim.vwap_price,
+                    slippage_pct=sim.slippage_pct,
+                    gross_usd=sim.gross_usd,
+                    shares=sim.shares,
+                    fee_usd=sim.fee_usd,
+                    note=f"levels={sim.levels_used}, whale_usd={whale_usdc:.2f}",
+                )
+
+                if committed:
+                    logger.info(
+                        "EXECUTED BUY [%s] %s [%s]: whale=$%.4f -> vwap=$%.4f (%+.2f%%) "
+                        "shares=%.2f cost=$%.2f fee=$%.2f cash=$%.2f",
+                        wallet.label,
+                        question[:50],
+                        outcome,
+                        wallet_price,
+                        sim.vwap_price,
+                        sim.slippage_pct,
+                        sim.shares,
+                        sim.gross_usd,
+                        sim.fee_usd,
+                        new_cash,
+                    )
+                    await self.tg.notify_buy(
+                        market_question=question,
+                        outcome=outcome,
+                        wallet_label=wallet.label,
+                        wallet_addr=wallet.address,
+                        wallet_price=wallet_price,
+                        sim_price=sim.vwap_price,
+                        slippage_pct=sim.slippage_pct,
+                        size_usd=sim.gross_usd,
+                        shares=sim.shares,
+                        fee_usd=sim.fee_usd,
+                        cash_after=new_cash,
+                    )
+        finally:
+            self._in_flight_txs.discard(tx_hash)
+
+    # ------------------------------------------------------------------
+    # SELL Signal Handling
+    # ------------------------------------------------------------------
+    async def _handle_whale_sell(self, wallet: TrackedWallet, ev: dict[str, Any]) -> None:
+        tx_hash = str(ev.get("transaction_hash") or "").strip()
+        condition_id = str(ev.get("condition_id") or "").strip()
+        token_id = str(ev.get("token_id") or "").strip()
+        outcome = str(ev.get("outcome") or "").strip()
+        question = str(ev.get("title") or ev.get("slug") or condition_id).strip()
+        wallet_price = float(ev.get("price") or 0.0)
+        whale_sold_shares = float(ev.get("size") or 0.0)
+
+        if not token_id:
+            return
+
+        pos = await self.db.get_open_position_for_wallet_token(
+            bot_id=self.cfg.bot_id,
+            source_wallet=wallet.address,
+            token_id=token_id,
+        )
+        if pos is None:
+            return
+
+        self._in_flight_txs.add(tx_hash)
+        logger.info(
+            "Сигнал SELL от %s по открытой позиции %s [%s] @ $%.4f — ждём %.1f сек...",
+            wallet.label,
+            question[:55],
+            outcome,
+            wallet_price,
+            self.cfg.reaction_delay_sec,
+        )
+        self._spawn_bg_task(
+            self._execute_delayed_sell(
+                wallet=wallet,
+                tx_hash=tx_hash,
+                condition_id=condition_id or pos.condition_id,
+                token_id=token_id,
+                outcome=outcome or pos.outcome,
+                question=question or pos.market_question,
+                wallet_price=wallet_price,
+                whale_sold_shares=whale_sold_shares,
+            )
+        )
+
+    async def _estimate_whale_sell_ratio(
+        self,
+        wallet_address: str,
+        condition_id: str,
+        token_id: str,
+        whale_sold_shares: float,
+    ) -> float:
+        """Compute proportional fraction sold by whale; returns 1.0 if whale closed position."""
+        if whale_sold_shares <= 0.0:
+            return 1.0
+        try:
+            positions, _ = await self.api.get_user_positions(
+                user=wallet_address,
+                status="OPEN",
+                condition_id=condition_id,
+                limit=20,
+            )
+        except PolymarketAPIError as exc:
+            logger.warning("Не удалось получить остаток позиции кита (%s), закрываем 100%%", exc)
+            return 1.0
+
+        remaining_shares = 0.0
+        for p in positions:
+            if str(p.get("token_id") or "") == token_id:
+                remaining_shares = float(p.get("current_size") or 0.0)
+                break
+
+        if remaining_shares <= 1e-6:
+            return 1.0
+        pre_sale = remaining_shares + whale_sold_shares
+        ratio = min(1.0, whale_sold_shares / pre_sale) if pre_sale > 0 else 1.0
+        # Close completely if whale exited >= 92% (avoid dust)
+        return 1.0 if ratio >= 0.92 else max(0.05, ratio)
+
+    async def _execute_delayed_sell(
+        self,
+        wallet: TrackedWallet,
+        tx_hash: str,
+        condition_id: str,
+        token_id: str,
+        outcome: str,
+        question: str,
+        wallet_price: float,
+        whale_sold_shares: float,
+    ) -> None:
+        try:
+            await self._sleep_cancelable(self.cfg.reaction_delay_sec)
+            if self.stop_event.is_set():
+                return
+
+            sell_ratio = await self._estimate_whale_sell_ratio(
+                wallet_address=wallet.address,
+                condition_id=condition_id,
+                token_id=token_id,
+                whale_sold_shares=whale_sold_shares,
+            )
+
+            try:
+                book = await self.api.get_orderbook(token_id)
+                await self._record_api_success()
+            except PolymarketAPIError as exc:
+                await self._record_api_error(f"clob_sell:{token_id[:12]}", exc)
+                return
+
+            if book is None:
+                logger.warning("SELL пропущен: стакан 404 для %s [%s] (ждём экспирацию)", question[:45], outcome)
+                return
+
+            async with self._trade_lock:
+                pos = await self.db.get_open_position_for_wallet_token(
+                    bot_id=self.cfg.bot_id,
+                    source_wallet=wallet.address,
+                    token_id=token_id,
+                )
+                if pos is None or pos.shares <= 1e-9:
+                    return
+
+                shares_to_sell = pos.shares * sell_ratio
+                sim = simulate_sell_from_book(
+                    book=book,
+                    shares_to_sell=shares_to_sell,
+                    wallet_price=wallet_price,
+                    fee_rate=self.cfg.fee_rate,
+                )
+                if not sim.ok or sim.vwap_price is None or sim.slippage_pct is None:
+                    logger.warning(
+                        "SELL пропущен (нет бидов) для %s [%s]: %s",
+                        question[:45],
+                        outcome,
+                        sim.reason,
+                    )
+                    return
+
+                actual_fraction = min(1.0, sim.shares_sold / pos.shares)
+                close_completely = (pos.shares - sim.shares_sold <= 1e-5) or (
+                    sell_ratio >= 0.999 and sim.shares_sold >= pos.shares - 1e-5
+                )
+                cost_basis_sold = pos.cost_usd if close_completely else (pos.cost_usd * actual_fraction)
+
+                committed, pnl_usd, new_cash = await self.db.commit_sell(
+                    bot_id=self.cfg.bot_id,
+                    position_id=pos.id,
+                    source_wallet=wallet.address,
+                    tx_hash=tx_hash,
+                    market_question=pos.market_question,
+                    token_id=token_id,
+                    outcome=pos.outcome,
+                    wallet_price=wallet_price,
+                    sim_price=sim.vwap_price,
+                    slippage_pct=sim.slippage_pct,
+                    shares_sold=sim.shares_sold,
+                    gross_proceeds_usd=sim.gross_usd,
+                    net_proceeds_usd=sim.net_usd,
+                    fee_usd=sim.fee_usd,
+                    cost_basis_sold=cost_basis_sold,
+                    close_completely=close_completely,
+                    note=f"ratio={actual_fraction:.2%}, {sim.reason}",
+                )
+
+                if committed:
+                    pnl_pct = (pnl_usd / cost_basis_sold * 100.0) if cost_basis_sold > 0 else 0.0
+                    logger.info(
+                        "EXECUTED SELL [%s] %s [%s]: %.0f%% pos, whale=$%.4f -> vwap=$%.4f (%+.2f%%) "
+                        "net=$%.2f pnl=%+.2f$ cash=$%.2f",
+                        wallet.label,
+                        pos.market_question[:50],
+                        pos.outcome,
+                        actual_fraction * 100.0,
+                        wallet_price,
+                        sim.vwap_price,
+                        sim.slippage_pct,
+                        sim.net_usd,
+                        pnl_usd,
+                        new_cash,
+                    )
+                    await self.tg.notify_sell(
+                        market_question=pos.market_question,
+                        outcome=pos.outcome,
+                        wallet_label=wallet.label,
+                        wallet_addr=wallet.address,
+                        wallet_price=wallet_price,
+                        sim_price=sim.vwap_price,
+                        slippage_pct=sim.slippage_pct,
+                        shares_sold=sim.shares_sold,
+                        sell_pct_of_pos=actual_fraction * 100.0,
+                        net_proceeds=sim.net_usd,
+                        fee_usd=sim.fee_usd,
+                        pnl_usd=pnl_usd,
+                        pnl_pct=pnl_pct,
+                        cash_after=new_cash,
+                    )
+        finally:
+            self._in_flight_txs.discard(tx_hash)
+
+    # ------------------------------------------------------------------
+    # Loop 2: Market Resolution Check (every 15 min)
+    # ------------------------------------------------------------------
+    async def resolution_loop(self) -> None:
+        logger.info(
+            "Запущена фоновая проверка экспирации рынков (раз в %.0f мин)",
+            self.cfg.resolution_check_interval_sec / 60.0,
+        )
+        # Small initial delay so startup finishes cleanly
+        await self._sleep_cancelable(15.0)
+        while not self.stop_event.is_set():
+            try:
+                await self.check_resolutions_once()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                await self._record_api_error("resolution_loop", exc)
+            await self._sleep_cancelable(self.cfg.resolution_check_interval_sec)
+
+    async def check_resolutions_once(self) -> int:
+        open_positions = await self.db.get_open_positions(self.cfg.bot_id)
+        if not open_positions:
+            return 0
+
+        by_cond: dict[str, list[Position]] = {}
+        for pos in open_positions:
+            by_cond.setdefault(pos.condition_id, []).append(pos)
+
+        resolved_count = 0
+        for condition_id, positions in by_cond.items():
+            if self.stop_event.is_set():
+                break
+
+            clob_market: dict[str, Any] | None = None
+            gamma_market: dict[str, Any] | None = None
+            api_ok = False
+            last_err: Exception | None = None
+
+            # 1) Authoritative CLOB /markets/{condition_id} (returns both open & closed with tokens[].winner)
+            try:
+                clob_market = await self.api.get_clob_market(condition_id)
+                api_ok = True
+            except Exception as exc:
+                last_err = exc
+                logger.warning("CLOB market fetch error for %s: %s", condition_id[:16], exc)
+
+            # 2) Fallback / cross-check Gamma API with closed=true whenever CLOB doesn't resolve yet
+            need_gamma = clob_market is None
+            if not need_gamma and isinstance(clob_market, dict) and clob_market.get("closed"):
+                tokens = clob_market.get("tokens")
+                has_winner = isinstance(tokens, list) and any(
+                    isinstance(t, dict) and t.get("winner") is True for t in tokens
+                )
+                if not has_winner:
+                    need_gamma = True
+
+            if need_gamma:
+                try:
+                    gamma_market = await self.api.get_market_by_condition(
+                        condition_id, include_closed=True
+                    )
+                    api_ok = True
+                except Exception as exc:
+                    last_err = exc
+                    logger.warning("Gamma market fetch error for %s: %s", condition_id[:16], exc)
+
+            if api_ok:
+                await self._record_api_success()
+            elif last_err is not None:
+                await self._record_api_error(f"resolve:{condition_id[:14]}", last_err)
+                continue
+
+            if clob_market is None and gamma_market is None:
+                logger.warning(
+                    "Резолвер: рынок не найден в CLOB и Gamma (condition_id=%s, market=%s)",
+                    condition_id[:18],
+                    positions[0].market_question[:50],
+                )
+                continue
+
+            for pos in positions:
+                try:
+                    is_resolved, settle_price, note = resolve_position_from_sources(
+                        clob_market, gamma_market, pos.token_id, pos.outcome
+                    )
+                    if not is_resolved or settle_price is None:
+                        if note.startswith("closed_pending") or "not_found" in note:
+                            logger.info(
+                                "Резолвер: ждём официальный расчёт %s [%s] — %s",
+                                pos.market_question[:50],
+                                pos.outcome,
+                                note,
+                            )
+                        else:
+                            logger.debug(
+                                "Резолвер: рынок ещё активен %s [%s] (%s)",
+                                pos.market_question[:50],
+                                pos.outcome,
+                                note,
+                            )
+                        continue
+
+                    async with self._trade_lock:
+                        committed, payout, pnl_usd, new_cash = await self.db.commit_resolve(
+                            bot_id=self.cfg.bot_id,
+                            position=pos,
+                            settlement_price=settle_price,
+                            note=note,
+                        )
+
+                    if committed:
+                        resolved_count += 1
+                        pnl_pct = (pnl_usd / pos.cost_usd * 100.0) if pos.cost_usd > 0 else 0.0
+                        logger.info(
+                            "RESOLVED %s [%s] @ $%.2f: payout=$%.2f pnl=%+.2f$ cash=$%.2f (%s)",
+                            pos.market_question[:50],
+                            pos.outcome,
+                            settle_price,
+                            payout,
+                            pnl_usd,
+                            new_cash,
+                            note,
+                        )
+                        try:
+                            await self.tg.notify_resolve(
+                                market_question=pos.market_question,
+                                outcome=pos.outcome,
+                                settlement_price=settle_price,
+                                shares=pos.shares,
+                                payout_usd=payout,
+                                pnl_usd=pnl_usd,
+                                pnl_pct=pnl_pct,
+                                cash_after=new_cash,
+                            )
+                        except Exception as tg_exc:
+                            logger.warning("Ошибка отправки Telegram notify_resolve: %s", tg_exc)
+                except Exception as pos_exc:
+                    logger.exception(
+                        "Ошибка обработки расчёта позиции id=%s (%s [%s]): %s",
+                        pos.id,
+                        pos.market_question[:50],
+                        pos.outcome,
+                        pos_exc,
+                    )
+        return resolved_count
+
+    # ------------------------------------------------------------------
+    # Loop 3: Kill-Switch Monitor (every 60s)
+    # ------------------------------------------------------------------
+    async def kill_switch_loop(self) -> None:
+        logger.info(
+            "Запущен мониторинг Kill-Switch (интервал %.0f сек; дневной лимит -%.1f%%, макс. просадка -%.1f%%)",
+            self.cfg.kill_switch_check_interval_sec,
+            self.cfg.daily_loss_limit_pct,
+            self.cfg.max_drawdown_pct,
+        )
+        await self._sleep_cancelable(10.0)
+        while not self.stop_event.is_set():
+            try:
+                snap = await self.compute_portfolio_snapshot(update_watermarks=True)
+                if snap.state.is_active:
+                    if snap.daily_pnl_pct <= -self.cfg.daily_loss_limit_pct:
+                        reason = (
+                            f"Daily loss limit breached: {snap.daily_pnl_usd:+.2f}$ "
+                            f"({snap.daily_pnl_pct:+.2f}% <= -{self.cfg.daily_loss_limit_pct:.1f}%)"
+                        )
+                        await self._trigger_kill_switch(reason, snapshot=snap)
+                    elif snap.drawdown_pct >= self.cfg.max_drawdown_pct:
+                        reason = (
+                            f"Max drawdown breached: -{snap.drawdown_usd:.2f}$ "
+                            f"(-{snap.drawdown_pct:.2f}% >= {self.cfg.max_drawdown_pct:.1f}% from peak "
+                            f"${snap.state.peak_equity_usd:,.2f})"
+                        )
+                        await self._trigger_kill_switch(reason, snapshot=snap)
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.warning("Ошибка в kill_switch_loop: %s", exc)
+            await self._sleep_cancelable(self.cfg.kill_switch_check_interval_sec)
+
+    # ------------------------------------------------------------------
+    # Loop 4: Daily 22:00 Summary Report
+    # ------------------------------------------------------------------
+    async def daily_report_loop(self) -> None:
+        logger.info(
+            "Запланирована ежедневная сводка в %02d:%02d (%s)",
+            self.cfg.daily_report_hour,
+            self.cfg.daily_report_minute,
+            self.cfg.timezone,
+        )
+        while not self.stop_event.is_set():
+            now_local = datetime.now(self.tz)
+            target = now_local.replace(
+                hour=self.cfg.daily_report_hour,
+                minute=self.cfg.daily_report_minute,
+                second=0,
+                microsecond=0,
+            )
+            if target <= now_local:
+                target += timedelta(days=1)
+            wait_sec = max(1.0, (target - now_local).total_seconds())
+            await self._sleep_cancelable(wait_sec)
+            if self.stop_event.is_set():
+                break
+            try:
+                msg = await self.build_daily_summary()
+                await self.tg.send_message(msg)
+                logger.info("Ежедневная сводка отправлена в Telegram.")
+            except Exception as exc:
+                logger.error("Ошибка отправки ежедневной сводки: %s", exc)
+            # Avoid double firing within the same second
+            await self._sleep_cancelable(5.0)
+
+    async def build_daily_summary(self) -> str:
+        snap = await self.compute_portfolio_snapshot(update_watermarks=True)
+        since_24h = (datetime.now(timezone.utc) - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        stats_24h = await self.db.get_stats(self.cfg.bot_id, since_iso=since_24h)
+        local_date = datetime.now(self.tz).strftime("%Y-%m-%d %H:%M")
+
+        status_str = "🟢 Работает" if snap.state.is_active else f"⏸ Пауза ({esc(snap.state.pause_reason)})"
+        avg_slip = stats_24h["avg_buy_slippage_pct"]
+        slip_str = f"{avg_slip:+.2f}%" if avg_slip is not None else "—"
+
+        return (
+            f"📊 <b>Ежедневная сводка ({esc(local_date)} {esc(self.cfg.timezone)})</b>\n"
+            f"<b>Бот:</b> <code>{esc(self.cfg.bot_id)}</code> | {status_str}\n\n"
+            f"💵 <b>Свободный кэш:</b> ${snap.state.cash_usd:,.2f}\n"
+            f"📦 <b>Открытые позиции ({len(snap.valuations)}):</b> ${snap.open_value_usd:,.2f} "
+            f"(вложено: ${snap.open_cost_usd:,.2f})\n"
+            f"🏦 <b>Общая Equity:</b> <b>${snap.equity_usd:,.2f}</b>\n\n"
+            f"📈 <b>Дневной PnL:</b> <b>{snap.daily_pnl_usd:+.2f}$ ({snap.daily_pnl_pct:+.2f}%)</b>\n"
+            f"🏆 <b>Общий PnL:</b> <b>{snap.total_pnl_usd:+.2f}$ ({snap.total_pnl_pct:+.2f}%)</b>\n"
+            f"📉 <b>Просадка от пика (${snap.state.peak_equity_usd:,.2f}):</b> -{snap.drawdown_pct:.2f}% "
+            f"(-${snap.drawdown_usd:,.2f})\n\n"
+            f"<b>Активность за 24ч:</b>\n"
+            f"• Открыто сделок (BUY): <b>{stats_24h['buys']}</b> (ср. slippage: {slip_str})\n"
+            f"• Закрыто (SELL / RESOLVE): <b>{stats_24h['sells']}</b> / <b>{stats_24h['resolves']}</b>\n"
+            f"• Пропущено из-за проскальзывания (SKIP_SLIPPAGE): <b>{stats_24h['skip_slippage']}</b>\n"
+            f"• Пропущено по горизонту >{self.cfg.max_days_to_resolution:g}д (SKIP_HORIZON): <b>{stats_24h.get('skip_horizon', 0)}</b>\n"
+            f"• Пропущено встречных ставок (SKIP_OPPOSITE_SIDE): <b>{stats_24h.get('skip_opposite_side', 0)}</b>\n"
+            f"• Встречная ставка бота (SKIP_CROSS_BOT_OPPOSITE): <b>{stats_24h.get('skip_cross_bot_opposite', 0)}</b>\n"
+            f"• Лимит позиций кита (SKIP_WHALE_CAP): <b>{stats_24h.get('skip_whale_cap', 0)}</b>\n"
+            f"• Отсеяно фильтрами (SKIP_FILTER): <b>{stats_24h['skip_filter']}</b>"
+        )
+
+    # ------------------------------------------------------------------
+    # Telegram Command Handlers
+    # ------------------------------------------------------------------
+    async def cmd_help(self, _args: str) -> str:
+        return (
+            "🤖 <b>Команды управления симулятором</b>\n\n"
+            "/status — баланс, equity, PnL, статус бота\n"
+            "/positions — список открытых виртуальных позиций\n"
+            "/stats — статистика сделок, винрейт, slippage\n"
+            "/pause — поставить копирование на паузу\n"
+            "/resume — возобновить работу бота"
+        )
+
+    async def cmd_status(self, _args: str) -> str:
+        snap = await self.compute_portfolio_snapshot(update_watermarks=True)
+        wallets = await self.db.get_active_wallets()
+        status_str = "🟢 Работает" if snap.state.is_active else f"⏸ Пауза ({esc(snap.state.pause_reason)})"
+        return (
+            f"📌 <b>Статус бота</b> (<code>{esc(self.cfg.bot_id)}</code>)\n"
+            f"<b>Режим:</b> Paper Mode | {status_str}\n"
+            f"<b>Кошельков в трекинге:</b> {len(wallets)}\n\n"
+            f"💵 <b>Свободный кэш:</b> ${snap.state.cash_usd:,.2f}\n"
+            f"📦 <b>Открытые позиции ({len(snap.valuations)}):</b> ${snap.open_value_usd:,.2f} "
+            f"(нереализ. PnL: {snap.unrealized_pnl_usd:+.2f}$)\n"
+            f"🏦 <b>Equity:</b> <b>${snap.equity_usd:,.2f}</b> (старт: ${snap.state.initial_balance_usd:,.2f})\n\n"
+            f"📈 <b>Дневной PnL:</b> {snap.daily_pnl_usd:+.2f}$ ({snap.daily_pnl_pct:+.2f}%)\n"
+            f"🏆 <b>Общий PnL:</b> {snap.total_pnl_usd:+.2f}$ ({snap.total_pnl_pct:+.2f}%)\n"
+            f"📉 <b>Пик / Просадка:</b> ${snap.state.peak_equity_usd:,.2f} / -{snap.drawdown_pct:.2f}%"
+        )
+
+    async def cmd_positions(self, _args: str) -> str:
+        snap = await self.compute_portfolio_snapshot(update_watermarks=False)
+        if not snap.valuations:
+            return "📦 Открытых виртуальных позиций сейчас нет."
+
+        lines = [
+            f"📦 <b>Открытые позиции ({len(snap.valuations)})</b> — "
+            f"вложено ${snap.open_cost_usd:,.2f} | оценка ${snap.open_value_usd:,.2f}:\n"
+        ]
+        total_cost = 0.0
+        total_shares = 0.0
+        for idx, v in enumerate(snap.valuations, start=1):
+            p = v.position
+            total_cost += p.cost_usd
+            total_shares += p.shares
+            pnl_pct = (v.unrealized_pnl_usd / p.cost_usd * 100.0) if p.cost_usd > 0 else 0.0
+            src_note = "" if v.price_source == "best_bid" else f" [{v.price_source}]"
+            win_line = format_position_win_potential_line(shares=p.shares, cost_usd=p.cost_usd)
+            lines.append(
+                f"{idx}. <b>{esc(p.market_question[:75])}</b>\n"
+                f"   Исход: <b>{esc(p.outcome)}</b> | Кит: {esc(self._wallet_label(p.source_wallet))}\n"
+                f"   Акций: {p.shares:.2f} | Вход: ${p.avg_entry_price:.4f} → Bid: ${v.mark_price:.4f}{src_note}\n"
+                f"   Цена поз.: ${v.mark_value_usd:.2f} (влож. ${p.cost_usd:.2f}) | "
+                f"PnL: <b>{v.unrealized_pnl_usd:+.2f}$ ({pnl_pct:+.1f}%)</b>\n"
+                f"   {win_line}"
+            )
+        lines.append(f"\n{format_positions_portfolio_summary(total_cost_usd=total_cost, total_shares=total_shares)}")
+        return "\n".join(lines)
+
+    async def cmd_stats(self, _args: str) -> str:
+        st = await self.db.get_stats(self.cfg.bot_id)
+        wallet_stats = await self.db.get_wallet_stats(self.cfg.bot_id)
+        snap = await self.compute_portfolio_snapshot(update_watermarks=False)
+
+        # Aggregate live unrealized PnL & open position counts per source wallet
+        unrealized_by_wallet: dict[str, float] = {}
+        open_cnt_by_wallet: dict[str, int] = {}
+        for v in snap.valuations:
+            w_addr = v.position.source_wallet.lower()
+            unrealized_by_wallet[w_addr] = unrealized_by_wallet.get(w_addr, 0.0) + v.unrealized_pnl_usd
+            open_cnt_by_wallet[w_addr] = open_cnt_by_wallet.get(w_addr, 0) + 1
+
+        avg_buy_slip = (
+            f"{st['avg_buy_slippage_pct']:+.2f}%" if st["avg_buy_slippage_pct"] is not None else "—"
+        )
+        avg_skip_slip = (
+            f"{st['avg_skip_slippage_pct']:+.2f}%" if st["avg_skip_slippage_pct"] is not None else "—"
+        )
+
+        lines = [
+            f"📈 <b>Статистика симуляции</b> (<code>{esc(self.cfg.bot_id)}</code>)\n",
+            f"• Исполнено BUY: <b>{st['buys']}</b>",
+            f"• Закрыто SELL / RESOLVE: <b>{st['sells']}</b> / <b>{st['resolves']}</b>",
+            f"• Победы / Убытки: <b>{st['wins']}</b> / <b>{st['losses']}</b> "
+            f"(Винрейт: <b>{st['win_rate_pct']:.1f}%</b>)",
+            f"• Реализованный PnL: <b>{st['realized_pnl_usd']:+.2f}$</b> "
+            f"| Нереализ.: <b>{snap.unrealized_pnl_usd:+.2f}$</b>",
+            f"• Комиссии симуляции (1.25%): ${st['total_fees_usd']:.2f}",
+            f"• Пропущено SKIP_SLIPPAGE: <b>{st['skip_slippage']}</b> (ср. slip: {avg_skip_slip})",
+            f"• Пропущено SKIP_HORIZON (>{self.cfg.max_days_to_resolution:g}д): <b>{st.get('skip_horizon', 0)}</b>",
+            f"• Пропущено встречных ставок (SKIP_OPPOSITE_SIDE): <b>{st.get('skip_opposite_side', 0)}</b>",
+            f"• Встречная ставка бота (SKIP_CROSS_BOT_OPPOSITE): <b>{st.get('skip_cross_bot_opposite', 0)}</b>",
+            f"• Лимит позиций кита (SKIP_WHALE_CAP): <b>{st.get('skip_whale_cap', 0)}</b>",
+            f"• Пропущено SKIP_FILTER: <b>{st['skip_filter']}</b>",
+            f"• Средний slippage по исполненным BUY: <b>{avg_buy_slip}</b>",
+        ]
+
+        if wallet_stats:
+            # Sort by total PnL (realized + unrealized) descending so leaders & laggards are obvious
+            enriched = []
+            for ws in wallet_stats:
+                addr = ws["address"]
+                unreal = unrealized_by_wallet.get(addr, 0.0)
+                open_cnt = open_cnt_by_wallet.get(addr, 0)
+                total_w_pnl = ws["realized_pnl_usd"] + unreal
+                enriched.append((total_w_pnl, unreal, open_cnt, ws))
+            enriched.sort(key=lambda item: (item[0], item[3]["buys"]), reverse=True)
+
+            lines.append("\n👥 <b>Разбивка по кошелькам (PnL и SKIP_SLIPPAGE):</b>")
+            for idx, (total_w_pnl, unreal, open_cnt, ws) in enumerate(enriched, start=1):
+                w_slip = (
+                    f"{ws['avg_buy_slippage_pct']:+.2f}%"
+                    if ws["avg_buy_slippage_pct"] is not None
+                    else "—"
+                )
+                badge = "🟢" if total_w_pnl > 0 else ("🔴" if total_w_pnl < 0 else "⚪️")
+                lines.append(
+                    f"{idx}. {badge} <b>{esc(ws['label'])}</b> (<code>{short_addr(ws['address'])}</code>)\n"
+                    f"   PnL: <b>{total_w_pnl:+.2f}$</b> "
+                    f"(реализ. {ws['realized_pnl_usd']:+.2f}$ | откр. {unreal:+.2f}$, поз.: {open_cnt})\n"
+                    f"   BUY: {ws['buys']} | W/L: {ws['wins']}/{ws['losses']} | "
+                    f"SKIP_SLIPPAGE: <b>{ws['skip_slippage']}</b> | ср. slip: {w_slip}"
+                )
+
+        return "\n".join(lines)
+
+    async def cmd_pause(self, _args: str) -> str:
+        await self.db.set_bot_active(
+            self.cfg.bot_id,
+            is_active=False,
+            pause_reason="Manual pause via Telegram",
+        )
+        logger.info("Бот поставлен на ручную паузу через Telegram.")
+        return "⏸ Бот поставлен на паузу. Новые входы остановлены. Для запуска отправьте /resume"
+
+    async def cmd_resume(self, _args: str) -> str:
+        state = await self.db.get_bot_state(self.cfg.bot_id)
+        prev_reason = (state.pause_reason or "") if state else ""
+
+        self._consecutive_api_errors = 0
+        await self.db.advance_all_wallets_ts(int(time.time()))
+
+        snap = await self.compute_portfolio_snapshot(update_watermarks=False)
+        reset_note = ""
+        if "Daily loss" in prev_reason:
+            await self.db.update_equity_watermarks(
+                bot_id=self.cfg.bot_id,
+                peak_equity_usd=max(snap.state.peak_equity_usd, snap.equity_usd),
+                daily_start_equity_usd=snap.equity_usd,
+                daily_reset_date=self._today_local_str(),
+            )
+            reset_note = f"\nБаза дневного PnL сброшена на текущую equity (${snap.equity_usd:,.2f})."
+        elif "Max drawdown" in prev_reason:
+            await self.db.update_equity_watermarks(
+                bot_id=self.cfg.bot_id,
+                peak_equity_usd=snap.equity_usd,
+                daily_start_equity_usd=snap.state.daily_start_equity_usd,
+                daily_reset_date=self._today_local_str(),
+            )
+            reset_note = f"\nПик equity сброшен на текущую equity (${snap.equity_usd:,.2f})."
+
+        await self.db.set_bot_active(self.cfg.bot_id, is_active=True, pause_reason=None)
+        logger.info("Бот возобновлён через Telegram (prev_reason=%r).", prev_reason)
+        return (
+            f"🟢 Бот возобновлён! Текущая equity: <b>${snap.equity_usd:,.2f}</b>.\n"
+            f"Метка времени кошельков обновлена на текущий момент (старые сделки за время паузы пропущены)."
+            f"{reset_note}"
+        )
+
+
+# ----------------------------------------------------------------------
+# Self-contained Live Dry-Run Verification (--dry-run)
+# ----------------------------------------------------------------------
+async def run_dry_run_test(cfg: BotConfig) -> None:
+    """Verify live APIs (Geoblock, Data API v2, CLOB /book, Gamma /markets),
+    VWAP & slippage simulation, and SQLite write/read/dedup invariants on a temporary DB.
+    """
+    print("=" * 78)
+    print("POLYMARKET PAPER-MODE COPY-TRADER — LIVE DRY-RUN VERIFICATION")
+    print("=" * 78)
+
+    with tempfile.TemporaryDirectory(prefix="poly_sim_dryrun_") as tmpdir:
+        tmp_db_path = Path(tmpdir) / "sim_bots_dryrun.db"
+        db = SimDatabase(tmp_db_path)
+        await db.connect()
+
+        async with PolymarketClient(timeout=15.0, max_retries=2) as api:
+            # 1. Geoblock
+            geo = await api.check_geoblock()
+            print(f"[1/6] Geoblock OK: blocked={geo['blocked']} ip={geo['ip']} country={geo['country']}/{geo['region']}")
+
+            # 2. Data API v2 leaderboard + activity
+            lb_items, _ = await api.get_leaderboard(time_period="month", limit=3)
+            assert lb_items, "Leaderboard returned empty list"
+            sample_wallet = str(lb_items[0]["user_id"]).lower()
+            act_items, _ = await api.get_user_activity(user=sample_wallet, activity_type="TRADE", limit=5)
+            print(
+                f"[2/6] Data API v2 OK: top_wallet={sample_wallet} "
+                f"(pnl=${lb_items[0]['pnl']:,.0f}, recent_trades={len(act_items)})"
+            )
+
+            # 3. Gamma active market + live CLOB orderbook VWAP BUY & SELL
+            active_mkts = await api.get_active_markets(limit=5)
+            chosen_market = None
+            chosen_token = None
+            chosen_outcome = None
+            chosen_book = None
+            for m in active_mkts:
+                raw_tids = m.get("clobTokenIds")
+                raw_outs = m.get("outcomes")
+                import json as _json
+
+                tids = _json.loads(raw_tids) if isinstance(raw_tids, str) else (raw_tids or [])
+                outs = _json.loads(raw_outs) if isinstance(raw_outs, str) else (raw_outs or [])
+                if not tids:
+                    continue
+                b = await api.get_orderbook(str(tids[0]))
+                if b and b.get("asks") and b.get("bids"):
+                    chosen_market = m
+                    chosen_token = str(tids[0])
+                    chosen_outcome = str(outs[0]) if outs else "Yes"
+                    chosen_book = b
+                    break
+
+            assert chosen_market and chosen_token and chosen_book, "Could not fetch a live liquid orderbook"
+            best_bid = get_best_bid(chosen_book)
+            asks_sorted = sorted((float(x["price"]) for x in chosen_book["asks"]))
+            best_ask = asks_sorted[0]
+            print(
+                f"[3/6] Live CLOB /book OK: '{chosen_market['question'][:55]}' [{chosen_outcome}] "
+                f"best_bid=${best_bid:.4f}, best_ask=${best_ask:.4f} "
+                f"(raw asks[0]={chosen_book['asks'][0]['price']} -> sorted best_ask={best_ask:.4f})"
+            )
+
+            # 4. Simulate BUY pass + BUY skip slippage + SELL
+            # 4a. Normal BUY (whale entered at best_ask -> slippage ~0% -> PASS)
+            buy_ok = simulate_buy_from_book(
+                book=chosen_book,
+                order_usd=cfg.trade_size_usd,
+                wallet_price=best_ask,
+                fee_rate=cfg.fee_rate,
+                max_slippage_pct=cfg.max_slippage_pct,
+                max_slippage_abs=cfg.max_slippage_abs,
+            )
+            assert buy_ok.ok and buy_ok.vwap_price is not None and buy_ok.slippage_pct is not None, (
+                f"Expected BUY to pass: {buy_ok}"
+            )
+
+            # 4b. High-slippage BUY (whale entered 10 cents cheaper -> SKIP_SLIPPAGE)
+            cheap_whale_px = max(0.05, best_ask - 0.10)
+            buy_skip = simulate_buy_from_book(
+                book=chosen_book,
+                order_usd=cfg.trade_size_usd,
+                wallet_price=cheap_whale_px,
+                fee_rate=cfg.fee_rate,
+                max_slippage_pct=cfg.max_slippage_pct,
+                max_slippage_abs=cfg.max_slippage_abs,
+            )
+            assert not buy_skip.ok and "slippage_exceeded" in buy_skip.reason, f"Expected SKIP_SLIPPAGE: {buy_skip}"
+            print(
+                f"[4/6] Orderbook VWAP OK: PASS buy vwap=${buy_ok.vwap_price:.4f} "
+                f"(slip={buy_ok.slippage_pct:+.2f}%, shares={buy_ok.shares:.2f}, fee=${buy_ok.fee_usd:.2f}); "
+                f"REJECT buy vwap=${buy_skip.vwap_price:.4f} ({buy_skip.reason})"
+            )
+
+            # 5. Test SQLite writes, tx_hash dedup, SELL, and Gamma RESOLVE
+            state = await db.ensure_bot_state(cfg.bot_id, cfg.initial_balance_usd, "2026-12-11")
+            assert abs(state.cash_usd - cfg.initial_balance_usd) < 1e-6
+
+            await db.upsert_wallet(sample_wallet, "dryrun_whale", True, int(time.time()))
+
+            # Commit BUY
+            committed, cash_after_buy = await db.commit_buy(
+                bot_id=cfg.bot_id,
+                source_wallet=sample_wallet,
+                tx_hash="0xdryrun_buy_1",
+                condition_id=str(chosen_market["conditionId"]),
+                market_question=str(chosen_market["question"]),
+                token_id=chosen_token,
+                outcome=chosen_outcome,
+                wallet_price=best_ask,
+                sim_price=buy_ok.vwap_price,
+                slippage_pct=buy_ok.slippage_pct,
+                gross_usd=buy_ok.gross_usd,
+                shares=buy_ok.shares,
+                fee_usd=buy_ok.fee_usd,
+                note="dry_run_buy",
+            )
+            assert committed and abs(cash_after_buy - (cfg.initial_balance_usd - cfg.trade_size_usd)) < 1e-6
+
+            # Duplicate tx_hash MUST be rejected
+            dup_committed, _ = await db.commit_buy(
+                bot_id=cfg.bot_id,
+                source_wallet=sample_wallet,
+                tx_hash="0xdryrun_buy_1",
+                condition_id=str(chosen_market["conditionId"]),
+                market_question=str(chosen_market["question"]),
+                token_id=chosen_token,
+                outcome=chosen_outcome,
+                wallet_price=best_ask,
+                sim_price=buy_ok.vwap_price,
+                slippage_pct=buy_ok.slippage_pct,
+                gross_usd=buy_ok.gross_usd,
+                shares=buy_ok.shares,
+                fee_usd=buy_ok.fee_usd,
+                note="dup_must_fail",
+            )
+            assert not dup_committed, "Duplicate tx_hash should have been blocked!"
+
+            # Log SKIP_SLIPPAGE and SKIP_FILTER
+            assert await db.record_skip(
+                bot_id=cfg.bot_id,
+                action="SKIP_SLIPPAGE",
+                source_wallet=sample_wallet,
+                tx_hash="0xdryrun_skip_slip",
+                market_question=str(chosen_market["question"]),
+                token_id=chosen_token,
+                outcome=chosen_outcome,
+                wallet_price=cheap_whale_px,
+                sim_price=buy_skip.vwap_price,
+                slippage_pct=buy_skip.slippage_pct,
+                size_usd=cfg.trade_size_usd,
+                note=buy_skip.reason,
+            )
+            assert await db.record_skip(
+                bot_id=cfg.bot_id,
+                action="SKIP_FILTER",
+                source_wallet=sample_wallet,
+                tx_hash="0xdryrun_skip_filter",
+                market_question=str(chosen_market["question"]),
+                token_id=chosen_token,
+                outcome=chosen_outcome,
+                wallet_price=0.95,
+                sim_price=None,
+                slippage_pct=None,
+                size_usd=100.0,
+                note="price_out_of_range",
+            )
+
+            # Partial SELL (50%)
+            pos = await db.get_open_position_for_wallet_token(cfg.bot_id, sample_wallet, chosen_token)
+            assert pos is not None
+            sell_sim = simulate_sell_from_book(
+                book=chosen_book,
+                shares_to_sell=pos.shares * 0.5,
+                wallet_price=best_bid or best_ask,
+                fee_rate=cfg.fee_rate,
+            )
+            assert sell_sim.ok and sell_sim.vwap_price is not None and sell_sim.slippage_pct is not None
+            sell_ok, sell_pnl, cash_after_sell = await db.commit_sell(
+                bot_id=cfg.bot_id,
+                position_id=pos.id,
+                source_wallet=sample_wallet,
+                tx_hash="0xdryrun_sell_1",
+                market_question=pos.market_question,
+                token_id=pos.token_id,
+                outcome=pos.outcome,
+                wallet_price=best_bid or best_ask,
+                sim_price=sell_sim.vwap_price,
+                slippage_pct=sell_sim.slippage_pct,
+                shares_sold=sell_sim.shares_sold,
+                gross_proceeds_usd=sell_sim.gross_usd,
+                net_proceeds_usd=sell_sim.net_usd,
+                fee_usd=sell_sim.fee_usd,
+                cost_basis_sold=pos.cost_usd * 0.5,
+                close_completely=False,
+                note="dry_run_partial_sell",
+            )
+            assert sell_ok
+
+            # 6. Gamma resolved market parser + RESOLVE commit
+            closed_mkts = await api._get_json(
+                "https://gamma-api.polymarket.com/markets",
+                params={"closed": "true", "limit": 1, "order": "volumeNum", "ascending": "false"},
+            )
+            assert isinstance(closed_mkts, list) and closed_mkts
+            cm = closed_mkts[0]
+            cm_tids = _json.loads(cm["clobTokenIds"]) if isinstance(cm["clobTokenIds"], str) else cm["clobTokenIds"]
+            is_res, settle_px, res_note = parse_market_resolution(cm, str(cm_tids[0]), "")
+            assert is_res and settle_px in (0.0, 1.0), f"Gamma resolution parse failed: {is_res}, {settle_px}, {res_note}"
+
+            pos_rem = await db.get_open_position_for_wallet_token(cfg.bot_id, sample_wallet, chosen_token)
+            assert pos_rem is not None
+            res_ok, payout, res_pnl, final_cash = await db.commit_resolve(
+                bot_id=cfg.bot_id,
+                position=pos_rem,
+                settlement_price=settle_px,
+                note=f"dry_run_{res_note}",
+            )
+            assert res_ok
+
+            # Verify strict accounting invariant: final_cash == initial_balance + total_realized_pnl
+            stats = await db.get_stats(cfg.bot_id)
+            expected_cash = cfg.initial_balance_usd + stats["realized_pnl_usd"]
+            assert abs(final_cash - expected_cash) < 1e-6, (
+                f"Accounting mismatch: final_cash={final_cash} vs expected={expected_cash}"
+            )
+            print(
+                f"[5/6] SQLite & Accounting OK: buys={stats['buys']}, sells={stats['sells']}, "
+                f"resolves={stats['resolves']}, skip_slip={stats['skip_slippage']}, "
+                f"skip_filter={stats['skip_filter']}, final_cash=${final_cash:.4f} == expected=${expected_cash:.4f}"
+            )
+            print(
+                f"[6/6] Gamma Resolution Parser OK: '{cm['question'][:50]}' -> "
+                f"resolved={is_res}, price=${settle_px:.2f} ({res_note})"
+            )
+
+        await db.close()
+
+    print("=" * 78)
+    print("ALL DRY-RUN CHECKS PASSED SUCCESSFULLY!")
+    print("=" * 78)
+
+
+async def cli_add_wallet(cfg: BotConfig, address: str, label: str) -> None:
+    addr = address.strip().lower()
+    if not (addr.startswith("0x") and len(addr) == 42):
+        raise SystemExit(f"Некорректный адрес кошелька: {address}")
+    db = SimDatabase(cfg.db_path)
+    await db.connect()
+    await db.upsert_wallet(addr, label or short_addr(addr), True, int(time.time()))
+    wallets = await db.get_active_wallets()
+    await db.close()
+    print(f"Кошелёк добавлен в {cfg.db_path}: {addr} ({label or short_addr(addr)})")
+    print(f"Всего активных кошельков в БД: {len(wallets)}")
+
+
+def setup_logging(level: str) -> None:
+    logging.basicConfig(
+        level=getattr(logging, level.upper(), logging.INFO),
+        format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+        stream=sys.stdout,
+    )
+    # Keep httpx INFO logs quiet
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Polymarket Paper-Mode Copy-Trading Simulator Daemon")
+    p.add_argument("--config", type=str, default=None, help="Путь к config.json")
+    p.add_argument("--dry-run", action="store_true", help="Выполнить живой тест API, стакана и SQLite и выйти")
+    p.add_argument("--add-wallet", type=str, default=None, help="Добавить 0x-адрес в tracked_wallets БД")
+    p.add_argument("--label", type=str, default="", help="Метка кошелька для --add-wallet")
+    return p
+
+
+async def _run_daemon(cfg: BotConfig) -> None:
+    bot = PolyCopyBot(cfg)
+    loop = asyncio.get_running_loop()
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                loop.add_signal_handler(sig, bot.stop_event.set)
+            except NotImplementedError:
+                # Windows event loop does not implement add_signal_handler
+                pass
+    try:
+        await bot.run_forever()
+    except KeyboardInterrupt:
+        bot.stop_event.set()
+
+
+def main() -> None:
+    args = build_arg_parser().parse_args()
+    cfg = load_config(args.config)
+    setup_logging(cfg.log_level)
+
+    if args.dry_run:
+        asyncio.run(run_dry_run_test(cfg))
+        return
+
+    if args.add_wallet:
+        asyncio.run(cli_add_wallet(cfg, args.add_wallet, args.label))
+        return
+
+    try:
+        asyncio.run(_run_daemon(cfg))
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,58 @@
+# ==============================================================================
+# Secrets, environment files & private keys (STRICTLY NEVER COMMIT)
+# ==============================================================================
+.env
+.env.*
+*.env
+.proxy.env
+.vault_key
+.bridge_secret
+secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+credentials*.json
+*service-account*.json
+*vertex_sa*.json
+
+# Allow safe example templates only
+!.env.example
+!*.env.example
+
+# ==============================================================================
+# Databases, runtime data, backups & logs
+# ==============================================================================
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.bak
+*.bak.*
+backups*/
+data/
+data/*.db*
+logs/
+*.log
+
+# ==============================================================================
+# Dependencies, virtualenvs, caches & build artifacts
+# ==============================================================================
+node_modules/
+dist/
+build/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.tsbuildinfo
+.DS_Store
+Thumbs.db

@@ -1,0 +1,202 @@
+[
+  {
+    "id": "openai_news",
+    "name": "OpenAI News",
+    "category": "tech_ai",
+    "url": "https://openai.com/news/rss.xml",
+    "tier": 1,
+    "enabled": true
+  },
+  {
+    "id": "google_deepmind",
+    "name": "Google DeepMind",
+    "category": "tech_ai",
+    "url": "https://deepmind.google/blog/rss.xml",
+    "tier": 1,
+    "enabled": true
+  },
+  {
+    "id": "google_ai_blog",
+    "name": "Google AI Blog",
+    "category": "tech_ai",
+    "url": "https://blog.google/technology/ai/rss/",
+    "tier": 1,
+    "enabled": true
+  },
+  {
+    "id": "techcrunch",
+    "name": "TechCrunch",
+    "category": "tech_ai",
+    "url": "https://techcrunch.com/feed/",
+    "tier": 2,
+    "enabled": true
+  },
+  {
+    "id": "the_verge",
+    "name": "The Verge",
+    "category": "tech_ai",
+    "url": "https://www.theverge.com/rss/index.xml",
+    "tier": 2,
+    "enabled": true
+  },
+  {
+    "id": "ars_technica",
+    "name": "Ars Technica",
+    "category": "tech_ai",
+    "url": "https://feeds.arstechnica.com/arstechnica/index",
+    "tier": 2,
+    "enabled": true
+  },
+  {
+    "id": "sec_press",
+    "name": "SEC Press Releases",
+    "category": "finance",
+    "url": "https://www.sec.gov/news/pressreleases.rss",
+    "tier": 1,
+    "enabled": true
+  },
+  {
+    "id": "fed_press_all",
+    "name": "Federal Reserve Press",
+    "category": "finance",
+    "url": "https://www.federalreserve.gov/feeds/press_all.xml",
+    "tier": 1,
+    "enabled": true
+  },
+  {
+    "id": "fed_monetary",
+    "name": "Federal Reserve Monetary",
+    "category": "finance",
+    "url": "https://www.federalreserve.gov/feeds/press_monetary.xml",
+    "tier": 1,
+    "enabled": true
+  },
+  {
+    "id": "ecb_press",
+    "name": "ECB Press Releases",
+    "category": "finance",
+    "url": "https://www.ecb.europa.eu/rss/press.html",
+    "tier": 1,
+    "enabled": true
+  },
+  {
+    "id": "cnbc_top",
+    "name": "CNBC Top News",
+    "category": "finance",
+    "url": "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114",
+    "tier": 2,
+    "enabled": true
+  },
+  {
+    "id": "cnbc_finance",
+    "name": "CNBC Finance",
+    "category": "finance",
+    "url": "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664",
+    "tier": 2,
+    "enabled": true
+  },
+  {
+    "id": "wsj_us_business",
+    "name": "WSJ US Business",
+    "category": "finance",
+    "url": "https://feeds.content.dowjones.io/public/rss/WSJcomUSBusiness",
+    "tier": 2,
+    "enabled": true
+  },
+  {
+    "id": "bloomberg_markets",
+    "name": "Bloomberg Markets",
+    "category": "finance",
+    "url": "https://feeds.bloomberg.com/markets/news.rss",
+    "tier": 2,
+    "enabled": true
+  },
+  {
+    "id": "coindesk",
+    "name": "CoinDesk",
+    "category": "crypto",
+    "url": "https://www.coindesk.com/arc/outboundfeeds/rss/",
+    "tier": 2,
+    "enabled": true
+  },
+  {
+    "id": "the_block",
+    "name": "The Block",
+    "category": "crypto",
+    "url": "https://www.theblock.co/rss.xml",
+    "tier": 2,
+    "enabled": true
+  },
+  {
+    "id": "cointelegraph",
+    "name": "Cointelegraph",
+    "category": "crypto",
+    "url": "https://cointelegraph.com/rss",
+    "tier": 2,
+    "enabled": true
+  },
+  {
+    "id": "decrypt",
+    "name": "Decrypt",
+    "category": "crypto",
+    "url": "https://decrypt.co/feed",
+    "tier": 2,
+    "enabled": true
+  },
+  {
+    "id": "bbc_world",
+    "name": "BBC World",
+    "category": "politics_world",
+    "url": "https://feeds.bbci.co.uk/news/world/rss.xml",
+    "tier": 2,
+    "enabled": true
+  },
+  {
+    "id": "guardian_world",
+    "name": "The Guardian World",
+    "category": "politics_world",
+    "url": "https://www.theguardian.com/world/rss",
+    "tier": 2,
+    "enabled": true
+  },
+  {
+    "id": "guardian_us",
+    "name": "The Guardian US",
+    "category": "politics_world",
+    "url": "https://www.theguardian.com/us-news/rss",
+    "tier": 2,
+    "enabled": true
+  },
+  {
+    "id": "politico_politics",
+    "name": "Politico Politics",
+    "category": "politics_world",
+    "url": "https://rss.politico.com/politics-news.xml",
+    "tier": 2,
+    "enabled": true
+  },
+  {
+    "id": "the_hill",
+    "name": "The Hill",
+    "category": "politics_world",
+    "url": "https://thehill.com/homenews/feed/",
+    "tier": 2,
+    "enabled": true
+  },
+  {
+    "id": "variety",
+    "name": "Variety",
+    "category": "culture",
+    "url": "https://variety.com/feed/",
+    "tier": 2,
+    "enabled": true
+  },
+  {
+    "id": "hollywood_reporter",
+    "name": "Hollywood Reporter",
+    "category": "culture",
+    "url": "https://www.hollywoodreporter.com/feed/",
+    "tier": 2,
+    "enabled": true
+  }
+]

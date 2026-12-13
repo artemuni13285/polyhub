@@ -1,0 +1,17 @@
+services:
+  poly_crypto:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: sim_poly_crypto
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+      - ./config.json:/app/config.json:ro
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"

@@ -1,0 +1,1038 @@
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import aiosqlite
+
+from src.config import WalletConfig
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@dataclass(slots=True)
+class BotState:
+    bot_id: str
+    initial_balance_usd: float
+    cash_usd: float
+    peak_equity_usd: float
+    daily_start_equity_usd: float
+    is_active: bool
+    pause_reason: str | None
+    updated_at: str
+    daily_reset_date: str | None = None
+
+
+@dataclass(slots=True)
+class TrackedWallet:
+    address: str
+    label: str
+    is_active: bool
+    last_processed_ts: int
+
+
+@dataclass(slots=True)
+class Position:
+    id: int
+    bot_id: str
+    condition_id: str
+    market_question: str
+    token_id: str
+    outcome: str
+    shares: float
+    avg_entry_price: float
+    cost_usd: float
+    source_wallet: str
+    status: str
+    opened_at: str
+    closed_at: str | None
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS bots_state (
+    bot_id TEXT PRIMARY KEY,
+    initial_balance_usd REAL NOT NULL DEFAULT 2000.0,
+    cash_usd REAL NOT NULL,
+    peak_equity_usd REAL NOT NULL,
+    daily_start_equity_usd REAL NOT NULL,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    pause_reason TEXT,
+    updated_at TEXT NOT NULL,
+    daily_reset_date TEXT
+);
+
+CREATE TABLE IF NOT EXISTS tracked_wallets (
+    address TEXT PRIMARY KEY,
+    label TEXT NOT NULL DEFAULT '',
+    is_active INTEGER NOT NULL DEFAULT 1,
+    last_processed_ts INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS positions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bot_id TEXT NOT NULL,
+    condition_id TEXT NOT NULL,
+    market_question TEXT NOT NULL,
+    token_id TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    shares REAL NOT NULL,
+    avg_entry_price REAL NOT NULL,
+    cost_usd REAL NOT NULL,
+    source_wallet TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'OPEN',
+    opened_at TEXT NOT NULL,
+    closed_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_positions_bot_status
+    ON positions (bot_id, status);
+
+CREATE INDEX IF NOT EXISTS idx_positions_bot_condition_status
+    ON positions (bot_id, condition_id, status);
+
+CREATE INDEX IF NOT EXISTS idx_positions_lookup
+    ON positions (bot_id, source_wallet, token_id, status);
+
+CREATE TABLE IF NOT EXISTS trades_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bot_id TEXT NOT NULL,
+    timestamp TEXT NOT NULL,
+    action TEXT NOT NULL,
+    source_wallet TEXT,
+    tx_hash TEXT UNIQUE,
+    market_question TEXT,
+    token_id TEXT,
+    outcome TEXT,
+    wallet_price REAL,
+    sim_price REAL,
+    slippage_pct REAL,
+    size_usd REAL,
+    shares REAL,
+    fee_usd REAL,
+    pnl_usd REAL,
+    note TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_trades_log_bot_ts
+    ON trades_log (bot_id, timestamp);
+
+CREATE INDEX IF NOT EXISTS idx_trades_log_bot_action
+    ON trades_log (bot_id, action);
+"""
+
+
+class SimDatabase:
+    """Async SQLite repository shared across multiple paper-trading bots via bot_id."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        self._conn: aiosqlite.Connection | None = None
+
+    async def connect(self) -> None:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = await aiosqlite.connect(str(self.db_path), timeout=30.0)
+        self._conn.row_factory = aiosqlite.Row
+        await self._conn.execute("PRAGMA journal_mode=WAL;")
+        await self._conn.execute("PRAGMA synchronous=NORMAL;")
+        await self._conn.execute("PRAGMA busy_timeout=10000;")
+        await self._conn.execute("PRAGMA foreign_keys=ON;")
+        await self._conn.executescript(SCHEMA_SQL)
+        # Forward-compatible migration if existing DB lacks daily_reset_date
+        cur = await self._conn.execute("PRAGMA table_info(bots_state);")
+        cols = {row["name"] for row in await cur.fetchall()}
+        if "daily_reset_date" not in cols:
+            await self._conn.execute("ALTER TABLE bots_state ADD COLUMN daily_reset_date TEXT;")
+        await self._conn.commit()
+
+    async def close(self) -> None:
+        if self._conn is not None:
+            await self._conn.close()
+            self._conn = None
+
+    @property
+    def conn(self) -> aiosqlite.Connection:
+        if self._conn is None:
+            raise RuntimeError("Database is not connected. Call connect() first.")
+        return self._conn
+
+    # ------------------------------------------------------------------
+    # bots_state
+    # ------------------------------------------------------------------
+    async def ensure_bot_state(
+        self,
+        bot_id: str,
+        initial_balance_usd: float,
+        today_local_date: str,
+    ) -> BotState:
+        now = utc_now_iso()
+        await self.conn.execute(
+            """
+            INSERT OR IGNORE INTO bots_state (
+                bot_id, initial_balance_usd, cash_usd,
+                peak_equity_usd, daily_start_equity_usd,
+                is_active, pause_reason, updated_at, daily_reset_date
+            ) VALUES (?, ?, ?, ?, ?, 1, NULL, ?, ?)
+            """,
+            (
+                bot_id,
+                initial_balance_usd,
+                initial_balance_usd,
+                initial_balance_usd,
+                initial_balance_usd,
+                now,
+                today_local_date,
+            ),
+        )
+        await self.conn.commit()
+        state = await self.get_bot_state(bot_id)
+        assert state is not None
+        return state
+
+    async def get_bot_state(self, bot_id: str) -> BotState | None:
+        cur = await self.conn.execute(
+            "SELECT * FROM bots_state WHERE bot_id = ?",
+            (bot_id,),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            return None
+        return BotState(
+            bot_id=row["bot_id"],
+            initial_balance_usd=float(row["initial_balance_usd"]),
+            cash_usd=float(row["cash_usd"]),
+            peak_equity_usd=float(row["peak_equity_usd"]),
+            daily_start_equity_usd=float(row["daily_start_equity_usd"]),
+            is_active=bool(row["is_active"]),
+            pause_reason=row["pause_reason"],
+            updated_at=row["updated_at"],
+            daily_reset_date=row["daily_reset_date"],
+        )
+
+    async def update_equity_watermarks(
+        self,
+        bot_id: str,
+        peak_equity_usd: float,
+        daily_start_equity_usd: float,
+        daily_reset_date: str,
+    ) -> None:
+        await self.conn.execute(
+            """
+            UPDATE bots_state
+               SET peak_equity_usd = ?,
+                   daily_start_equity_usd = ?,
+                   daily_reset_date = ?,
+                   updated_at = ?
+             WHERE bot_id = ?
+            """,
+            (peak_equity_usd, daily_start_equity_usd, daily_reset_date, utc_now_iso(), bot_id),
+        )
+        await self.conn.commit()
+
+    async def set_bot_active(
+        self,
+        bot_id: str,
+        is_active: bool,
+        pause_reason: str | None = None,
+    ) -> None:
+        await self.conn.execute(
+            """
+            UPDATE bots_state
+               SET is_active = ?,
+                   pause_reason = ?,
+                   updated_at = ?
+             WHERE bot_id = ?
+            """,
+            (1 if is_active else 0, pause_reason, utc_now_iso(), bot_id),
+        )
+        await self.conn.commit()
+
+    # ------------------------------------------------------------------
+    # tracked_wallets
+    # ------------------------------------------------------------------
+    async def upsert_wallet(
+        self,
+        address: str,
+        label: str,
+        is_active: bool,
+        now_ts: int,
+    ) -> None:
+        addr = address.strip().lower()
+        await self.conn.execute(
+            """
+            INSERT INTO tracked_wallets (address, label, is_active, last_processed_ts)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(address) DO UPDATE SET
+                label = excluded.label,
+                is_active = excluded.is_active
+            """,
+            (addr, label, 1 if is_active else 0, now_ts),
+        )
+        await self.conn.commit()
+
+    async def sync_tracked_wallets(
+        self,
+        wallets: list[WalletConfig],
+        now_ts: int,
+        max_catchup_sec: int = 120,
+    ) -> list[TrackedWallet]:
+        """Sync wallets from config into SQLite and initialize stale/zero timestamps.
+
+        Guarantees that on first startup (or after extended downtime) historical trades
+        are NOT copied retroactively.
+        """
+        configured_addrs: list[str] = []
+        for w in wallets:
+            addr = w.address.strip().lower()
+            configured_addrs.append(addr)
+            await self.conn.execute(
+                """
+                INSERT INTO tracked_wallets (address, label, is_active, last_processed_ts)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(address) DO UPDATE SET
+                    label = CASE WHEN excluded.label != '' THEN excluded.label ELSE tracked_wallets.label END,
+                    is_active = excluded.is_active
+                """,
+                (addr, w.label, 1 if w.is_active else 0, now_ts),
+            )
+
+        # Deactivate wallets removed from config, and prune removed wallets that have zero history
+        if configured_addrs:
+            placeholders = ",".join("?" for _ in configured_addrs)
+            await self.conn.execute(
+                f"UPDATE tracked_wallets SET is_active = 0 WHERE LOWER(address) NOT IN ({placeholders})",
+                configured_addrs,
+            )
+            await self.conn.execute(
+                f"""
+                DELETE FROM tracked_wallets
+                 WHERE LOWER(address) NOT IN ({placeholders})
+                   AND NOT EXISTS (
+                       SELECT 1 FROM positions p WHERE LOWER(p.source_wallet) = LOWER(tracked_wallets.address)
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM trades_log t WHERE LOWER(t.source_wallet) = LOWER(tracked_wallets.address)
+                   )
+                """,
+                configured_addrs,
+            )
+
+        # Initialize any wallet with last_processed_ts == 0 or too old (> max_catchup_sec)
+        cutoff = now_ts - max_catchup_sec
+        await self.conn.execute(
+            """
+            UPDATE tracked_wallets
+               SET last_processed_ts = ?
+             WHERE last_processed_ts <= 0 OR last_processed_ts < ?
+            """,
+            (now_ts, cutoff),
+        )
+        await self.conn.commit()
+        return await self.get_active_wallets()
+
+    async def get_active_wallets(self) -> list[TrackedWallet]:
+        cur = await self.conn.execute(
+            "SELECT address, label, is_active, last_processed_ts FROM tracked_wallets WHERE is_active = 1 ORDER BY address"
+        )
+        rows = await cur.fetchall()
+        return [
+            TrackedWallet(
+                address=row["address"],
+                label=row["label"],
+                is_active=bool(row["is_active"]),
+                last_processed_ts=int(row["last_processed_ts"]),
+            )
+            for row in rows
+        ]
+
+    async def update_wallet_ts(self, address: str, last_processed_ts: int) -> None:
+        await self.conn.execute(
+            """
+            UPDATE tracked_wallets
+               SET last_processed_ts = MAX(last_processed_ts, ?)
+             WHERE address = ?
+            """,
+            (int(last_processed_ts), address.strip().lower()),
+        )
+        await self.conn.commit()
+
+    async def advance_all_wallets_ts(self, now_ts: int) -> None:
+        await self.conn.execute(
+            "UPDATE tracked_wallets SET last_processed_ts = MAX(last_processed_ts, ?)",
+            (int(now_ts),),
+        )
+        await self.conn.commit()
+
+    # ------------------------------------------------------------------
+    # positions
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _row_to_position(row: aiosqlite.Row) -> Position:
+        return Position(
+            id=int(row["id"]),
+            bot_id=row["bot_id"],
+            condition_id=row["condition_id"],
+            market_question=row["market_question"],
+            token_id=row["token_id"],
+            outcome=row["outcome"],
+            shares=float(row["shares"]),
+            avg_entry_price=float(row["avg_entry_price"]),
+            cost_usd=float(row["cost_usd"]),
+            source_wallet=row["source_wallet"],
+            status=row["status"],
+            opened_at=row["opened_at"],
+            closed_at=row["closed_at"],
+        )
+
+    async def get_open_positions(self, bot_id: str) -> list[Position]:
+        cur = await self.conn.execute(
+            "SELECT * FROM positions WHERE bot_id = ? AND status = 'OPEN' ORDER BY opened_at ASC",
+            (bot_id,),
+        )
+        return [self._row_to_position(r) for r in await cur.fetchall()]
+
+    async def get_open_position_for_wallet_token(
+        self,
+        bot_id: str,
+        source_wallet: str,
+        token_id: str,
+    ) -> Position | None:
+        cur = await self.conn.execute(
+            """
+            SELECT * FROM positions
+             WHERE bot_id = ?
+               AND LOWER(source_wallet) = LOWER(?)
+               AND token_id = ?
+               AND status = 'OPEN'
+             ORDER BY id ASC
+             LIMIT 1
+            """,
+            (bot_id, source_wallet, token_id),
+        )
+        row = await cur.fetchone()
+        return self._row_to_position(row) if row is not None else None
+
+    async def get_opposite_open_position(
+        self,
+        bot_id: str,
+        condition_id: str,
+        token_id: str,
+    ) -> Position | None:
+        """Return any OPEN position for the same condition_id on a different token_id (opposite outcome)."""
+        cur = await self.conn.execute(
+            """
+            SELECT * FROM positions
+             WHERE bot_id = ?
+               AND condition_id = ?
+               AND status = 'OPEN'
+               AND token_id != ?
+             ORDER BY id ASC
+             LIMIT 1
+            """,
+            (bot_id, condition_id, str(token_id)),
+        )
+        row = await cur.fetchone()
+        return self._row_to_position(row) if row is not None else None
+
+    async def get_whale_open_positions_count(self, bot_id: str, source_wallet: str) -> int:
+        """Count currently OPEN positions attributed to a specific whale wallet."""
+        cur = await self.conn.execute(
+            """
+            SELECT COUNT(*) AS cnt FROM positions
+             WHERE bot_id = ?
+               AND LOWER(source_wallet) = LOWER(?)
+               AND status = 'OPEN'
+            """,
+            (bot_id, source_wallet.strip().lower()),
+        )
+        row = await cur.fetchone()
+        return int(row["cnt"] or 0) if row is not None else 0
+
+    async def get_market_open_cost(self, bot_id: str, condition_id: str) -> float:
+        cur = await self.conn.execute(
+            """
+            SELECT COALESCE(SUM(cost_usd), 0.0) AS total
+              FROM positions
+             WHERE bot_id = ? AND condition_id = ? AND status = 'OPEN'
+            """,
+            (bot_id, condition_id),
+        )
+        row = await cur.fetchone()
+        return float(row["total"]) if row else 0.0
+
+    async def get_total_open_cost(self, bot_id: str) -> float:
+        cur = await self.conn.execute(
+            """
+            SELECT COALESCE(SUM(cost_usd), 0.0) AS total
+              FROM positions
+             WHERE bot_id = ? AND status = 'OPEN'
+            """,
+            (bot_id,),
+        )
+        row = await cur.fetchone()
+        return float(row["total"]) if row else 0.0
+
+    # ------------------------------------------------------------------
+    # trades_log & atomic commits
+    # ------------------------------------------------------------------
+    async def tx_exists(self, tx_hash: str) -> bool:
+        if not tx_hash:
+            return False
+        cur = await self.conn.execute(
+            "SELECT 1 FROM trades_log WHERE tx_hash = ? LIMIT 1",
+            (tx_hash,),
+        )
+        return (await cur.fetchone()) is not None
+
+    async def record_skip(
+        self,
+        bot_id: str,
+        action: str,
+        source_wallet: str,
+        tx_hash: str,
+        market_question: str,
+        token_id: str,
+        outcome: str,
+        wallet_price: float | None,
+        sim_price: float | None,
+        slippage_pct: float | None,
+        size_usd: float | None,
+        note: str,
+    ) -> bool:
+        """Record SKIP_FILTER or SKIP_SLIPPAGE. Returns False if tx_hash already logged."""
+        try:
+            cur = await self.conn.execute(
+                """
+                INSERT OR IGNORE INTO trades_log (
+                    bot_id, timestamp, action, source_wallet, tx_hash,
+                    market_question, token_id, outcome,
+                    wallet_price, sim_price, slippage_pct,
+                    size_usd, shares, fee_usd, pnl_usd, note
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, 0.0, 0.0, ?)
+                """,
+                (
+                    bot_id,
+                    utc_now_iso(),
+                    action,
+                    source_wallet.lower(),
+                    tx_hash or None,
+                    market_question,
+                    token_id,
+                    outcome,
+                    wallet_price,
+                    sim_price,
+                    slippage_pct,
+                    size_usd,
+                    note,
+                ),
+            )
+            await self.conn.commit()
+            return cur.rowcount > 0
+        except sqlite3.IntegrityError:
+            return False
+
+    async def commit_buy(
+        self,
+        bot_id: str,
+        source_wallet: str,
+        tx_hash: str,
+        condition_id: str,
+        market_question: str,
+        token_id: str,
+        outcome: str,
+        wallet_price: float,
+        sim_price: float,
+        slippage_pct: float,
+        gross_usd: float,
+        shares: float,
+        fee_usd: float,
+        note: str = "",
+    ) -> tuple[bool, float]:
+        """Atomically record BUY trade, deduct cash, and create/add to OPEN position.
+
+        Returns (committed, new_cash_usd).
+        """
+        now = utc_now_iso()
+        wallet_norm = source_wallet.lower()
+        try:
+            await self.conn.execute("BEGIN IMMEDIATE;")
+            cur = await self.conn.execute(
+                """
+                INSERT INTO trades_log (
+                    bot_id, timestamp, action, source_wallet, tx_hash,
+                    market_question, token_id, outcome,
+                    wallet_price, sim_price, slippage_pct,
+                    size_usd, shares, fee_usd, pnl_usd, note
+                ) VALUES (?, ?, 'BUY', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?)
+                """,
+                (
+                    bot_id,
+                    now,
+                    wallet_norm,
+                    tx_hash or None,
+                    market_question,
+                    token_id,
+                    outcome,
+                    wallet_price,
+                    sim_price,
+                    slippage_pct,
+                    gross_usd,
+                    shares,
+                    fee_usd,
+                    note,
+                ),
+            )
+            if cur.rowcount == 0:
+                await self.conn.execute("ROLLBACK;")
+                state = await self.get_bot_state(bot_id)
+                return False, state.cash_usd if state else 0.0
+
+            await self.conn.execute(
+                """
+                UPDATE bots_state
+                   SET cash_usd = cash_usd - ?,
+                       updated_at = ?
+                 WHERE bot_id = ?
+                """,
+                (gross_usd, now, bot_id),
+            )
+
+            pos_cur = await self.conn.execute(
+                """
+                SELECT id, shares, avg_entry_price, cost_usd
+                  FROM positions
+                 WHERE bot_id = ?
+                   AND LOWER(source_wallet) = ?
+                   AND token_id = ?
+                   AND status = 'OPEN'
+                 ORDER BY id ASC
+                 LIMIT 1
+                """,
+                (bot_id, wallet_norm, token_id),
+            )
+            existing = await pos_cur.fetchone()
+            if existing is not None:
+                old_shares = float(existing["shares"])
+                old_avg = float(existing["avg_entry_price"])
+                old_cost = float(existing["cost_usd"])
+                new_shares = old_shares + shares
+                new_cost = old_cost + gross_usd
+                new_avg = ((old_shares * old_avg) + (shares * sim_price)) / new_shares
+                await self.conn.execute(
+                    """
+                    UPDATE positions
+                       SET shares = ?,
+                           avg_entry_price = ?,
+                           cost_usd = ?
+                     WHERE id = ?
+                    """,
+                    (new_shares, new_avg, new_cost, existing["id"]),
+                )
+            else:
+                await self.conn.execute(
+                    """
+                    INSERT INTO positions (
+                        bot_id, condition_id, market_question, token_id, outcome,
+                        shares, avg_entry_price, cost_usd, source_wallet,
+                        status, opened_at, closed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, NULL)
+                    """,
+                    (
+                        bot_id,
+                        condition_id,
+                        market_question,
+                        token_id,
+                        outcome,
+                        shares,
+                        sim_price,
+                        gross_usd,
+                        wallet_norm,
+                        now,
+                    ),
+                )
+
+            cash_cur = await self.conn.execute(
+                "SELECT cash_usd FROM bots_state WHERE bot_id = ?",
+                (bot_id,),
+            )
+            cash_row = await cash_cur.fetchone()
+            new_cash = float(cash_row["cash_usd"]) if cash_row else 0.0
+            await self.conn.commit()
+            return True, new_cash
+        except sqlite3.IntegrityError:
+            await self.conn.execute("ROLLBACK;")
+            state = await self.get_bot_state(bot_id)
+            return False, state.cash_usd if state else 0.0
+        except Exception:
+            await self.conn.execute("ROLLBACK;")
+            raise
+
+    async def commit_sell(
+        self,
+        bot_id: str,
+        position_id: int,
+        source_wallet: str,
+        tx_hash: str,
+        market_question: str,
+        token_id: str,
+        outcome: str,
+        wallet_price: float,
+        sim_price: float,
+        slippage_pct: float,
+        shares_sold: float,
+        gross_proceeds_usd: float,
+        net_proceeds_usd: float,
+        fee_usd: float,
+        cost_basis_sold: float,
+        close_completely: bool,
+        note: str = "",
+    ) -> tuple[bool, float, float]:
+        """Atomically record SELL trade, credit cash, reduce/close position.
+
+        Returns (committed, pnl_usd, new_cash_usd).
+        """
+        now = utc_now_iso()
+        pnl_usd = net_proceeds_usd - cost_basis_sold
+        try:
+            await self.conn.execute("BEGIN IMMEDIATE;")
+            await self.conn.execute(
+                """
+                INSERT INTO trades_log (
+                    bot_id, timestamp, action, source_wallet, tx_hash,
+                    market_question, token_id, outcome,
+                    wallet_price, sim_price, slippage_pct,
+                    size_usd, shares, fee_usd, pnl_usd, note
+                ) VALUES (?, ?, 'SELL', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    bot_id,
+                    now,
+                    source_wallet.lower(),
+                    tx_hash or None,
+                    market_question,
+                    token_id,
+                    outcome,
+                    wallet_price,
+                    sim_price,
+                    slippage_pct,
+                    gross_proceeds_usd,
+                    shares_sold,
+                    fee_usd,
+                    pnl_usd,
+                    note,
+                ),
+            )
+
+            await self.conn.execute(
+                """
+                UPDATE bots_state
+                   SET cash_usd = cash_usd + ?,
+                       updated_at = ?
+                 WHERE bot_id = ?
+                """,
+                (net_proceeds_usd, now, bot_id),
+            )
+
+            if close_completely:
+                await self.conn.execute(
+                    """
+                    UPDATE positions
+                       SET shares = 0.0,
+                           cost_usd = 0.0,
+                           status = 'CLOSED',
+                           closed_at = ?
+                     WHERE id = ?
+                    """,
+                    (now, position_id),
+                )
+            else:
+                await self.conn.execute(
+                    """
+                    UPDATE positions
+                       SET shares = MAX(0.0, shares - ?),
+                           cost_usd = MAX(0.0, cost_usd - ?)
+                     WHERE id = ?
+                    """,
+                    (shares_sold, cost_basis_sold, position_id),
+                )
+
+            cash_cur = await self.conn.execute(
+                "SELECT cash_usd FROM bots_state WHERE bot_id = ?",
+                (bot_id,),
+            )
+            cash_row = await cash_cur.fetchone()
+            new_cash = float(cash_row["cash_usd"]) if cash_row else 0.0
+            await self.conn.commit()
+            return True, pnl_usd, new_cash
+        except sqlite3.IntegrityError:
+            await self.conn.execute("ROLLBACK;")
+            state = await self.get_bot_state(bot_id)
+            return False, 0.0, state.cash_usd if state else 0.0
+        except Exception:
+            await self.conn.execute("ROLLBACK;")
+            raise
+
+    async def commit_resolve(
+        self,
+        bot_id: str,
+        position: Position,
+        settlement_price: float,
+        note: str = "",
+    ) -> tuple[bool, float, float, float]:
+        """Atomically settle an OPEN position on market resolution (0% fee).
+
+        Returns (committed, payout_usd, pnl_usd, new_cash_usd).
+        """
+        now = utc_now_iso()
+        payout_usd = position.shares * settlement_price
+        pnl_usd = payout_usd - position.cost_usd
+        resolve_tx_key = f"resolve:{bot_id}:{position.id}"
+        try:
+            await self.conn.execute("BEGIN IMMEDIATE;")
+            # Re-verify still OPEN inside transaction
+            cur = await self.conn.execute(
+                "SELECT status FROM positions WHERE id = ?",
+                (position.id,),
+            )
+            row = await cur.fetchone()
+            if row is None or row["status"] != "OPEN":
+                await self.conn.execute("ROLLBACK;")
+                state = await self.get_bot_state(bot_id)
+                return False, 0.0, 0.0, state.cash_usd if state else 0.0
+
+            await self.conn.execute(
+                """
+                INSERT INTO trades_log (
+                    bot_id, timestamp, action, source_wallet, tx_hash,
+                    market_question, token_id, outcome,
+                    wallet_price, sim_price, slippage_pct,
+                    size_usd, shares, fee_usd, pnl_usd, note
+                ) VALUES (?, ?, 'RESOLVE', ?, ?, ?, ?, ?, NULL, ?, 0.0, ?, ?, 0.0, ?, ?)
+                """,
+                (
+                    bot_id,
+                    now,
+                    position.source_wallet.lower(),
+                    resolve_tx_key,
+                    position.market_question,
+                    position.token_id,
+                    position.outcome,
+                    settlement_price,
+                    payout_usd,
+                    position.shares,
+                    pnl_usd,
+                    note,
+                ),
+            )
+
+            await self.conn.execute(
+                """
+                UPDATE bots_state
+                   SET cash_usd = cash_usd + ?,
+                       updated_at = ?
+                 WHERE bot_id = ?
+                """,
+                (payout_usd, now, bot_id),
+            )
+
+            await self.conn.execute(
+                """
+                UPDATE positions
+                   SET status = 'CLOSED',
+                       closed_at = ?
+                 WHERE id = ?
+                """,
+                (now, position.id),
+            )
+
+            cash_cur = await self.conn.execute(
+                "SELECT cash_usd FROM bots_state WHERE bot_id = ?",
+                (bot_id,),
+            )
+            cash_row = await cash_cur.fetchone()
+            new_cash = float(cash_row["cash_usd"]) if cash_row else 0.0
+            await self.conn.commit()
+            return True, payout_usd, pnl_usd, new_cash
+        except sqlite3.IntegrityError:
+            await self.conn.execute("ROLLBACK;")
+            state = await self.get_bot_state(bot_id)
+            return False, 0.0, 0.0, state.cash_usd if state else 0.0
+        except Exception:
+            await self.conn.execute("ROLLBACK;")
+            raise
+
+    # ------------------------------------------------------------------
+    # Analytics / Stats
+    # ------------------------------------------------------------------
+    async def get_stats(self, bot_id: str, since_iso: str | None = None) -> dict[str, Any]:
+        where_clause = "WHERE bot_id = ?"
+        params: list[Any] = [bot_id]
+        if since_iso is not None:
+            where_clause += " AND timestamp >= ?"
+            params.append(since_iso)
+
+        cur = await self.conn.execute(
+            f"""
+            SELECT action,
+                   COUNT(*) AS cnt,
+                   COALESCE(SUM(size_usd), 0.0) AS total_size,
+                   COALESCE(SUM(fee_usd), 0.0) AS total_fees,
+                   COALESCE(SUM(pnl_usd), 0.0) AS total_pnl,
+                   AVG(slippage_pct) AS avg_slippage,
+                   SUM(CASE WHEN pnl_usd > 0 THEN 1 ELSE 0 END) AS wins,
+                   SUM(CASE WHEN pnl_usd < 0 THEN 1 ELSE 0 END) AS losses
+              FROM trades_log
+              {where_clause}
+             GROUP BY action
+            """,
+            params,
+        )
+        rows = await cur.fetchall()
+        by_action: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            by_action[r["action"]] = {
+                "count": int(r["cnt"]),
+                "total_size": float(r["total_size"]),
+                "total_fees": float(r["total_fees"]),
+                "total_pnl": float(r["total_pnl"]),
+                "avg_slippage": float(r["avg_slippage"]) if r["avg_slippage"] is not None else None,
+                "wins": int(r["wins"] or 0),
+                "losses": int(r["losses"] or 0),
+            }
+
+        buys = by_action.get("BUY", {}).get("count", 0)
+        sells = by_action.get("SELL", {}).get("count", 0)
+        resolves = by_action.get("RESOLVE", {}).get("count", 0)
+        skip_slip = by_action.get("SKIP_SLIPPAGE", {}).get("count", 0)
+        skip_filter = by_action.get("SKIP_FILTER", {}).get("count", 0)
+        skip_horizon = by_action.get("SKIP_HORIZON", {}).get("count", 0)
+        skip_opposite_side = by_action.get("SKIP_OPPOSITE_SIDE", {}).get("count", 0)
+        skip_cross_bot_opposite = by_action.get("SKIP_CROSS_BOT_OPPOSITE", {}).get("count", 0)
+        skip_whale_cap = by_action.get("SKIP_WHALE_CAP", {}).get("count", 0)
+
+        wins = by_action.get("SELL", {}).get("wins", 0) + by_action.get("RESOLVE", {}).get("wins", 0)
+        losses = by_action.get("SELL", {}).get("losses", 0) + by_action.get("RESOLVE", {}).get("losses", 0)
+        closed_events = sells + resolves
+        win_rate = (wins / (wins + losses) * 100.0) if (wins + losses) > 0 else 0.0
+        realized_pnl = (
+            by_action.get("SELL", {}).get("total_pnl", 0.0)
+            + by_action.get("RESOLVE", {}).get("total_pnl", 0.0)
+        )
+        total_fees = sum(v.get("total_fees", 0.0) for v in by_action.values())
+
+        return {
+            "buys": buys,
+            "sells": sells,
+            "resolves": resolves,
+            "closed_events": closed_events,
+            "skip_slippage": skip_slip,
+            "skip_filter": skip_filter,
+            "skip_horizon": skip_horizon,
+            "skip_opposite_side": skip_opposite_side,
+            "skip_cross_bot_opposite": skip_cross_bot_opposite,
+            "skip_whale_cap": skip_whale_cap,
+            "wins": wins,
+            "losses": losses,
+            "win_rate_pct": win_rate,
+            "realized_pnl_usd": realized_pnl,
+            "total_fees_usd": total_fees,
+            "avg_buy_slippage_pct": by_action.get("BUY", {}).get("avg_slippage"),
+            "avg_skip_slippage_pct": by_action.get("SKIP_SLIPPAGE", {}).get("avg_slippage"),
+            "by_action": by_action,
+        }
+
+    async def get_wallet_stats(
+        self,
+        bot_id: str,
+        since_iso: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return per-wallet breakdown of realized PnL, executed trades, and SKIP_SLIPPAGE."""
+        where_clause = "WHERE bot_id = ? AND source_wallet IS NOT NULL AND source_wallet != ''"
+        params: list[Any] = [bot_id]
+        if since_iso is not None:
+            where_clause += " AND timestamp >= ?"
+            params.append(since_iso)
+
+        cur = await self.conn.execute(
+            f"""
+            SELECT LOWER(source_wallet) AS wallet,
+                   SUM(CASE WHEN action = 'BUY' THEN 1 ELSE 0 END) AS buys,
+                   SUM(CASE WHEN action = 'SELL' THEN 1 ELSE 0 END) AS sells,
+                   SUM(CASE WHEN action = 'RESOLVE' THEN 1 ELSE 0 END) AS resolves,
+                   SUM(CASE WHEN action = 'SKIP_SLIPPAGE' THEN 1 ELSE 0 END) AS skip_slippage,
+                   SUM(CASE WHEN action = 'SKIP_FILTER' THEN 1 ELSE 0 END) AS skip_filter,
+                   SUM(CASE WHEN action = 'SKIP_HORIZON' THEN 1 ELSE 0 END) AS skip_horizon,
+                   SUM(CASE WHEN action IN ('SELL', 'RESOLVE') AND pnl_usd > 0 THEN 1 ELSE 0 END) AS wins,
+                   SUM(CASE WHEN action IN ('SELL', 'RESOLVE') AND pnl_usd < 0 THEN 1 ELSE 0 END) AS losses,
+                   COALESCE(SUM(CASE WHEN action IN ('SELL', 'RESOLVE') THEN pnl_usd ELSE 0.0 END), 0.0) AS realized_pnl_usd,
+                   AVG(CASE WHEN action = 'BUY' THEN slippage_pct END) AS avg_buy_slippage_pct
+              FROM trades_log
+              {where_clause}
+             GROUP BY LOWER(source_wallet)
+            """,
+            params,
+        )
+        rows = await cur.fetchall()
+
+        wallets_cur = await self.conn.execute(
+            "SELECT LOWER(address) AS addr, label, is_active FROM tracked_wallets"
+        )
+        tracked_meta = {
+            r["addr"]: {"label": r["label"], "is_active": bool(r["is_active"])}
+            for r in await wallets_cur.fetchall()
+        }
+
+        by_wallet: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            addr = r["wallet"]
+            meta = tracked_meta.get(addr, {})
+            wins = int(r["wins"] or 0)
+            losses = int(r["losses"] or 0)
+            by_wallet[addr] = {
+                "address": addr,
+                "label": meta.get("label") or (f"{addr[:6]}...{addr[-4:]}" if len(addr) >= 12 else addr),
+                "is_active": meta.get("is_active", False),
+                "buys": int(r["buys"] or 0),
+                "sells": int(r["sells"] or 0),
+                "resolves": int(r["resolves"] or 0),
+                "skip_slippage": int(r["skip_slippage"] or 0),
+                "skip_filter": int(r["skip_filter"] or 0),
+                "skip_horizon": int(r["skip_horizon"] or 0),
+                "wins": wins,
+                "losses": losses,
+                "win_rate_pct": (wins / (wins + losses) * 100.0) if (wins + losses) > 0 else 0.0,
+                "realized_pnl_usd": float(r["realized_pnl_usd"] or 0.0),
+                "avg_buy_slippage_pct": (
+                    float(r["avg_buy_slippage_pct"])
+                    if r["avg_buy_slippage_pct"] is not None
+                    else None
+                ),
+            }
+
+        # Include active tracked wallets that haven't generated trades yet
+        for addr, meta in tracked_meta.items():
+            if meta["is_active"] and addr not in by_wallet:
+                by_wallet[addr] = {
+                    "address": addr,
+                    "label": meta["label"] or (f"{addr[:6]}...{addr[-4:]}" if len(addr) >= 12 else addr),
+                    "is_active": True,
+                    "buys": 0,
+                    "sells": 0,
+                    "resolves": 0,
+                    "skip_slippage": 0,
+                    "skip_filter": 0,
+                    "skip_horizon": 0,
+                    "wins": 0,
+                    "losses": 0,
+                    "win_rate_pct": 0.0,
+                    "realized_pnl_usd": 0.0,
+                    "avg_buy_slippage_pct": None,
+                }
+
+        result = list(by_wallet.values())
+        result.sort(key=lambda w: (w["realized_pnl_usd"], w["buys"]), reverse=True)
+        return result

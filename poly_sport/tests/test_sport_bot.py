@@ -1,0 +1,524 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from src.config import BotConfig
+from src.cross_bot_guard import check_sibling_opposite_position
+from src.db import SportDB
+from src.devig import american_to_decimal, devig_power
+from src.matcher import (
+    SharpEvent,
+    check_match_timing,
+    entities_match,
+    match_poly_event_to_sharp,
+    normalize_entity_name,
+    parse_polymarket_sports_event,
+)
+from src.odds_client import parse_pinnacle_guest_payload, parse_the_odds_api_payload
+from src.orderbook import simulate_buy_from_orderbook
+from src.sizing import compute_kelly_stake
+
+
+def test_devig_power_2way_and_3way_exact_sum_and_high_vig_rejection() -> None:
+    # 2-way Pinnacle NBA line (~2.4% vig): 1.65 vs 2.38
+    res2 = devig_power([1.65, 2.38], max_overround=1.07)
+    assert res2.ok is True
+    assert sum(res2.fair_probs) == pytest.approx(1.0, abs=1e-9)
+    assert res2.fair_probs[0] > res2.fair_probs[1]
+    assert 1.01 < res2.overround < 1.04
+
+    # 3-way Pinnacle EPL line (~2.6% vig): Home 1.92, Draw 3.65, Away 4.30
+    res3 = devig_power([1.92, 3.65, 4.30], max_overround=1.07)
+    assert res3.ok is True
+    assert len(res3.fair_probs) == 3
+    assert sum(res3.fair_probs) == pytest.approx(1.0, abs=1e-9)
+    # Power method penalizes longshots more than multiplicative normalization
+    raw_sum = sum(res3.raw_implied)
+    mult_longshot = res3.raw_implied[2] / raw_sum
+    assert res3.fair_probs[2] < mult_longshot
+
+    # High vig (> 1.07) rejected with SKIP_HIGH_VIG
+    high_vig = devig_power([1.80, 1.85], max_overround=1.07)  # overround = 1.096
+    assert high_vig.ok is False
+    assert high_vig.reason == "SKIP_HIGH_VIG"
+
+    # American -> decimal conversion
+    assert american_to_decimal(-150) == pytest.approx(1.6667, abs=1e-4)
+    assert american_to_decimal(+140) == pytest.approx(2.40, abs=1e-4)
+
+
+def test_entity_normalization_aliases_and_category_guards() -> None:
+    # NBA aliases
+    assert entities_match("LA Lakers", "Los Angeles Lakers", sport="nba")
+    assert entities_match("Celtics", "Boston Celtics", sport="nba")
+    assert entities_match("OKC", "Oklahoma City Thunder", sport="nba")
+
+    # NHL aliases
+    assert entities_match("Maple Leafs", "Toronto Maple Leafs", sport="nhl")
+    assert entities_match("Blue Jackets", "Columbus Blue Jackets", sport="nhl")
+
+    # Soccer aliases + sport-specific disambiguation (Spurs)
+    assert entities_match("Man City", "Manchester City FC", sport="soccer")
+    assert entities_match("Spurs", "Tottenham Hotspur", sport="soccer")
+    assert entities_match("Spurs", "San Antonio Spurs", sport="nba")
+    assert not entities_match("Spurs", "Tottenham Hotspur", sport="nba")
+
+    # CS2 / Esports aliases
+    assert entities_match("NaVi", "Natus Vincere", sport="cs2")
+    assert entities_match("G2", "G2 Esports", sport="cs2")
+
+    # Individual sports (Tennis / UFC): surname + first initial OK, distinct first names rejected
+    assert entities_match("C. Alcaraz", "Carlos Alcaraz", sport="tennis")
+    assert entities_match("I. Makhachev", "Islam Makhachev", sport="ufc")
+    assert not entities_match("Venus Williams", "Serena Williams", sport="tennis")
+    assert not entities_match("Venus Williams", "Victoria Williams", sport="tennis")
+
+    # Gender / youth mismatch strictly rejected!
+    assert not entities_match("Arsenal Women", "Arsenal", sport="soccer")
+    assert not entities_match("Manchester City U21", "Manchester City", sport="soccer")
+    assert normalize_entity_name("Real Madrid CF", sport="soccer") == "real madrid"
+
+
+def test_parse_polymarket_2way_3way_and_reject_ambiguous() -> None:
+    # 1. Clean 2-way NBA moneyline event (real Polymarket Gamma structure)
+    nba_event = {
+        "id": "ev_nba_1",
+        "slug": "nba-celtics-vs-nets",
+        "title": "Celtics vs. Nets",
+        "markets": [
+            {
+                "conditionId": "0xspread",
+                "question": "Celtics (-6.5) vs. Nets",
+                "outcomes": json.dumps(["Celtics", "Nets"]),
+                "clobTokenIds": json.dumps(["tok_sp1", "tok_sp2"]),
+                "gameStartTime": "2026-12-14 20:00:00+00",
+                "active": True,
+                "closed": False,
+            },
+            {
+                "conditionId": "0xml_nba",
+                "question": "Celtics vs. Nets",
+                "outcomes": json.dumps(["Celtics", "Nets"]),
+                "clobTokenIds": json.dumps(["tok_bos", "tok_bkn"]),
+                "gameStartTime": "2026-12-14 20:00:00+00",
+                "endDate": "2026-12-14T20:00:00Z",
+                "active": True,
+                "closed": False,
+            },
+        ],
+    }
+    parsed_nba = parse_polymarket_sports_event(nba_event, sport_hint="nba")
+    assert parsed_nba.ok is True
+    assert parsed_nba.is_three_way is False
+    assert len(parsed_nba.legs) == 2
+    assert parsed_nba.legs[0].token_id == "tok_bos"
+    assert parsed_nba.legs[1].token_id == "tok_bkn"
+
+    # 2. Clean 3-way Soccer event
+    epl_event = {
+        "id": "ev_epl_1",
+        "slug": "epl-man-city-vs-arsenal",
+        "title": "Man City vs. Arsenal",
+        "gameStartTime": "2026-12-15 16:30:00+00",
+        "markets": [
+            {
+                "conditionId": "0xc_mc",
+                "question": "Will Man City win on 2026-12-15?",
+                "outcomes": ["Yes", "No"],
+                "clobTokenIds": ["tok_mc_yes", "tok_mc_no"],
+                "gameStartTime": "2026-12-15 16:30:00+00",
+                "active": True,
+                "closed": False,
+            },
+            {
+                "conditionId": "0xc_draw",
+                "question": "Will Man City vs. Arsenal end in a draw?",
+                "outcomes": ["Yes", "No"],
+                "clobTokenIds": ["tok_draw_yes", "tok_draw_no"],
+                "gameStartTime": "2026-12-15 16:30:00+00",
+                "active": True,
+                "closed": False,
+            },
+            {
+                "conditionId": "0xc_ars",
+                "question": "Will Arsenal win on 2026-12-15?",
+                "outcomes": ["Yes", "No"],
+                "clobTokenIds": ["tok_ars_yes", "tok_ars_no"],
+                "gameStartTime": "2026-12-15 16:30:00+00",
+                "active": True,
+                "closed": False,
+            },
+        ],
+    }
+    parsed_epl = parse_polymarket_sports_event(epl_event, sport_hint="soccer")
+    assert parsed_epl.ok is True
+    assert parsed_epl.is_three_way is True
+    assert len(parsed_epl.legs) == 3
+
+    # 3. Disqualified markets (Map 1, Halftime, Spread, Futures) -> SKIP_MATCH_AMBIGUOUS
+    for bad_title in (
+        "Counter-Strike: G2 vs NAVI - Map 1 Winner",
+        "Arsenal vs Chelsea - Halftime Result",
+        "NBA: 2027 Champion",
+        "Lakers vs Heat O/U 221.5",
+    ):
+        bad_ev = {"id": "bad", "title": bad_title, "markets": [{"conditionId": "0x1", "question": bad_title, "outcomes": ["A", "B"], "clobTokenIds": ["1", "2"]}]}
+        res = parse_polymarket_sports_event(bad_ev)
+        assert res.ok is False
+        assert res.reason == "SKIP_MATCH_AMBIGUOUS"
+
+
+def test_matching_timing_and_ambiguity_guards() -> None:
+    now = datetime(2026, 12, 13, 18, 0, tzinfo=timezone.utc)
+    # Pre-match timing: < 15m -> SKIP_LIVE_MATCH, > 72h -> SKIP_HORIZON
+    assert check_match_timing(now + timedelta(minutes=10), now) == (False, "SKIP_LIVE_MATCH")
+    assert check_match_timing(now - timedelta(minutes=5), now) == (False, "SKIP_LIVE_MATCH")
+    assert check_match_timing(now + timedelta(hours=75), now) == (False, "SKIP_HORIZON")
+    assert check_match_timing(now + timedelta(hours=4), now) == (True, "ok")
+
+    # Match with swapped home/away order + within 6h tolerance
+    poly_ev = parse_polymarket_sports_event(
+        {
+            "id": "ev1",
+            "title": "LA Lakers vs. Celtics",
+            "markets": [
+                {
+                    "conditionId": "0xcond_lal",
+                    "question": "LA Lakers vs. Celtics",
+                    "outcomes": ["LA Lakers", "Celtics"],
+                    "clobTokenIds": ["tok_lal", "tok_bos"],
+                    "gameStartTime": "2026-12-14 01:00:00+00",
+                    "active": True,
+                    "closed": False,
+                }
+            ],
+        },
+        sport_hint="nba",
+    )
+    sharp_ok = SharpEvent(
+        event_id="pin:1",
+        sport="nba",
+        league="NBA",
+        home_team="Boston Celtics",
+        away_team="Los Angeles Lakers",
+        start_time_utc=datetime(2026, 12, 14, 1, 30, tzinfo=timezone.utc),
+        bookmaker="pinnacle",
+        odds_home=1.55,
+        odds_away=2.55,
+        is_three_way=False,
+    )
+    mapping = match_poly_event_to_sharp(poly_ev, [sharp_ok], time_tolerance_hours=6.0)
+    assert mapping.ok is True
+    # Swapped: tok_bos -> home(0), tok_lal -> away(1)
+    assert mapping.leg_to_sharp_index["tok_bos"] == 0
+    assert mapping.leg_to_sharp_index["tok_lal"] == 1
+
+    # Time drift > 6h rejected
+    sharp_far = SharpEvent(
+        event_id="pin:2",
+        sport="nba",
+        league="NBA",
+        home_team="Boston Celtics",
+        away_team="Los Angeles Lakers",
+        start_time_utc=datetime(2026, 12, 14, 10, 0, tzinfo=timezone.utc),
+        bookmaker="pinnacle",
+        odds_home=1.55,
+        odds_away=2.55,
+        is_three_way=False,
+    )
+    assert match_poly_event_to_sharp(poly_ev, [sharp_far], time_tolerance_hours=6.0).ok is False
+
+    # Multiple matching sharp events -> SKIP_MATCH_AMBIGUOUS
+    dup = match_poly_event_to_sharp(poly_ev, [sharp_ok, sharp_ok], time_tolerance_hours=6.0)
+    assert dup.ok is False
+    assert dup.reason == "SKIP_MATCH_AMBIGUOUS"
+
+
+def test_orderbook_sizing_and_odds_parsers() -> None:
+    book = {
+        "bids": [{"price": "0.52", "size": "400"}],
+        "asks": [{"price": "0.54", "size": "400"}, {"price": "0.55", "size": "300"}],
+    }
+    sim = simulate_buy_from_orderbook(book, notional_usd=45.0)
+    assert sim.ok is True
+    assert sim.spread == pytest.approx(0.02, abs=1e-6)
+    assert sim.effective_price == pytest.approx(0.54 * 1.0125, abs=1e-4)
+
+    # Wide spread (> 0.04) -> SKIP_SPREAD
+    wide_book = {"bids": [{"price": "0.40", "size": "500"}], "asks": [{"price": "0.50", "size": "500"}]}
+    assert simulate_buy_from_orderbook(wide_book, notional_usd=45.0).reason == "SKIP_SPREAD"
+
+    # Low liquidity (< $150) -> SKIP_LIQUIDITY
+    thin_book = {"bids": [{"price": "0.52", "size": "50"}], "asks": [{"price": "0.54", "size": "50"}]}
+    assert simulate_buy_from_orderbook(thin_book, notional_usd=45.0).reason == "SKIP_LIQUIDITY"
+
+    # Kelly sizing capped at $45
+    sz = compute_kelly_stake(
+        fair_prob=0.68,
+        effective_price=0.55,
+        cash_usd=2000.0,
+        current_open_cost_usd=0.0,
+        equity_usd=2000.0,
+        kelly_fraction=0.25,
+        min_trade_usd=10.0,
+        max_trade_usd=45.0,
+        max_total_exposure_pct=0.50,
+    )
+    assert sz.ok is True
+    assert sz.stake_usd == 45.0
+
+    # Parse Pinnacle Guest & The Odds API payloads cleanly
+    pin_evs = parse_pinnacle_guest_payload(
+        "nba",
+        [{"id": 101, "type": "matchup", "isLive": False, "startTime": "2026-12-14T20:00:00Z", "league": {"name": "NBA"}, "participants": [{"alignment": "home", "name": "Boston Celtics"}, {"alignment": "away", "name": "Brooklyn Nets"}]}],
+        [{"matchupId": 101, "type": "moneyline", "period": 0, "isAlternate": False, "prices": [{"designation": "home", "price": -200}, {"designation": "away", "price": 170}]}],
+    )
+    assert len(pin_evs) == 1
+    assert pin_evs[0].odds_home == pytest.approx(1.5, abs=1e-4)
+    assert pin_evs[0].odds_away == pytest.approx(2.7, abs=1e-4)
+
+    oa_evs = parse_the_odds_api_payload(
+        "soccer",
+        "soccer_epl",
+        [
+            {
+                "id": "oa1",
+                "sport_title": "EPL",
+                "home_team": "Manchester City",
+                "away_team": "Arsenal",
+                "commence_time": "2026-12-15T16:30:00Z",
+                "bookmakers": [
+                    {
+                        "key": "pinnacle",
+                        "markets": [
+                            {
+                                "key": "h2h",
+                                "outcomes": [
+                                    {"name": "Manchester City", "price": 1.95},
+                                    {"name": "Draw", "price": 3.60},
+                                    {"name": "Arsenal", "price": 4.10},
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+        ],
+    )
+    assert len(oa_evs) == 1
+    assert oa_evs[0].is_three_way is True
+    assert oa_evs[0].odds_draw == 3.60
+
+
+def test_cross_bot_opposite_guard_allows_same_token_blocks_opposite(tmp_path: Path) -> None:
+    copy_db = tmp_path / "sim_bots.db"
+    conn = sqlite3.connect(copy_db)
+    conn.executescript(
+        """
+        CREATE TABLE positions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            bot_id TEXT, condition_id TEXT, token_id TEXT, outcome TEXT, status TEXT
+        );
+        INSERT INTO positions (bot_id, condition_id, token_id, outcome, status)
+        VALUES ('poly_copy', '0xmatch1', 'tok_celtics', 'Celtics', 'OPEN');
+        INSERT INTO positions (bot_id, condition_id, token_id, outcome, status)
+        VALUES ('poly_copy', '0xmatch_closed', 'tok_old', 'Heat', 'CLOSED');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    # Same condition_id + SAME token_id -> ALLOWED
+    same = check_sibling_opposite_position(str(copy_db), "poly_copy", "0xmatch1", "tok_celtics")
+    assert same.blocked is False
+
+    # Same condition_id + DIFFERENT token_id -> HARD BLOCK (SKIP_CROSS_BOT_OPPOSITE)
+    opp = check_sibling_opposite_position(str(copy_db), "poly_copy", "0xmatch1", "tok_nets")
+    assert opp.blocked is True
+    assert opp.conflicting_bot == "poly_copy"
+    assert opp.existing_outcome == "Celtics"
+    assert "poly_copy" in opp.note
+
+    # Closed sibling position does NOT block
+    closed = check_sibling_opposite_position(str(copy_db), "poly_copy", "0xmatch_closed", "tok_other")
+    assert closed.blocked is False
+
+
+@pytest.mark.asyncio
+async def test_db_open_resolve_and_accounting_invariant(tmp_path: Path) -> None:
+    db = SportDB(tmp_path / "sim_sport.db")
+    await db.connect(initial_balance_usd=2000.0)
+    try:
+        pos_id = await db.open_position(
+            condition_id="0xc1",
+            event_slug="nba-celtics-vs-nets",
+            question="Celtics vs. Nets",
+            sport="nba",
+            league="NBA",
+            match_title="Celtics vs. Nets",
+            home_team="Boston Celtics",
+            away_team="Brooklyn Nets",
+            start_time_utc="2026-12-14T20:00:00Z",
+            outcome="Celtics",
+            token_id="tok_bos",
+            odds_provider="pinnacle_guest",
+            sharp_book="pinnacle",
+            sharp_decimal_odds=1.50,
+            overround=1.024,
+            fair_prob=0.65,
+            entry_vwap=0.55,
+            effective_price=0.5569,
+            edge_at_entry=0.0931,
+            shares=80.8045,
+            cost_usd=45.0,
+            fee_usd=0.56,
+            note="test_buy",
+        )
+        assert pos_id == 1
+        assert await db.verify_accounting() is True
+        st = await db.get_state()
+        assert st.cash_usd == pytest.approx(1955.0, abs=1e-4)
+
+        open_list = await db.get_open_positions()
+        assert len(open_list) == 1
+        payout, pnl = await db.resolve_position(open_list[0], payout_per_share=1.0, source="clob")
+        assert payout == pytest.approx(80.8045, abs=1e-3)
+        assert pnl == pytest.approx(35.8045, abs=1e-3)
+        assert await db.verify_accounting() is True
+        st2 = await db.get_state()
+        assert st2.cash_usd == pytest.approx(2035.8045, abs=1e-3)
+        assert await db.get_meta("accounting_ok") == "1"
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_bot_scan_cycle_standby_and_cross_bot_opposite_block(tmp_path: Path) -> None:
+    from bot_poly_sport import SportValueBot
+    from src.odds_client import OddsFetchReport
+
+    # Prepare sibling poly_copy DB with OPEN position on Nets (tok_bkn) for 0xcond_celtics
+    copy_db = tmp_path / "sim_bots.db"
+    conn = sqlite3.connect(copy_db)
+    conn.executescript(
+        """
+        CREATE TABLE positions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            bot_id TEXT, condition_id TEXT, token_id TEXT, outcome TEXT, status TEXT
+        );
+        INSERT INTO positions (bot_id, condition_id, token_id, outcome, status)
+        VALUES ('poly_copy', '0xcond_celtics', 'tok_bkn', 'Nets', 'OPEN');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    future_start = (datetime.now(timezone.utc) + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S+00")
+    fake_poly_ev = (
+        "nba",
+        {
+            "id": "ev_celtics",
+            "slug": "nba-celtics-vs-nets",
+            "title": "Celtics vs. Nets",
+            "markets": [
+                {
+                    "conditionId": "0xcond_celtics",
+                    "question": "Celtics vs. Nets",
+                    "outcomes": ["Celtics", "Nets"],
+                    "clobTokenIds": ["tok_bos", "tok_bkn"],
+                    "gameStartTime": future_start,
+                    "endDate": future_start,
+                    "active": True,
+                    "closed": False,
+                }
+            ],
+        },
+    )
+
+    cfg = BotConfig(
+        db_path=str(tmp_path / "sim_sport.db"),
+        sibling_copy_db_path=str(copy_db),
+        sports=["nba"],
+    )
+    bot = SportValueBot(cfg)
+    await bot.db.connect(initial_balance_usd=2000.0)
+    try:
+        async def _mock_poly_events(*args, **kwargs):
+            return [fake_poly_ev]
+
+        async def _mock_book(token_id: str):
+            # Make Celtics cheap (0.50 vs fair ~0.68 -> +17% edge!)
+            if token_id == "tok_bos":
+                return {"bids": [{"price": "0.49", "size": "500"}], "asks": [{"price": "0.50", "size": "500"}]}
+            return {"bids": [{"price": "0.49", "size": "500"}], "asks": [{"price": "0.50", "size": "500"}]}
+
+        bot.poly_client.fetch_upcoming_sports_events = _mock_poly_events  # type: ignore[method-assign]
+        bot.poly_client.fetch_orderbook = _mock_book  # type: ignore[method-assign]
+
+        # 1. Standby mode when Pinnacle returns 403 -> ZERO fake odds, ZERO trades
+        async def _mock_blocked(*args, **kwargs):
+            return OddsFetchReport(
+                ok=False,
+                provider_used="pinnacle_guest",
+                status="pinnacle_blocked_403_awaiting_key",
+                events=[],
+                error_detail="HTTP 403 Cloudflare",
+            )
+
+        bot.odds_client.fetch_sharp_events = _mock_blocked  # type: ignore[method-assign]
+        sum_standby = await bot.run_scan_cycle()
+        assert sum_standby["mode"] == "standby_awaiting_sharp_odds"
+        assert sum_standby["trades_opened"] == 0
+        assert sum_standby["poly_matches_parsed"] == 1
+
+        # 2. Live sharp line favors Celtics (tok_bos), but poly_copy holds Nets (tok_bkn) -> SKIP_CROSS_BOT_OPPOSITE
+        sharp_dt = datetime.now(timezone.utc) + timedelta(hours=8)
+
+        async def _mock_sharp_ok(*args, **kwargs):
+            return OddsFetchReport(
+                ok=True,
+                provider_used="the_odds_api",
+                status="ok",
+                events=[
+                    SharpEvent(
+                        event_id="oa:1",
+                        sport="nba",
+                        league="NBA",
+                        home_team="Boston Celtics",
+                        away_team="Brooklyn Nets",
+                        start_time_utc=sharp_dt,
+                        bookmaker="pinnacle",
+                        odds_home=1.45,
+                        odds_away=2.85,
+                        is_three_way=False,
+                    )
+                ],
+            )
+
+        bot.odds_client.fetch_sharp_events = _mock_sharp_ok  # type: ignore[method-assign]
+        sum_blocked = await bot.run_scan_cycle()
+        assert sum_blocked["trades_opened"] == 0
+        assert sum_blocked["skip_counts"].get("SKIP_CROSS_BOT_OPPOSITE") == 1
+        stats = await bot.db.get_stats_summary()
+        assert stats.get("SKIP_CROSS_BOT_OPPOSITE") == 1
+
+        # 3. Switch sibling poly_copy position to SAME side (tok_bos) -> ALLOWED and BUY opens!
+        c2 = sqlite3.connect(copy_db)
+        c2.execute("UPDATE positions SET token_id = 'tok_bos', outcome = 'Celtics' WHERE condition_id = '0xcond_celtics'")
+        c2.commit()
+        c2.close()
+
+        sum_allowed = await bot.run_scan_cycle()
+        assert sum_allowed["trades_opened"] == 1
+        assert len(await bot.db.get_open_positions()) == 1
+        assert await bot.db.verify_accounting() is True
+    finally:
+        await bot.odds_client.aclose()
+        await bot.poly_client.aclose()
+        await bot.tg.aclose()
+        await bot.db.close()

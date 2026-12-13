@@ -1,0 +1,438 @@
+from __future__ import annotations
+
+import bisect
+import math
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from statistics import median
+from typing import Sequence
+
+from .market_parser import MarketType, ParsedCryptoMarket
+
+SECONDS_PER_YEAR = 365.0 * 86400.0
+_SQRT_2 = math.sqrt(2.0)
+_SQRT_2PI = math.sqrt(2.0 * math.pi)
+_PROB_MIN = 0.001
+_PROB_MAX = 0.999
+
+
+@dataclass(frozen=True, slots=True)
+class OptionQuote:
+    expiry_utc: datetime
+    strike: float
+    mark_iv: float  # Decimal annualized IV (e.g. 0.62 for 62%)
+    underlying_price: float  # Forward price for this expiry
+    option_type: str = "C"  # "C" | "P"
+    open_interest: float = 0.0
+    bid_price: float | None = None
+    ask_price: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ExpirySlice:
+    expiry_utc: datetime
+    t_years: float
+    forward: float
+    strikes: tuple[float, ...]
+    log_moneyness: tuple[float, ...]
+    ivs: tuple[float, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class IVPoint:
+    ok: bool
+    reason: str
+    iv: float | None = None
+    forward: float | None = None
+    t_years: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class PricingResult:
+    ok: bool
+    skip_action: str | None
+    reason: str
+    prob_yes: float | None = None
+    prob_no: float | None = None
+    iv_used: float | None = None
+    forward_used: float | None = None
+    t_years: float = 0.0
+
+
+def norm_cdf(x: float) -> float:
+    """Standard normal CDF N(x) computed via math.erf."""
+    return 0.5 * (1.0 + math.erf(x / _SQRT_2))
+
+
+def _log_norm_cdf_neg(x: float) -> float:
+    """Compute ln(N(x)) safely for very negative x without underflow.
+
+    For x >= -8.0, math.erfc(-x / sqrt(2)) / 2 is accurate in IEEE 754 float64.
+    For x < -8.0, use Mills ratio asymptotic expansion for N(-z) with z = -x > 8:
+      N(-z) = exp(-z^2/2) / (z * sqrt(2*pi)) * (1 - 1/z^2 + 3/z^4 - 15/z^6)
+    """
+    if x >= -8.0:
+        val = 0.5 * math.erfc(-x / _SQRT_2)
+        return math.log(max(val, 1e-300))
+    z = -x
+    inv_z2 = 1.0 / (z * z)
+    series = 1.0 - inv_z2 + 3.0 * (inv_z2 ** 2) - 15.0 * (inv_z2 ** 3)
+    return -0.5 * z * z - math.log(z * _SQRT_2PI) + math.log(max(series, 1e-12))
+
+
+def _safe_ratio_times_norm_cdf(ratio: float, x: float) -> float:
+    """Compute ratio * N(x) in log-space to prevent overflow when ratio >> 1 and x << 0."""
+    if ratio <= 0.0:
+        return 0.0
+    if x >= -8.0:
+        val = ratio * (0.5 * math.erfc(-x / _SQRT_2))
+        return min(val, 1.0)
+    log_val = math.log(ratio) + _log_norm_cdf_neg(x)
+    if log_val < -700.0:
+        return 0.0
+    if log_val >= 0.0:
+        return 1.0
+    return math.exp(log_val)
+
+
+def clamp_prob(p: float) -> float:
+    if not math.isfinite(p):
+        return 0.5
+    return max(_PROB_MIN, min(_PROB_MAX, p))
+
+
+def calc_d2(forward: float, strike: float, t_years: float, sigma: float) -> float:
+    mu = -0.5 * sigma * sigma
+    s = sigma * math.sqrt(t_years)
+    return (math.log(forward / strike) + mu * t_years) / s
+
+
+def prob_expiry_above(forward: float, strike: float, t_years: float, sigma: float) -> float:
+    """P(S_T >= K) = N(d2(K)) under forward measure."""
+    if forward <= 0.0 or strike <= 0.0 or t_years <= 0.0 or sigma <= 0.0:
+        raise ValueError("Invalid parameters for prob_expiry_above")
+    return clamp_prob(norm_cdf(calc_d2(forward, strike, t_years, sigma)))
+
+
+def prob_expiry_below(forward: float, strike: float, t_years: float, sigma: float) -> float:
+    """P(S_T <= K) = N(-d2(K)) = 1 - N(d2(K))."""
+    if forward <= 0.0 or strike <= 0.0 or t_years <= 0.0 or sigma <= 0.0:
+        raise ValueError("Invalid parameters for prob_expiry_below")
+    return clamp_prob(norm_cdf(-calc_d2(forward, strike, t_years, sigma)))
+
+
+def prob_expiry_range(
+    forward: float,
+    strike_low: float,
+    strike_high: float,
+    t_years: float,
+    sigma_low: float,
+    sigma_high: float | None = None,
+) -> float:
+    """P(K1 <= S_T <= K2) = max(0, N(d2(K1)) - N(d2(K2)))."""
+    if (
+        forward <= 0.0
+        or strike_low <= 0.0
+        or strike_high <= strike_low
+        or t_years <= 0.0
+        or sigma_low <= 0.0
+    ):
+        raise ValueError("Invalid parameters for prob_expiry_range")
+    sig_hi = sigma_low if sigma_high is None else sigma_high
+    if sig_hi <= 0.0:
+        raise ValueError("Invalid sigma_high for prob_expiry_range")
+    p1 = norm_cdf(calc_d2(forward, strike_low, t_years, sigma_low))
+    p2 = norm_cdf(calc_d2(forward, strike_high, t_years, sig_hi))
+    return clamp_prob(max(0.0, p1 - p2))
+
+
+def prob_one_touch_up(forward: float, barrier_high: float, t_years: float, sigma: float) -> float:
+    """P(max_{0<=t<=T} S_t >= H) for H > F using exact reflection principle under forward measure."""
+    if forward <= 0.0 or barrier_high <= 0.0 or t_years <= 0.0 or sigma <= 0.0:
+        raise ValueError("Invalid parameters for prob_one_touch_up")
+    if barrier_high <= forward:
+        return _PROB_MAX
+
+    mu = -0.5 * sigma * sigma
+    s = sigma * math.sqrt(t_years)
+    ln_h_f = math.log(barrier_high / forward)
+    z1 = (-ln_h_f + mu * t_years) / s
+    z2 = (-ln_h_f - mu * t_years) / s
+    term1 = norm_cdf(z1)
+    term2 = _safe_ratio_times_norm_cdf(forward / barrier_high, z2)
+    return clamp_prob(term1 + term2)
+
+
+def prob_one_touch_down(forward: float, barrier_low: float, t_years: float, sigma: float) -> float:
+    """P(min_{0<=t<=T} S_t <= L) for L < F using overflow-safe reflection principle."""
+    if forward <= 0.0 or barrier_low <= 0.0 or t_years <= 0.0 or sigma <= 0.0:
+        raise ValueError("Invalid parameters for prob_one_touch_down")
+    if barrier_low >= forward:
+        return _PROB_MAX
+
+    mu = -0.5 * sigma * sigma
+    s = sigma * math.sqrt(t_years)
+    ln_l_f = math.log(barrier_low / forward)  # strictly negative
+    z1 = (ln_l_f - mu * t_years) / s
+    z2 = (ln_l_f + mu * t_years) / s
+    term1 = norm_cdf(z1)
+    term2 = _safe_ratio_times_norm_cdf(forward / barrier_low, z2)
+    return clamp_prob(term1 + term2)
+
+
+class IVSurface:
+    """Deribit implied volatility surface supporting log-moneyness smile & total-variance time interpolation."""
+
+    def __init__(
+        self,
+        *,
+        asset: str,
+        spot_price: float,
+        slices: Sequence[ExpirySlice],
+        now_utc: datetime,
+    ) -> None:
+        self.asset = asset.upper()
+        self.spot_price = float(spot_price)
+        self.slices = tuple(sorted(slices, key=lambda s: s.t_years))
+        self.now_utc = now_utc
+
+    @classmethod
+    def from_quotes(
+        cls,
+        *,
+        asset: str,
+        spot_price: float,
+        quotes: Sequence[OptionQuote],
+        now_utc: datetime | None = None,
+    ) -> IVSurface:
+        ref = now_utc or datetime.now(timezone.utc)
+        if ref.tzinfo is None:
+            ref = ref.replace(tzinfo=timezone.utc)
+
+        by_expiry: dict[datetime, list[OptionQuote]] = {}
+        for q in quotes:
+            exp = q.expiry_utc
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=timezone.utc)
+            if exp <= ref:
+                continue
+            if q.mark_iv <= 0.0 or q.underlying_price <= 0.0 or q.strike <= 0.0:
+                continue
+            by_expiry.setdefault(exp, []).append(q)
+
+        slices: list[ExpirySlice] = []
+        for exp_dt, group in sorted(by_expiry.items(), key=lambda x: x[0]):
+            t_years = (exp_dt - ref).total_seconds() / SECONDS_PER_YEAR
+            if t_years <= 0.0:
+                continue
+            forward = float(median(q.underlying_price for q in group))
+            if forward <= 0.0:
+                continue
+
+            # Deduplicate C/P quotes per strike (average valid mark_iv at same strike)
+            by_strike: dict[float, list[float]] = {}
+            for q in group:
+                by_strike.setdefault(float(q.strike), []).append(float(q.mark_iv))
+
+            sorted_strikes = sorted(by_strike.keys())
+            if not sorted_strikes:
+                continue
+
+            strikes_t = tuple(sorted_strikes)
+            log_m_t = tuple(math.log(k / forward) for k in sorted_strikes)
+            ivs_t = tuple(sum(by_strike[k]) / len(by_strike[k]) for k in sorted_strikes)
+
+            slices.append(
+                ExpirySlice(
+                    expiry_utc=exp_dt,
+                    t_years=t_years,
+                    forward=forward,
+                    strikes=strikes_t,
+                    log_moneyness=log_m_t,
+                    ivs=ivs_t,
+                )
+            )
+
+        return cls(asset=asset, spot_price=spot_price, slices=slices, now_utc=ref)
+
+    @staticmethod
+    def _interpolate_smile(slc: ExpirySlice, strike: float) -> float:
+        m = math.log(strike / slc.forward)
+        lm = slc.log_moneyness
+        ivs = slc.ivs
+        if len(lm) == 1 or m <= lm[0]:
+            return ivs[0]
+        if m >= lm[-1]:
+            return ivs[-1]
+        idx = bisect.bisect_right(lm, m) - 1
+        idx = max(0, min(idx, len(lm) - 2))
+        m0, m1 = lm[idx], lm[idx + 1]
+        if m1 <= m0 + 1e-12:
+            return ivs[idx]
+        w = (m - m0) / (m1 - m0)
+        return ivs[idx] + w * (ivs[idx + 1] - ivs[idx])
+
+    def interpolate(
+        self,
+        *,
+        strike: float,
+        t_years: float,
+        min_iv: float = 0.15,
+        max_iv: float = 2.50,
+        max_front_expiry_fallback_days: float = 7.0,
+    ) -> IVPoint:
+        """Interpolate IV (smile in ln(K/F) + total variance w=sigma^2*T in time) and forward F(T)."""
+        if not self.slices:
+            return IVPoint(False, "no_option_slices", t_years=t_years)
+        if strike <= 0.0 or t_years <= 0.0:
+            return IVPoint(False, "invalid_strike_or_time", t_years=t_years)
+
+        first = self.slices[0]
+        last = self.slices[-1]
+
+        if t_years > last.t_years + 1e-9:
+            return IVPoint(
+                False,
+                f"target_T={t_years*365:.1f}d > max_deribit_T={last.t_years*365:.1f}d",
+                t_years=t_years,
+            )
+
+        if t_years <= first.t_years:
+            front_days = first.t_years * 365.0
+            if front_days > max_front_expiry_fallback_days:
+                return IVPoint(
+                    False,
+                    f"nearest_expiry_too_far ({front_days:.1f}d > {max_front_expiry_fallback_days:g}d)",
+                    t_years=t_years,
+                )
+            iv = self._interpolate_smile(first, strike)
+            # Interpolate forward cleanly between spot (t=0) and first expiry (t=T0)
+            frac = max(0.0, min(1.0, t_years / first.t_years)) if first.t_years > 0 else 1.0
+            fwd = self.spot_price + (first.forward - self.spot_price) * frac if self.spot_price > 0 else first.forward
+        else:
+            # Find adjacent slices T1 <= T <= T2
+            t_list = [s.t_years for s in self.slices]
+            idx = bisect.bisect_right(t_list, t_years) - 1
+            idx = max(0, min(idx, len(self.slices) - 2))
+            s1 = self.slices[idx]
+            s2 = self.slices[idx + 1]
+
+            iv1 = self._interpolate_smile(s1, strike)
+            iv2 = self._interpolate_smile(s2, strike)
+
+            dt = s2.t_years - s1.t_years
+            alpha = (t_years - s1.t_years) / dt if dt > 1e-12 else 0.0
+            alpha = max(0.0, min(1.0, alpha))
+
+            w1 = (iv1 * iv1) * s1.t_years
+            w2 = (iv2 * iv2) * s2.t_years
+            w_t = w1 + alpha * (w2 - w1)
+            if w_t <= 0.0:
+                return IVPoint(False, "non_positive_total_variance", t_years=t_years)
+            iv = math.sqrt(w_t / t_years)
+            fwd = s1.forward + alpha * (s2.forward - s1.forward)
+
+        if not math.isfinite(iv) or iv < min_iv or iv > max_iv:
+            return IVPoint(
+                False,
+                f"iv_out_of_bounds ({iv:.4f} not in [{min_iv:.2f}, {max_iv:.2f}])",
+                iv=iv,
+                forward=fwd,
+                t_years=t_years,
+            )
+        if not math.isfinite(fwd) or fwd <= 0.0:
+            return IVPoint(False, "invalid_forward", iv=iv, t_years=t_years)
+
+        return IVPoint(True, "ok", iv=iv, forward=fwd, t_years=t_years)
+
+    def get_atm_iv(self, days: float = 7.0) -> float | None:
+        """Return reference ATM IV at `days` horizon (for dashboard telemetry)."""
+        if self.spot_price <= 0.0 or not self.slices:
+            return None
+        target_t = min(days / 365.0, self.slices[-1].t_years)
+        pt = self.interpolate(
+            strike=self.spot_price,
+            t_years=max(target_t, self.slices[0].t_years),
+            min_iv=0.05,
+            max_iv=4.0,
+            max_front_expiry_fallback_days=30.0,
+        )
+        return pt.iv if pt.ok else None
+
+
+def price_parsed_market(
+    parsed: ParsedCryptoMarket,
+    surface: IVSurface,
+    *,
+    now_utc: datetime | None = None,
+    min_iv: float = 0.15,
+    max_iv: float = 2.50,
+    max_front_expiry_fallback_days: float = 7.0,
+) -> PricingResult:
+    """Compute option-implied YES and NO probabilities for a parsed Polymarket crypto market."""
+    ref = now_utc or surface.now_utc
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=timezone.utc)
+    t_years = (parsed.end_date_utc - ref).total_seconds() / SECONDS_PER_YEAR
+    if t_years <= 0.0:
+        return PricingResult(False, "SKIP_SHORT_TERM", "non_positive_t_years", t_years=t_years)
+
+    if parsed.market_type == MarketType.EXPIRY_RANGE:
+        assert parsed.strike_high is not None
+        p_lo = surface.interpolate(
+            strike=parsed.strike_low,
+            t_years=t_years,
+            min_iv=min_iv,
+            max_iv=max_iv,
+            max_front_expiry_fallback_days=max_front_expiry_fallback_days,
+        )
+        p_hi = surface.interpolate(
+            strike=parsed.strike_high,
+            t_years=t_years,
+            min_iv=min_iv,
+            max_iv=max_iv,
+            max_front_expiry_fallback_days=max_front_expiry_fallback_days,
+        )
+        if not p_lo.ok or p_lo.iv is None or p_lo.forward is None:
+            return PricingResult(False, "SKIP_IV_UNAVAILABLE", f"iv_low:{p_lo.reason}", t_years=t_years)
+        if not p_hi.ok or p_hi.iv is None or p_hi.forward is None:
+            return PricingResult(False, "SKIP_IV_UNAVAILABLE", f"iv_high:{p_hi.reason}", t_years=t_years)
+
+        fwd = 0.5 * (p_lo.forward + p_hi.forward)
+        prob_yes = prob_expiry_range(fwd, parsed.strike_low, parsed.strike_high, t_years, p_lo.iv, p_hi.iv)
+        iv_used = 0.5 * (p_lo.iv + p_hi.iv)
+    else:
+        pt = surface.interpolate(
+            strike=parsed.strike_low,
+            t_years=t_years,
+            min_iv=min_iv,
+            max_iv=max_iv,
+            max_front_expiry_fallback_days=max_front_expiry_fallback_days,
+        )
+        if not pt.ok or pt.iv is None or pt.forward is None:
+            return PricingResult(False, "SKIP_IV_UNAVAILABLE", pt.reason, t_years=t_years)
+
+        fwd = pt.forward
+        iv_used = pt.iv
+        if parsed.market_type == MarketType.EXPIRY_ABOVE:
+            prob_yes = prob_expiry_above(fwd, parsed.strike_low, t_years, iv_used)
+        elif parsed.market_type == MarketType.EXPIRY_BELOW:
+            prob_yes = prob_expiry_below(fwd, parsed.strike_low, t_years, iv_used)
+        elif parsed.market_type == MarketType.ONE_TOUCH_UP:
+            prob_yes = prob_one_touch_up(fwd, parsed.strike_low, t_years, iv_used)
+        elif parsed.market_type == MarketType.ONE_TOUCH_DOWN:
+            prob_yes = prob_one_touch_down(fwd, parsed.strike_low, t_years, iv_used)
+        else:
+            return PricingResult(False, "SKIP_PARSE", f"unsupported_type:{parsed.market_type}", t_years=t_years)
+
+    prob_no = clamp_prob(1.0 - prob_yes)
+    return PricingResult(
+        ok=True,
+        skip_action=None,
+        reason="ok",
+        prob_yes=prob_yes,
+        prob_no=prob_no,
+        iv_used=iv_used,
+        forward_used=fwd,
+        t_years=t_years,
+    )

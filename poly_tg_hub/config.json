@@ -1,0 +1,44 @@
+{
+  "watcher_interval_seconds": 10,
+  "clob_cache_ttl_seconds": 15,
+  "daily_summary_hour": 22,
+  "daily_summary_minute": 0,
+  "timezone": "Asia/Tomsk",
+  "state_db_path": "data/state.db",
+  "http_timeout_seconds": 25.0,
+  "bots": [
+    {
+      "id": "poly_copy",
+      "name": "Копитрейдер",
+      "short_name": "Копи",
+      "emoji": "🔵",
+      "module_type": "poly_copy",
+      "db_path": "/ro_dbs/poly_copy/sim_bots.db"
+    },
+    {
+      "id": "poly_weather",
+      "name": "Погода v2",
+      "short_name": "Погода",
+      "emoji": "🟢",
+      "module_type": "poly_weather",
+      "db_path": "/ro_dbs/poly_weather/sim_weather.db",
+      "stations_path": "/ro_meta/stations.json"
+    },
+    {
+      "id": "poly_crypto",
+      "name": "Крипто-опционы",
+      "short_name": "Крипто",
+      "emoji": "🟣",
+      "module_type": "poly_crypto",
+      "db_path": "/ro_dbs/poly_crypto/sim_crypto.db"
+    },
+    {
+      "id": "poly_sport",
+      "name": "Спорт-Value",
+      "short_name": "Спорт",
+      "emoji": "🟠",
+      "module_type": "poly_sport",
+      "db_path": "/ro_dbs/poly_sport/sim_sport.db"
+    }
+  ]
+}

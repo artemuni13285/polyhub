@@ -1,0 +1,869 @@
+{
+  "_meta": {
+    "source": "Verified live against Polymarket Gamma API (tag_slug=highest-temperature) and AviationWeather stationinfo API",
+    "generated_date": "2026-12-11",
+    "calibration_sources": "IEM /api/1/daily.json (50/50 verified) + Open-Meteo historical-forecast-api + US HRRR/NBM/NWS + EU ICON-D2/UKMO-2km/AROME/ICON-EU"
+  },
+  "stations": [
+    {
+      "city": "NYC",
+      "aliases": [
+        "New York",
+        "New York City",
+        "NYC"
+      ],
+      "icao": "KLGA",
+      "station_name": "LaGuardia Airport",
+      "lat": 40.77945,
+      "lon": -73.88027,
+      "timezone": "America/New_York",
+      "unit": "F",
+      "iem_station": "LGA",
+      "iem_network": "NY_ASOS",
+      "highres_models": [
+        "gfs_hrrr",
+        "ncep_nbm_conus"
+      ],
+      "use_nws": true
+    },
+    {
+      "city": "Chicago",
+      "aliases": [
+        "Chicago"
+      ],
+      "icao": "KORD",
+      "station_name": "Chicago O'Hare Intl Airport",
+      "lat": 41.96017,
+      "lon": -87.93161,
+      "timezone": "America/Chicago",
+      "unit": "F",
+      "iem_station": "ORD",
+      "iem_network": "IL_ASOS",
+      "highres_models": [
+        "gfs_hrrr",
+        "ncep_nbm_conus"
+      ],
+      "use_nws": true
+    },
+    {
+      "city": "Dallas",
+      "aliases": [
+        "Dallas"
+      ],
+      "icao": "KDAL",
+      "station_name": "Dallas Love Field",
+      "lat": 32.83836,
+      "lon": -96.83584,
+      "timezone": "America/Chicago",
+      "unit": "F",
+      "iem_station": "DAL",
+      "iem_network": "TX_ASOS",
+      "highres_models": [
+        "gfs_hrrr",
+        "ncep_nbm_conus"
+      ],
+      "use_nws": true
+    },
+    {
+      "city": "Atlanta",
+      "aliases": [
+        "Atlanta"
+      ],
+      "icao": "KATL",
+      "station_name": "Hartsfield-Jackson International Airport",
+      "lat": 33.62972,
+      "lon": -84.44223,
+      "timezone": "America/New_York",
+      "unit": "F",
+      "iem_station": "ATL",
+      "iem_network": "GA_ASOS",
+      "highres_models": [
+        "gfs_hrrr",
+        "ncep_nbm_conus"
+      ],
+      "use_nws": true
+    },
+    {
+      "city": "Miami",
+      "aliases": [
+        "Miami"
+      ],
+      "icao": "KMIA",
+      "station_name": "Miami Intl Airport",
+      "lat": 25.78806,
+      "lon": -80.31692,
+      "timezone": "America/New_York",
+      "unit": "F",
+      "iem_station": "MIA",
+      "iem_network": "FL_ASOS",
+      "highres_models": [
+        "gfs_hrrr",
+        "ncep_nbm_conus"
+      ],
+      "use_nws": true
+    },
+    {
+      "city": "Austin",
+      "aliases": [
+        "Austin"
+      ],
+      "icao": "KAUS",
+      "station_name": "Austin-Bergstrom International Airport",
+      "lat": 30.1831,
+      "lon": -97.68063,
+      "timezone": "America/Chicago",
+      "unit": "F",
+      "iem_station": "AUS",
+      "iem_network": "TX_ASOS",
+      "highres_models": [
+        "gfs_hrrr",
+        "ncep_nbm_conus"
+      ],
+      "use_nws": true
+    },
+    {
+      "city": "Houston",
+      "aliases": [
+        "Houston"
+      ],
+      "icao": "KHOU",
+      "station_name": "William P. Hobby Airport",
+      "lat": 29.64582,
+      "lon": -95.28214,
+      "timezone": "America/Chicago",
+      "unit": "F",
+      "iem_station": "HOU",
+      "iem_network": "TX_ASOS",
+      "highres_models": [
+        "gfs_hrrr",
+        "ncep_nbm_conus"
+      ],
+      "use_nws": true
+    },
+    {
+      "city": "Denver",
+      "aliases": [
+        "Denver"
+      ],
+      "icao": "KDEN",
+      "station_name": "Denver International Airport",
+      "lat": 39.84657,
+      "lon": -104.65623,
+      "timezone": "America/Denver",
+      "unit": "F",
+      "iem_station": "DEN",
+      "iem_network": "CO_ASOS",
+      "highres_models": [
+        "gfs_hrrr",
+        "ncep_nbm_conus"
+      ],
+      "use_nws": true
+    },
+    {
+      "city": "Seattle",
+      "aliases": [
+        "Seattle"
+      ],
+      "icao": "KSEA",
+      "station_name": "Seattle-Tacoma International Airport",
+      "lat": 47.44467,
+      "lon": -122.31442,
+      "timezone": "America/Los_Angeles",
+      "unit": "F",
+      "iem_station": "SEA",
+      "iem_network": "WA_ASOS",
+      "highres_models": [
+        "gfs_hrrr",
+        "ncep_nbm_conus"
+      ],
+      "use_nws": true
+    },
+    {
+      "city": "San Francisco",
+      "aliases": [
+        "San Francisco"
+      ],
+      "icao": "KSFO",
+      "station_name": "San Francisco International Airport",
+      "lat": 37.61961,
+      "lon": -122.36561,
+      "timezone": "America/Los_Angeles",
+      "unit": "F",
+      "iem_station": "SFO",
+      "iem_network": "CA_ASOS",
+      "highres_models": [
+        "gfs_hrrr",
+        "ncep_nbm_conus"
+      ],
+      "use_nws": true
+    },
+    {
+      "city": "Los Angeles",
+      "aliases": [
+        "Los Angeles"
+      ],
+      "icao": "KLAX",
+      "station_name": "Los Angeles International Airport",
+      "lat": 33.93817,
+      "lon": -118.3866,
+      "timezone": "America/Los_Angeles",
+      "unit": "F",
+      "iem_station": "LAX",
+      "iem_network": "CA_ASOS",
+      "highres_models": [
+        "gfs_hrrr",
+        "ncep_nbm_conus"
+      ],
+      "use_nws": true
+    },
+    {
+      "city": "Toronto",
+      "aliases": [
+        "Toronto"
+      ],
+      "icao": "CYYZ",
+      "station_name": "Toronto Pearson Intl Airport",
+      "lat": 43.679,
+      "lon": -79.629,
+      "timezone": "America/Toronto",
+      "unit": "C",
+      "iem_station": "CYYZ",
+      "iem_network": "CA_ON_ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Mexico City",
+      "aliases": [
+        "Mexico City"
+      ],
+      "icao": "MMMX",
+      "station_name": "Benito Juarez International Airport",
+      "lat": 19.436,
+      "lon": -99.072,
+      "timezone": "America/Mexico_City",
+      "unit": "C",
+      "iem_station": "MMMX",
+      "iem_network": "MX__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Panama City",
+      "aliases": [
+        "Panama City"
+      ],
+      "icao": "MPMG",
+      "station_name": "Marcos A. Gelabert Intl Airport",
+      "lat": 8.967,
+      "lon": -79.555,
+      "timezone": "America/Panama",
+      "unit": "C",
+      "iem_station": "MPMG",
+      "iem_network": "PA__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Buenos Aires",
+      "aliases": [
+        "Buenos Aires"
+      ],
+      "icao": "SAEZ",
+      "station_name": "Minister Pistarini Intl Airport",
+      "lat": -34.822,
+      "lon": -58.536,
+      "timezone": "America/Argentina/Buenos_Aires",
+      "unit": "C",
+      "iem_station": "SAEZ",
+      "iem_network": "AR__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Sao Paulo",
+      "aliases": [
+        "Sao Paulo",
+        "São Paulo"
+      ],
+      "icao": "SBGR",
+      "station_name": "Sao Paulo-Guarulhos International Airport",
+      "lat": -23.432,
+      "lon": -46.469,
+      "timezone": "America/Sao_Paulo",
+      "unit": "C",
+      "iem_station": "SBGR",
+      "iem_network": "BR__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "London",
+      "aliases": [
+        "London"
+      ],
+      "icao": "EGLC",
+      "station_name": "London City Airport",
+      "lat": 51.505,
+      "lon": 0.055,
+      "timezone": "Europe/London",
+      "unit": "C",
+      "iem_station": "EGLC",
+      "iem_network": "GB__ASOS",
+      "highres_models": [
+        "ukmo_uk_deterministic_2km",
+        "meteofrance_arome_france_hd",
+        "icon_eu"
+      ],
+      "use_nws": false
+    },
+    {
+      "city": "Paris",
+      "aliases": [
+        "Paris"
+      ],
+      "icao": "LFPB",
+      "station_name": "Paris-Le Bourget Airport",
+      "lat": 48.967,
+      "lon": 2.428,
+      "timezone": "Europe/Paris",
+      "unit": "C",
+      "iem_station": "LFPB",
+      "iem_network": "FR__ASOS",
+      "highres_models": [
+        "icon_d2",
+        "meteofrance_arome_france_hd",
+        "icon_eu"
+      ],
+      "use_nws": false
+    },
+    {
+      "city": "Amsterdam",
+      "aliases": [
+        "Amsterdam"
+      ],
+      "icao": "EHAM",
+      "station_name": "Amsterdam Airport Schiphol",
+      "lat": 52.315,
+      "lon": 4.79,
+      "timezone": "Europe/Amsterdam",
+      "unit": "C",
+      "iem_station": "EHAM",
+      "iem_network": "NL__ASOS",
+      "highres_models": [
+        "icon_d2",
+        "icon_eu"
+      ],
+      "use_nws": false
+    },
+    {
+      "city": "Munich",
+      "aliases": [
+        "Munich"
+      ],
+      "icao": "EDDM",
+      "station_name": "Munich Airport",
+      "lat": 48.348,
+      "lon": 11.813,
+      "timezone": "Europe/Berlin",
+      "unit": "C",
+      "iem_station": "EDDM",
+      "iem_network": "DE__ASOS",
+      "highres_models": [
+        "icon_d2",
+        "icon_eu"
+      ],
+      "use_nws": false
+    },
+    {
+      "city": "Milan",
+      "aliases": [
+        "Milan"
+      ],
+      "icao": "LIMC",
+      "station_name": "Malpensa Intl Airport",
+      "lat": 45.631,
+      "lon": 8.728,
+      "timezone": "Europe/Rome",
+      "unit": "C",
+      "iem_station": "LIMC",
+      "iem_network": "IT__ASOS",
+      "highres_models": [
+        "icon_d2",
+        "icon_eu"
+      ],
+      "use_nws": false
+    },
+    {
+      "city": "Madrid",
+      "aliases": [
+        "Madrid"
+      ],
+      "icao": "LEMD",
+      "station_name": "Adolfo Suarez Madrid-Barajas Airport",
+      "lat": 40.466,
+      "lon": -3.555,
+      "timezone": "Europe/Madrid",
+      "unit": "C",
+      "iem_station": "LEMD",
+      "iem_network": "ES__ASOS",
+      "highres_models": [
+        "icon_eu"
+      ],
+      "use_nws": false
+    },
+    {
+      "city": "Warsaw",
+      "aliases": [
+        "Warsaw"
+      ],
+      "icao": "EPWA",
+      "station_name": "Warsaw Chopin Airport",
+      "lat": 52.163,
+      "lon": 20.961,
+      "timezone": "Europe/Warsaw",
+      "unit": "C",
+      "iem_station": "EPWA",
+      "iem_network": "PL__ASOS",
+      "highres_models": [
+        "icon_eu"
+      ],
+      "use_nws": false
+    },
+    {
+      "city": "Helsinki",
+      "aliases": [
+        "Helsinki"
+      ],
+      "icao": "EFHK",
+      "station_name": "Helsinki Vantaa Airport",
+      "lat": 60.327,
+      "lon": 24.957,
+      "timezone": "Europe/Helsinki",
+      "unit": "C",
+      "iem_station": "EFHK",
+      "iem_network": "FI__ASOS",
+      "highres_models": [
+        "icon_eu"
+      ],
+      "use_nws": false
+    },
+    {
+      "city": "Moscow",
+      "aliases": [
+        "Moscow"
+      ],
+      "icao": "UUWW",
+      "station_name": "Vnukovo International Airport",
+      "lat": 55.592,
+      "lon": 37.261,
+      "timezone": "Europe/Moscow",
+      "unit": "C",
+      "iem_station": "UUWW",
+      "iem_network": "RU__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Ankara",
+      "aliases": [
+        "Ankara"
+      ],
+      "icao": "LTAC",
+      "station_name": "Esenboga Intl Airport",
+      "lat": 40.128,
+      "lon": 32.995,
+      "timezone": "Europe/Istanbul",
+      "unit": "C",
+      "iem_station": "LTAC",
+      "iem_network": "TR__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Istanbul",
+      "aliases": [
+        "Istanbul"
+      ],
+      "icao": "LTFM",
+      "station_name": "Istanbul Airport",
+      "lat": 41.262,
+      "lon": 28.74,
+      "timezone": "Europe/Istanbul",
+      "unit": "C",
+      "iem_station": "LTFM",
+      "iem_network": "TR__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Tel Aviv",
+      "aliases": [
+        "Tel Aviv"
+      ],
+      "icao": "LLBG",
+      "station_name": "Ben Gurion International Airport",
+      "lat": 32.011,
+      "lon": 34.887,
+      "timezone": "Asia/Jerusalem",
+      "unit": "C",
+      "iem_station": "LLBG",
+      "iem_network": "IL__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Jeddah",
+      "aliases": [
+        "Jeddah"
+      ],
+      "icao": "OEJN",
+      "station_name": "King Abdulaziz International Airport",
+      "lat": 21.685,
+      "lon": 39.166,
+      "timezone": "Asia/Riyadh",
+      "unit": "C",
+      "iem_station": "OEJN",
+      "iem_network": "SA__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Cape Town",
+      "aliases": [
+        "Cape Town"
+      ],
+      "icao": "FACT",
+      "station_name": "Cape Town International Airport",
+      "lat": -33.965,
+      "lon": 18.602,
+      "timezone": "Africa/Johannesburg",
+      "unit": "C",
+      "iem_station": "FACT",
+      "iem_network": "ZA__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Karachi",
+      "aliases": [
+        "Karachi"
+      ],
+      "icao": "OPKC",
+      "station_name": "Jinnah International Airport",
+      "lat": 24.902,
+      "lon": 67.139,
+      "timezone": "Asia/Karachi",
+      "unit": "C",
+      "iem_station": "OPKC",
+      "iem_network": "PK__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Lucknow",
+      "aliases": [
+        "Lucknow"
+      ],
+      "icao": "VILK",
+      "station_name": "Chaudhary Charan Singh Intl Airport",
+      "lat": 26.761,
+      "lon": 80.889,
+      "timezone": "Asia/Kolkata",
+      "unit": "C",
+      "iem_station": "VILK",
+      "iem_network": "IN__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Kuala Lumpur",
+      "aliases": [
+        "Kuala Lumpur"
+      ],
+      "icao": "WMKK",
+      "station_name": "Kuala Lumpur Intl Airport",
+      "lat": 2.747,
+      "lon": 101.714,
+      "timezone": "Asia/Kuala_Lumpur",
+      "unit": "C",
+      "iem_station": "WMKK",
+      "iem_network": "MY__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Singapore",
+      "aliases": [
+        "Singapore"
+      ],
+      "icao": "WSSS",
+      "station_name": "Singapore Changi Airport",
+      "lat": 1.368,
+      "lon": 103.982,
+      "timezone": "Asia/Singapore",
+      "unit": "C",
+      "iem_station": "WSSS",
+      "iem_network": "SG__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Manila",
+      "aliases": [
+        "Manila"
+      ],
+      "icao": "RPLL",
+      "station_name": "Ninoy Aquino International Airport",
+      "lat": 14.507,
+      "lon": 121.004,
+      "timezone": "Asia/Manila",
+      "unit": "C",
+      "iem_station": "RPLL",
+      "iem_network": "PH__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Taipei",
+      "aliases": [
+        "Taipei"
+      ],
+      "icao": "RCSS",
+      "station_name": "Taipei Songshan Airport",
+      "lat": 25.069,
+      "lon": 121.552,
+      "timezone": "Asia/Taipei",
+      "unit": "C",
+      "iem_station": "RCSS",
+      "iem_network": "TW__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Beijing",
+      "aliases": [
+        "Beijing"
+      ],
+      "icao": "ZBAA",
+      "station_name": "Beijing Capital International Airport",
+      "lat": 40.082,
+      "lon": 116.603,
+      "timezone": "Asia/Shanghai",
+      "unit": "C",
+      "iem_station": "ZBAA",
+      "iem_network": "CN__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Shanghai",
+      "aliases": [
+        "Shanghai"
+      ],
+      "icao": "ZSPD",
+      "station_name": "Shanghai Pudong International Airport",
+      "lat": 31.146,
+      "lon": 121.8,
+      "timezone": "Asia/Shanghai",
+      "unit": "C",
+      "iem_station": "ZSPD",
+      "iem_network": "CN__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Shenzhen",
+      "aliases": [
+        "Shenzhen"
+      ],
+      "icao": "ZGSZ",
+      "station_name": "Shenzhen Bao'an International Airport",
+      "lat": 22.639,
+      "lon": 113.803,
+      "timezone": "Asia/Shanghai",
+      "unit": "C",
+      "iem_station": "ZGSZ",
+      "iem_network": "CN__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Guangzhou",
+      "aliases": [
+        "Guangzhou"
+      ],
+      "icao": "ZGGG",
+      "station_name": "Guangzhou Baiyun International Airport",
+      "lat": 23.392,
+      "lon": 113.307,
+      "timezone": "Asia/Shanghai",
+      "unit": "C",
+      "iem_station": "ZGGG",
+      "iem_network": "CN__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Chengdu",
+      "aliases": [
+        "Chengdu"
+      ],
+      "icao": "ZUUU",
+      "station_name": "Chengdu Shuangliu International Airport",
+      "lat": 30.576,
+      "lon": 103.95,
+      "timezone": "Asia/Shanghai",
+      "unit": "C",
+      "iem_station": "ZUUU",
+      "iem_network": "CN__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Chongqing",
+      "aliases": [
+        "Chongqing"
+      ],
+      "icao": "ZUCK",
+      "station_name": "Chongqing Jiangbei International Airport",
+      "lat": 29.718,
+      "lon": 106.639,
+      "timezone": "Asia/Shanghai",
+      "unit": "C",
+      "iem_station": "ZUCK",
+      "iem_network": "CN__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Wuhan",
+      "aliases": [
+        "Wuhan"
+      ],
+      "icao": "ZHHH",
+      "station_name": "Wuhan Tianhe International Airport",
+      "lat": 30.783,
+      "lon": 114.205,
+      "timezone": "Asia/Shanghai",
+      "unit": "C",
+      "iem_station": "ZHHH",
+      "iem_network": "CN__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Qingdao",
+      "aliases": [
+        "Qingdao"
+      ],
+      "icao": "ZSQD",
+      "station_name": "Qingdao Jiaodong International Airport",
+      "lat": 36.362,
+      "lon": 120.087,
+      "timezone": "Asia/Shanghai",
+      "unit": "C",
+      "iem_station": "ZSQD",
+      "iem_network": "CN__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Jinan",
+      "aliases": [
+        "Jinan"
+      ],
+      "icao": "ZSJN",
+      "station_name": "Jinan Yaoqiang International Airport",
+      "lat": 36.856,
+      "lon": 117.206,
+      "timezone": "Asia/Shanghai",
+      "unit": "C",
+      "iem_station": "ZSJN",
+      "iem_network": "CN__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Zhengzhou",
+      "aliases": [
+        "Zhengzhou"
+      ],
+      "icao": "ZHCC",
+      "station_name": "Zhengzhou Xinzheng International Airport",
+      "lat": 34.52,
+      "lon": 113.834,
+      "timezone": "Asia/Shanghai",
+      "unit": "C",
+      "iem_station": "ZHCC",
+      "iem_network": "CN__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Seoul",
+      "aliases": [
+        "Seoul",
+        "Seoul (Incheon)"
+      ],
+      "icao": "RKSI",
+      "station_name": "Incheon Intl Airport",
+      "lat": 37.469,
+      "lon": 126.451,
+      "timezone": "Asia/Seoul",
+      "unit": "C",
+      "iem_station": "RKSI",
+      "iem_network": "KR__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Busan",
+      "aliases": [
+        "Busan"
+      ],
+      "icao": "RKPK",
+      "station_name": "Gimhae Intl Airport",
+      "lat": 35.179,
+      "lon": 128.938,
+      "timezone": "Asia/Seoul",
+      "unit": "C",
+      "iem_station": "RKPK",
+      "iem_network": "KR__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Tokyo",
+      "aliases": [
+        "Tokyo"
+      ],
+      "icao": "RJTT",
+      "station_name": "Tokyo Haneda Airport",
+      "lat": 35.553,
+      "lon": 139.781,
+      "timezone": "Asia/Tokyo",
+      "unit": "C",
+      "iem_station": "RJTT",
+      "iem_network": "JP__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    },
+    {
+      "city": "Wellington",
+      "aliases": [
+        "Wellington"
+      ],
+      "icao": "NZWN",
+      "station_name": "Wellington Intl Airport",
+      "lat": -41.331,
+      "lon": 174.806,
+      "timezone": "Pacific/Auckland",
+      "unit": "C",
+      "iem_station": "NZWN",
+      "iem_network": "NF__ASOS",
+      "highres_models": [],
+      "use_nws": false
+    }
+  ]
+}

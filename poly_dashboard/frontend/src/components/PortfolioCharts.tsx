@@ -1,0 +1,966 @@
+import React, { useMemo } from 'react';
+import {
+  Area,
+  AreaChart,
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Customized,
+  ReferenceArea,
+  ReferenceLine,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import type { BotData } from '../types';
+import {
+  computeNiceYTicks,
+  type DailyDealBarPoint,
+  type ProfitCurvePoint,
+  type StrategySparkSeries,
+} from '../utils/charts';
+import { fmtSignedUsd, fmtUsd } from '../utils/format';
+
+/* ============================================================================
+   1. MAIN PORTFOLIO PROFIT CHART
+      - Clean round Y-axis ticks ($25/$50/$100/$200/$250/$500) with guaranteed $0
+      - Ultra-delicate 2D dashed grid + highlighted $0 reference line
+      - Crisp 2-layer neon curves (diffused halo below + razor-sharp 3px core above)
+      - Right-edge live value pill badges with automatic collision avoidance
+   ============================================================================ */
+
+interface PortfolioProfitChartProps {
+  data: ProfitCurvePoint[];
+  theme: 'dark' | 'light';
+  totalProfitLabel: string;
+  realizedLabel: string;
+  showForecast?: boolean;
+  showActual?: boolean;
+}
+
+function fmtCompactSignedUsd(value: number): string {
+  const abs = Math.abs(value);
+  const rounded = abs >= 100 ? Math.round(abs).toLocaleString('en-US') : abs.toFixed(0);
+  if (abs < 0.5) return '$0';
+  return value < 0 ? `-$${rounded}` : `+$${rounded}`;
+}
+
+function fmtYAxisTick(value: number): string {
+  if (value === 0) return '$0';
+  const abs = Math.abs(value).toLocaleString('en-US');
+  return value < 0 ? `-$${abs}` : `$${abs}`;
+}
+
+const ProfitGlassTooltip: React.FC<{
+  active?: boolean;
+  payload?: Array<{ payload: ProfitCurvePoint; dataKey?: string; type?: string }>;
+  totalProfitLabel: string;
+  realizedLabel: string;
+  showForecast: boolean;
+  showActual: boolean;
+}> = ({ active, payload, totalProfitLabel, realizedLabel, showForecast, showActual }) => {
+  if (!active || !payload || payload.length === 0) return null;
+  const visibleEntry = payload.find((entry) => entry.type !== 'none') ?? payload[0];
+  const pt = visibleEntry?.payload;
+  if (!pt) return null;
+
+  const rows = [
+    ...(showActual
+      ? [
+          {
+            key: 'actual',
+            tieOrder: 0,
+            label: realizedLabel,
+            value: pt.realizedPnl,
+            dotClass: 'bg-[#34d399]',
+            valueClass:
+              pt.realizedPnl >= 0
+                ? 'text-emerald-600 dark:text-emerald-400'
+                : 'text-rose-600 dark:text-rose-400',
+          },
+        ]
+      : []),
+    ...(showForecast
+      ? [
+          {
+            key: 'forecast',
+            tieOrder: 1,
+            label: totalProfitLabel,
+            value: pt.mtmPnl,
+            dotClass: 'bg-[#38bdf8]',
+            valueClass:
+              pt.mtmPnl >= 0
+                ? 'text-blue-600 dark:text-sky-300'
+                : 'text-rose-600 dark:text-rose-400',
+          },
+        ]
+      : []),
+  ].sort((a, b) => (b.value !== a.value ? b.value - a.value : a.tieOrder - b.tieOrder));
+
+  return (
+    <div
+      data-testid="profit-tooltip"
+      className="glass-dropdown px-3.5 py-2.5 text-xs tabular-nums min-w-[214px] max-w-[284px]"
+    >
+      <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-2">
+        {pt.tooltipLabel}
+      </div>
+      <div className="space-y-1.5">
+        {rows.map((row) => (
+          <div
+            key={row.key}
+            data-testid="profit-tooltip-row"
+            data-series={row.key}
+            className="flex items-center justify-between gap-4"
+          >
+            <span className="text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+              <span className={`h-2 w-2 rounded-full ${row.dotClass}`} />
+              <span>{row.label}</span>
+            </span>
+            <span className={`font-semibold ${row.valueClass}`}>
+              {fmtSignedUsd(row.value)}
+            </span>
+          </div>
+        ))}
+      </div>
+      {pt.eventNote && (
+        <div className="mt-2 pt-1.5 border-t border-slate-200/70 dark:border-white/10 text-[10.5px] font-medium text-slate-600 dark:text-slate-300 leading-snug">
+          {pt.eventNote}
+        </div>
+      )}
+    </div>
+  );
+};
+
+interface RightEndBadgesProps {
+  data: ProfitCurvePoint[];
+  isDark: boolean;
+  showForecast: boolean;
+  showActual: boolean;
+  offset?: { left: number; top: number; width: number; height: number };
+  yAxisMap?: Record<string, { scale?: (val: number) => number }>;
+}
+
+const RightEndValueBadges: React.FC<RightEndBadgesProps> = ({
+  data,
+  isDark,
+  showForecast,
+  showActual,
+  offset,
+  yAxisMap,
+}) => {
+  if (!data.length || !offset || !yAxisMap) return null;
+  const firstYAxis = Object.values(yAxisMap)[0];
+  const yScale = firstYAxis?.scale;
+  if (typeof yScale !== 'function') return null;
+
+  const last = data[data.length - 1];
+  const endX = offset.left + offset.width;
+
+  const rawBlueY = yScale(last.mtmPnl);
+  const rawGreenY = yScale(last.realizedPnl);
+  if (!Number.isFinite(rawBlueY) || !Number.isFinite(rawGreenY)) return null;
+
+  const minGap = 26;
+  const minY = offset.top + 11;
+  const maxY = offset.top + offset.height - 11;
+
+  let blueY = Math.max(minY, Math.min(maxY, rawBlueY));
+  let greenY = Math.max(minY, Math.min(maxY, rawGreenY));
+
+  if (showForecast && showActual && Math.abs(blueY - greenY) < minGap) {
+    const mid = (blueY + greenY) / 2;
+    if (blueY <= greenY) {
+      blueY = mid - minGap / 2;
+      greenY = mid + minGap / 2;
+    } else {
+      greenY = mid - minGap / 2;
+      blueY = mid + minGap / 2;
+    }
+    blueY = Math.max(minY, Math.min(maxY, blueY));
+    greenY = Math.max(minY, Math.min(maxY, greenY));
+    if (Math.abs(blueY - greenY) < minGap) {
+      if (blueY <= greenY) {
+        greenY = Math.min(maxY, blueY + minGap);
+        blueY = Math.max(minY, greenY - minGap);
+      } else {
+        blueY = Math.min(maxY, greenY + minGap);
+        greenY = Math.max(minY, blueY - minGap);
+      }
+    }
+  }
+
+  const pills = [
+    ...(showForecast
+      ? [
+          {
+            key: 'blue',
+            dotY: rawBlueY,
+            pillY: blueY,
+            label: fmtCompactSignedUsd(last.mtmPnl),
+            dotColor: isDark ? '#38bdf8' : '#2563eb',
+            haloColor: '#38bdf8',
+            fill: isDark ? 'rgba(14, 24, 48, 0.86)' : 'rgba(239, 246, 255, 0.94)',
+            stroke: isDark ? 'rgba(56, 189, 248, 0.45)' : 'rgba(59, 130, 246, 0.42)',
+            textColor: isDark ? '#7dd3fc' : '#1d4ed8',
+          },
+        ]
+      : []),
+    ...(showActual
+      ? [
+          {
+            key: 'green',
+            dotY: rawGreenY,
+            pillY: greenY,
+            label: fmtCompactSignedUsd(last.realizedPnl),
+            dotColor: isDark ? '#34d399' : '#059669',
+            haloColor: '#10b981',
+            fill: isDark ? 'rgba(10, 32, 30, 0.86)' : 'rgba(236, 253, 245, 0.94)',
+            stroke: isDark ? 'rgba(52, 211, 153, 0.45)' : 'rgba(16, 185, 129, 0.42)',
+            textColor: isDark ? '#6ee7b7' : '#047857',
+          },
+        ]
+      : []),
+  ];
+
+  const pillX = endX + 12;
+  const pillH = 22;
+
+  return (
+    <g className="pointer-events-none">
+      {pills.map((p) => {
+        const pillW = Math.max(54, p.label.length * 7.2 + 16);
+        return (
+          <g key={p.key}>
+            {/* Subtle connector if collision avoidance shifted the badge */}
+            {Math.abs(p.pillY - p.dotY) > 3 && (
+              <line
+                x1={endX + 5}
+                y1={p.dotY}
+                x2={pillX}
+                y2={p.pillY}
+                stroke={p.stroke}
+                strokeWidth={1}
+                strokeDasharray="2 2"
+              />
+            )}
+            {/* Soft endpoint aura + crisp center dot */}
+            <circle cx={endX} cy={p.dotY} r={8.5} fill={p.haloColor} opacity={isDark ? 0.25 : 0.16} />
+            <circle
+              cx={endX}
+              cy={p.dotY}
+              r={4}
+              fill={p.dotColor}
+              stroke={isDark ? '#f8fafc' : '#ffffff'}
+              strokeWidth={1.6}
+            />
+            {/* Compact tabular pill badge */}
+            <rect
+              x={pillX}
+              y={p.pillY - pillH / 2}
+              width={pillW}
+              height={pillH}
+              rx={11}
+              fill={p.fill}
+              stroke={p.stroke}
+              strokeWidth={1}
+            />
+            <text
+              x={pillX + pillW / 2}
+              y={p.pillY + 0.5}
+              textAnchor="middle"
+              dominantBaseline="central"
+              fill={p.textColor}
+              fontSize={11}
+              fontWeight={700}
+              style={{ fontVariantNumeric: 'tabular-nums' }}
+            >
+              {p.label}
+            </text>
+          </g>
+        );
+      })}
+    </g>
+  );
+};
+
+export const PortfolioProfitChart: React.FC<PortfolioProfitChartProps> = ({
+  data,
+  theme,
+  totalProfitLabel,
+  realizedLabel,
+  showForecast = true,
+  showActual = true,
+}) => {
+  const isDark = theme === 'dark';
+  const gridColor = isDark ? 'rgba(255, 255, 255, 0.045)' : 'rgba(15, 23, 42, 0.055)';
+  const zeroLineColor = isDark ? 'rgba(244, 63, 94, 0.60)' : 'rgba(225, 29, 72, 0.55)';
+  const zeroTickColor = isDark ? '#fb7185' : '#e11d48';
+  const negativeZoneFill = isDark ? 'rgba(244, 63, 94, 0.045)' : 'rgba(225, 29, 72, 0.04)';
+  const axisColor = isDark ? '#94a3b8' : '#64748b';
+
+  const yScale = useMemo(() => {
+    if (data.length === 0) return computeNiceYTicks(0, 100);
+    let min = Infinity;
+    let max = -Infinity;
+    for (const d of data) {
+      if (showForecast) {
+        if (d.mtmPnl < min) min = d.mtmPnl;
+        if (d.mtmPnl > max) max = d.mtmPnl;
+      }
+      if (showActual) {
+        if (d.realizedPnl < min) min = d.realizedPnl;
+        if (d.realizedPnl > max) max = d.realizedPnl;
+      }
+    }
+    return computeNiceYTicks(min, max);
+  }, [data, showForecast, showActual]);
+
+  // For dense 30d series, pick clean evenly-spaced date ticks (every ~5 days + last "Now")
+  const explicitXTicks = useMemo(() => {
+    if (data.length < 18) return undefined;
+    const step = data.length >= 25 ? 5 : 4;
+    const picked: string[] = [];
+    for (let i = 0; i < data.length - 1; i += step) {
+      if (data.length - 1 - i >= 2) {
+        picked.push(data[i].label);
+      }
+    }
+    const lastLabel = data[data.length - 1]?.label;
+    if (lastLabel && !picked.includes(lastLabel)) {
+      picked.push(lastLabel);
+    }
+    return picked;
+  }, [data]);
+
+  const renderYAxisTick = (props: {
+    x?: number;
+    y?: number;
+    payload?: { value?: number };
+  }) => {
+    const x = props.x ?? 0;
+    const y = props.y ?? 0;
+    const val = Number(props.payload?.value ?? 0);
+    const isZero = val === 0;
+    return (
+      <text
+        x={x - 4}
+        y={y + 4}
+        textAnchor="end"
+        fill={isZero ? zeroTickColor : axisColor}
+        fontSize={11}
+        fontWeight={isZero ? 700 : 400}
+        style={{ fontVariantNumeric: 'tabular-nums' }}
+      >
+        {fmtYAxisTick(val)}
+      </text>
+    );
+  };
+
+  return (
+    <ResponsiveContainer width="100%" height="100%">
+      <AreaChart data={data} margin={{ top: 16, right: 78, left: 4, bottom: 8 }}>
+        <defs>
+          {/* Soft vertical gradient fills (22% -> 0% dark, 14% -> 0% light) */}
+          <linearGradient id="forecastBlueArea" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="#3b82f6" stopOpacity={isDark ? 0.22 : 0.14} />
+            <stop offset="65%" stopColor="#2563eb" stopOpacity={isDark ? 0.04 : 0.03} />
+            <stop offset="100%" stopColor="#2563eb" stopOpacity={0} />
+          </linearGradient>
+
+          <linearGradient id="actualEmeraldArea" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="#10b981" stopOpacity={isDark ? 0.20 : 0.12} />
+            <stop offset="65%" stopColor="#059669" stopOpacity={isDark ? 0.04 : 0.025} />
+            <stop offset="100%" stopColor="#059669" stopOpacity={0} />
+          </linearGradient>
+
+          {/* Horizontal multi-stop gradients along each sharp core curve */}
+          <linearGradient id="forecastCoreStroke" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0%" stopColor="#2563eb" />
+            <stop offset="55%" stopColor="#3b82f6" />
+            <stop offset="100%" stopColor="#38bdf8" />
+          </linearGradient>
+
+          <linearGradient id="actualCoreStroke" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0%" stopColor="#059669" />
+            <stop offset="55%" stopColor="#10b981" />
+            <stop offset="100%" stopColor="#34d399" />
+          </linearGradient>
+
+          {/* Pure diffused halo filter ONLY for the bottom aura pass (never blurs the top core!) */}
+          <filter
+            id="mainHaloBlurDark"
+            filterUnits="userSpaceOnUse"
+            x="-80"
+            y="-80"
+            width="2400"
+            height="700"
+          >
+            <feGaussianBlur stdDeviation="6" />
+          </filter>
+
+          <filter
+            id="mainHaloBlurLight"
+            filterUnits="userSpaceOnUse"
+            x="-80"
+            y="-80"
+            width="2400"
+            height="700"
+          >
+            <feGaussianBlur stdDeviation="4" />
+          </filter>
+        </defs>
+
+        {/* Ultra-delicate 2D dashed grid (horizontal + vertical) */}
+        <CartesianGrid
+          stroke={gridColor}
+          strokeDasharray="3 6"
+          horizontal={true}
+          vertical={true}
+        />
+
+        {/* Subtle negative-zone shading below $0 whenever drawdown reaches below zero */}
+        {yScale.domain[0] < 0 && (
+          <ReferenceArea
+            y1={yScale.domain[0]}
+            y2={0}
+            fill={negativeZoneFill}
+            fillOpacity={1}
+            stroke="none"
+            ifOverflow="hidden"
+          />
+        )}
+
+        {/* Distinct red dashed $0 baseline */}
+        <ReferenceLine
+          y={0}
+          stroke={zeroLineColor}
+          strokeDasharray="5 5"
+          strokeWidth={1.5}
+        />
+
+        <XAxis
+          dataKey="label"
+          ticks={explicitXTicks}
+          tick={{ fill: axisColor, fontSize: 11 }}
+          axisLine={false}
+          tickLine={false}
+          interval={explicitXTicks ? 0 : 'preserveStartEnd'}
+          minTickGap={22}
+          dy={6}
+        />
+
+        <YAxis
+          domain={yScale.domain}
+          ticks={yScale.ticks}
+          tick={renderYAxisTick}
+          axisLine={false}
+          tickLine={false}
+          width={52}
+        />
+
+        <Tooltip
+          cursor={{
+            stroke: isDark ? 'rgba(255, 255, 255, 0.20)' : 'rgba(15, 23, 42, 0.18)',
+            strokeWidth: 1.1,
+            strokeDasharray: '3 3',
+          }}
+          content={
+            <ProfitGlassTooltip
+              totalProfitLabel={totalProfitLabel}
+              realizedLabel={realizedLabel}
+              showForecast={showForecast}
+              showActual={showActual}
+            />
+          }
+        />
+
+        {/* LAYER 1 (Bottom): Soft diffused glow halo + gentle area fill */}
+        {showForecast && (
+          <Area
+            type="monotone"
+            dataKey="mtmPnl"
+            stroke="url(#forecastCoreStroke)"
+            strokeWidth={isDark ? 7 : 5}
+            strokeOpacity={isDark ? 0.45 : 0.18}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            fill="url(#forecastBlueArea)"
+            filter={isDark ? 'url(#mainHaloBlurDark)' : 'url(#mainHaloBlurLight)'}
+            dot={false}
+            activeDot={false}
+            tooltipType="none"
+            isAnimationActive={false}
+          />
+        )}
+
+        {showActual && (
+          <Area
+            type="monotone"
+            dataKey="realizedPnl"
+            stroke="url(#actualCoreStroke)"
+            strokeWidth={isDark ? 7 : 5}
+            strokeOpacity={isDark ? 0.45 : 0.18}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            fill="url(#actualEmeraldArea)"
+            filter={isDark ? 'url(#mainHaloBlurDark)' : 'url(#mainHaloBlurLight)'}
+            dot={false}
+            activeDot={false}
+            tooltipType="none"
+            isAnimationActive={false}
+          />
+        )}
+
+        {/* LAYER 2 (Top): Razor-sharp unblurred 3px vector cores */}
+        {showForecast && (
+          <Area
+            type="monotone"
+            dataKey="mtmPnl"
+            stroke="url(#forecastCoreStroke)"
+            strokeWidth={3}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            fill="none"
+            dot={false}
+            activeDot={{
+              r: 5.5,
+              fill: isDark ? '#38bdf8' : '#2563eb',
+              stroke: '#ffffff',
+              strokeWidth: 2,
+            }}
+            isAnimationActive={false}
+          />
+        )}
+
+        {showActual && (
+          <Area
+            type="monotone"
+            dataKey="realizedPnl"
+            stroke="url(#actualCoreStroke)"
+            strokeWidth={3}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            fill="none"
+            dot={false}
+            activeDot={{
+              r: 5.5,
+              fill: isDark ? '#34d399' : '#059669',
+              stroke: '#ffffff',
+              strokeWidth: 2,
+            }}
+            isAnimationActive={false}
+          />
+        )}
+
+        {/* Right-edge glowing endpoint dots + collision-avoided value pill badges */}
+        <Customized
+          component={(props: any) => (
+            <RightEndValueBadges
+              data={data}
+              isDark={isDark}
+              showForecast={showForecast}
+              showActual={showActual}
+              offset={props.offset}
+              yAxisMap={props.yAxisMap}
+            />
+          )}
+        />
+      </AreaChart>
+    </ResponsiveContainer>
+  );
+};
+
+/* ============================================================================
+   2. DEALS BAR CHART (2 clean series: New #3B82F6 + Closed #10B981, no gray box)
+   ============================================================================ */
+
+interface DailyDealsBarChartProps {
+  data: DailyDealBarPoint[];
+  theme: 'dark' | 'light';
+  newDealsLabel: string;
+  closedDealsLabel: string;
+  totalDealsLabel: string;
+}
+
+const DealsGlassTooltip: React.FC<{
+  active?: boolean;
+  payload?: Array<{ payload: DailyDealBarPoint; type?: string }>;
+  newDealsLabel: string;
+  closedDealsLabel: string;
+  totalDealsLabel: string;
+}> = ({ active, payload, newDealsLabel, closedDealsLabel, totalDealsLabel }) => {
+  if (!active || !payload || payload.length === 0) return null;
+  const visibleEntry = payload.find((entry) => entry.type !== 'none') ?? payload[0];
+  const pt = visibleEntry?.payload;
+  if (!pt) return null;
+
+  const rows = [
+    {
+      key: 'buys',
+      tieOrder: 0,
+      label: newDealsLabel,
+      value: pt.buys,
+      dotClass: 'bg-[#3b82f6]',
+      valueClass: 'text-slate-900 dark:text-white',
+    },
+    {
+      key: 'closes',
+      tieOrder: 1,
+      label: closedDealsLabel,
+      value: pt.closes,
+      dotClass: 'bg-[#10b981]',
+      valueClass: 'text-emerald-600 dark:text-emerald-400',
+    },
+  ].sort((a, b) => (b.value !== a.value ? b.value - a.value : a.tieOrder - b.tieOrder));
+
+  return (
+    <div
+      data-testid="deals-tooltip"
+      className="glass-dropdown px-3.5 py-2.5 text-xs tabular-nums min-w-[164px]"
+    >
+      <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-2">
+        {pt.tooltipLabel}
+      </div>
+      <div className="space-y-1.5">
+        {rows.map((row) => (
+          <div
+            key={row.key}
+            data-testid="deals-tooltip-row"
+            data-series={row.key}
+            className="flex items-center justify-between gap-4"
+          >
+            <span className="text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+              <span className={`h-2 w-2 rounded-full ${row.dotClass}`} />
+              {row.label}
+            </span>
+            <span className={`font-semibold ${row.valueClass}`}>{row.value}</span>
+          </div>
+        ))}
+      </div>
+      <div className="mt-2 pt-1.5 border-t border-slate-200/70 dark:border-white/10 flex items-center justify-between gap-4">
+        <span className="text-[11px] text-slate-500 dark:text-slate-400">{totalDealsLabel}</span>
+        <span className="font-semibold text-blue-600 dark:text-blue-400">{pt.totalDeals}</span>
+      </div>
+    </div>
+  );
+};
+
+export const DailyDealsBarChart: React.FC<DailyDealsBarChartProps> = ({
+  data,
+  theme,
+  newDealsLabel,
+  closedDealsLabel,
+  totalDealsLabel,
+}) => {
+  const isDark = theme === 'dark';
+  const gridColor = isDark ? 'rgba(255, 255, 255, 0.045)' : 'rgba(15, 23, 42, 0.055)';
+  const axisColor = isDark ? '#94a3b8' : '#64748b';
+
+  return (
+    <div className="flex flex-col h-full">
+      <div className="flex-1 min-h-0">
+        <ResponsiveContainer width="100%" height="100%">
+          <BarChart data={data} barGap={4} margin={{ top: 10, right: 14, left: 0, bottom: 2 }}>
+            <CartesianGrid stroke={gridColor} strokeDasharray="3 6" vertical={false} />
+
+            <XAxis
+              dataKey="label"
+              tick={{ fill: axisColor, fontSize: 11 }}
+              axisLine={false}
+              tickLine={false}
+              minTickGap={16}
+              dy={6}
+            />
+
+            <YAxis
+              allowDecimals={false}
+              domain={[0, (dataMax: number) => Math.max(4, Math.ceil(dataMax * 1.15))]}
+              tick={{ fill: axisColor, fontSize: 11 }}
+              axisLine={false}
+              tickLine={false}
+              width={36}
+            />
+
+            <Tooltip
+              cursor={{
+                fill: isDark ? 'rgba(255, 255, 255, 0.03)' : 'rgba(15, 23, 42, 0.04)',
+                radius: 8,
+              }}
+              content={
+                <DealsGlassTooltip
+                  newDealsLabel={newDealsLabel}
+                  closedDealsLabel={closedDealsLabel}
+                  totalDealsLabel={totalDealsLabel}
+                />
+              }
+            />
+
+            <Bar
+              dataKey="buys"
+              barSize={18}
+              radius={[6, 6, 0, 0]}
+              fill="#3b82f6"
+              isAnimationActive={false}
+            />
+            <Bar
+              dataKey="closes"
+              barSize={18}
+              radius={[6, 6, 0, 0]}
+              fill="#10b981"
+              isAnimationActive={false}
+            />
+          </BarChart>
+        </ResponsiveContainer>
+      </div>
+
+      <div className="mt-2 pt-1 flex items-center justify-center sm:justify-start gap-5 text-[11px] font-medium text-slate-600 dark:text-slate-400">
+        <span className="inline-flex items-center gap-1.5">
+          <span className="h-2 w-2 rounded-full bg-[#3b82f6]" />
+          <span>{newDealsLabel}</span>
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="h-2 w-2 rounded-full bg-[#10b981]" />
+          <span>{closedDealsLabel}</span>
+        </span>
+      </div>
+    </div>
+  );
+};
+
+/* ============================================================================
+   3. STRATEGY CARD SPARKLINES
+      - Expressive dynamic vertical scaling (~18% pad + minimum floor)
+      - Crisp 2-layer neon style: diffused halo below + razor-sharp 2.75px core above
+      - Clean horizontal gradient + small refined right endpoint dot
+      - Calm purple-glow dashed baseline (no duplicate text inside sparkline!)
+   ============================================================================ */
+
+interface StrategySparklineProps {
+  bot: BotData;
+  series: StrategySparkSeries;
+  theme: 'dark' | 'light';
+  balanceLabel: string;
+}
+
+function getStrategyPalette(bot: BotData): { start: string; mid: string; end: string } {
+  if (bot.module_type === 'poly_copy' || bot.id === 'poly_copy') {
+    return { start: '#2563eb', mid: '#3b82f6', end: '#38bdf8' };
+  }
+  if (bot.module_type === 'poly_weather' || bot.id === 'poly_weather') {
+    return { start: '#059669', mid: '#10b981', end: '#34d399' };
+  }
+  if (bot.module_type === 'poly_crypto' || bot.id === 'poly_crypto') {
+    return { start: '#6366f1', mid: '#8b5cf6', end: '#a78bfa' };
+  }
+  if (bot.module_type === 'poly_sport' || bot.id === 'poly_sport') {
+    return { start: '#d97706', mid: '#f59e0b', end: '#fbbf24' };
+  }
+  if (bot.module_type === 'poly_news' || bot.id === 'poly_news') {
+    return { start: '#7c3aed', mid: '#8b5cf6', end: '#c084fc' };
+  }
+  return { start: '#2563eb', mid: bot.accent_color || '#3b82f6', end: '#38bdf8' };
+}
+
+export const StrategySparkline: React.FC<StrategySparklineProps> = ({
+  bot,
+  series,
+  theme,
+  balanceLabel,
+}) => {
+  const isDark = theme === 'dark';
+  const palette = getStrategyPalette(bot);
+  const safeId = bot.id.replace(/[^a-zA-Z0-9_-]/g, '');
+
+  // Calm centered dashed hairline with delicate violet glow — NO duplicate text here
+  // (single status caption lives in the strategy card footer for clean vertical rhythm)
+  if (series.isIdle || series.points.length < 2) {
+    return (
+      <div className="h-[60px] mt-3 flex items-center">
+        <svg viewBox="0 0 220 20" className="w-full h-5 overflow-visible" preserveAspectRatio="none">
+          <defs>
+            <linearGradient
+              id={`idleGrad-${safeId}`}
+              gradientUnits="userSpaceOnUse"
+              x1="0"
+              y1="10"
+              x2="220"
+              y2="10"
+            >
+              <stop offset="0%" stopColor={palette.start} stopOpacity="0.18" />
+              <stop offset="50%" stopColor={palette.end} stopOpacity={isDark ? '0.62' : '0.48'} />
+              <stop offset="100%" stopColor={palette.start} stopOpacity="0.22" />
+            </linearGradient>
+            <filter
+              id={`idleHalo-${safeId}`}
+              filterUnits="userSpaceOnUse"
+              x="-20"
+              y="-10"
+              width="260"
+              height="40"
+            >
+              <feGaussianBlur stdDeviation="2.5" />
+            </filter>
+          </defs>
+          {isDark && (
+            <line
+              x1="2"
+              y1="10"
+              x2="218"
+              y2="10"
+              stroke={`url(#idleGrad-${safeId})`}
+              strokeWidth="4"
+              strokeOpacity="0.4"
+              strokeDasharray="4 5"
+              strokeLinecap="round"
+              filter={`url(#idleHalo-${safeId})`}
+            />
+          )}
+          <line
+            x1="2"
+            y1="10"
+            x2="218"
+            y2="10"
+            stroke={`url(#idleGrad-${safeId})`}
+            strokeWidth="1.8"
+            strokeDasharray="4 5"
+            strokeLinecap="round"
+          />
+        </svg>
+      </div>
+    );
+  }
+
+  const lastIdx = series.points.length - 1;
+  const vals = series.points.map((p) => p.value);
+  const minVal = Math.min(...vals);
+  const maxVal = Math.max(...vals);
+  const rawSpan = maxVal - minVal;
+  // Expressive vertical scale (~18% padding) with sensible floor ($1.20) so real
+  // trends pop as vivid waves without blowing up microscopic noise
+  const effectiveSpan = Math.max(1.2, rawSpan);
+  const pad = effectiveSpan * 0.18;
+
+  const renderEndpointDot = (props: any) => {
+    const { cx, cy, index, key } = props;
+    if (index !== lastIdx || typeof cx !== 'number' || typeof cy !== 'number') {
+      return <g key={key} />;
+    }
+    return (
+      <g key={key}>
+        <circle cx={cx} cy={cy} r={7} fill={palette.end} opacity={isDark ? 0.28 : 0.18} />
+        <circle
+          cx={cx}
+          cy={cy}
+          r={3.5}
+          fill={isDark ? palette.end : palette.mid}
+          stroke="#ffffff"
+          strokeWidth={1.3}
+        />
+      </g>
+    );
+  };
+
+  return (
+    <div className="h-[60px] mt-3 -mx-1">
+      <ResponsiveContainer width="100%" height="100%">
+        <AreaChart data={series.points} margin={{ top: 8, right: 11, left: 4, bottom: 6 }}>
+          <defs>
+            <linearGradient id={`sparkCore-${safeId}`} x1="0" y1="0" x2="1" y2="0">
+              <stop offset="0%" stopColor={palette.start} />
+              <stop offset="55%" stopColor={palette.mid} />
+              <stop offset="100%" stopColor={palette.end} />
+            </linearGradient>
+
+            <linearGradient id={`sparkWash-${safeId}`} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor={palette.mid} stopOpacity={isDark ? 0.24 : 0.15} />
+              <stop offset="72%" stopColor={palette.start} stopOpacity={isDark ? 0.04 : 0.025} />
+              <stop offset="100%" stopColor={palette.start} stopOpacity={0} />
+            </linearGradient>
+
+            <filter
+              id={`sparkHaloDark-${safeId}`}
+              filterUnits="userSpaceOnUse"
+              x="-30"
+              y="-30"
+              width="600"
+              height="180"
+            >
+              <feGaussianBlur stdDeviation="4.5" />
+            </filter>
+
+            <filter
+              id={`sparkHaloLight-${safeId}`}
+              filterUnits="userSpaceOnUse"
+              x="-30"
+              y="-30"
+              width="600"
+              height="180"
+            >
+              <feGaussianBlur stdDeviation="3" />
+            </filter>
+          </defs>
+
+          <YAxis domain={[minVal - pad, maxVal + pad]} hide />
+
+          <Tooltip
+            cursor={{
+              stroke: isDark ? 'rgba(255,255,255,0.18)' : 'rgba(15,23,42,0.14)',
+              strokeWidth: 1,
+              strokeDasharray: '2 2',
+            }}
+            content={({ active, payload }) => {
+              if (!active || !payload || !payload.length) return null;
+              const p = payload[0].payload as { label: string; value: number };
+              return (
+                <div className="glass-dropdown px-2.5 py-1.5 text-[11px] tabular-nums">
+                  <div className="text-slate-500 dark:text-slate-400">{p.label}</div>
+                  <div className="font-semibold text-slate-900 dark:text-white">
+                    {balanceLabel}: {fmtUsd(p.value)}
+                  </div>
+                </div>
+              );
+            }}
+          />
+
+          {/* Layer 1: Soft diffused halo + vertical wash */}
+          <Area
+            type="monotone"
+            dataKey="value"
+            stroke={`url(#sparkCore-${safeId})`}
+            strokeWidth={isDark ? 6 : 4.5}
+            strokeOpacity={isDark ? 0.44 : 0.18}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            fill={`url(#sparkWash-${safeId})`}
+            filter={isDark ? `url(#sparkHaloDark-${safeId})` : `url(#sparkHaloLight-${safeId})`}
+            dot={false}
+            activeDot={false}
+            tooltipType="none"
+            isAnimationActive={false}
+          />
+
+          {/* Layer 2: Crisp unblurred 2.75px core line + right endpoint dot */}
+          <Area
+            type="monotone"
+            dataKey="value"
+            stroke={`url(#sparkCore-${safeId})`}
+            strokeWidth={2.75}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            fill="none"
+            dot={renderEndpointDot}
+            activeDot={{
+              r: 4.2,
+              fill: isDark ? palette.end : palette.mid,
+              stroke: '#ffffff',
+              strokeWidth: 1.5,
+            }}
+            isAnimationActive={false}
+          />
+        </AreaChart>
+      </ResponsiveContainer>
+    </div>
+  );
+};

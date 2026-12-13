@@ -1,0 +1,1021 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  buildPortfolioProfitSeries,
+  buildPortfolioProfitWindow,
+  computeNiceYTicks,
+} from '../src/utils/charts.ts';
+import {
+  comparePositionsBySettlement,
+  computeSettlementFeedSummary,
+  filterPositionsByFeedTab,
+  fmtFeedSettlementTime,
+  getPositionMtmPnl,
+  getSettlementSortGroup,
+  isSettlementDelayed,
+  shouldShowFeedSummary,
+} from '../src/utils/settlement.ts';
+import {
+  computeStrategyFinancialMetrics,
+  resolveClosedPositions,
+} from '../src/utils/closedPositions.ts';
+import {
+  humanActionLabel,
+  humanSkipDescription,
+  humanizeEventNote,
+} from '../src/utils/humanLabels.ts';
+import { ru } from '../src/i18n/ru.ts';
+import { en } from '../src/i18n/en.ts';
+import { fr } from '../src/i18n/fr.ts';
+import { vi } from '../src/i18n/vi.ts';
+import type { BotData, DashboardSnapshot, PositionItem, SettlementInfo } from '../src/types.ts';
+
+function makeSnapshot(overrides: Partial<DashboardSnapshot> = {}): DashboardSnapshot {
+  const base: DashboardSnapshot = {
+    collected_at: '2026-12-12T16:31:35Z',
+    summary: {
+      initial_balance_usd: 6000,
+      cash_usd: 4999.36,
+      open_cost_usd: 1320,
+      realized_equity_usd: 6319.36,
+      mtm_equity_usd: 6355.63,
+      realized_pnl_usd: 319.36,
+      unrealized_pnl_usd: 36.27,
+      total_fees_usd: 15.2,
+      active_bots: 3,
+      total_bots: 3,
+      open_positions_count: 26,
+      win_potential: {
+        cost_usd: 1320,
+        payout_usd: 2739,
+        net_profit_usd: 1419,
+        roi_pct: 107.5,
+      },
+      capital_allocation: [],
+    },
+    analytics: {
+      pnl_series: [
+        {
+          date: '2026-12-11',
+          realized_pnl_usd: 0,
+          mtm_pnl_usd: 0,
+          portfolio_mtm_usd: 6000,
+          daily_realized_pnl_usd: 0,
+          buys: 25,
+          closes: 0,
+          skips: 844,
+          buy_volume_usd: 1320,
+        },
+        {
+          date: '2026-12-12',
+          realized_pnl_usd: 319.36,
+          mtm_pnl_usd: 355.63,
+          portfolio_mtm_usd: 6355.63,
+          daily_realized_pnl_usd: 319.36,
+          buys: 8,
+          closes: 6,
+          skips: 2033,
+          buy_volume_usd: 347.92,
+        },
+      ],
+      daily_activity: [],
+    },
+    system: {
+      hostname: 'equicore-server',
+      cpu_cores: 4,
+      load_avg: [0.3, 0.3, 0.3],
+      cpu_load_pct: 8,
+      ram_total_mb: 8000,
+      ram_used_mb: 3000,
+      ram_used_pct: 37,
+      disk_total_gb: 80,
+      disk_used_gb: 20,
+      disk_used_pct: 25,
+      uptime_seconds: 100000,
+      geoblock: { blocked: true, ip: '1.2.3.4', country: 'DE', region: 'HE' },
+      containers: [],
+      vertex_ai_today: {
+        calls: 78,
+        daily_limit: 200,
+        tokens_in: 91000,
+        tokens_out: 12000,
+        cost_usd: 0.2,
+        model: 'gemini-3-flash-preview',
+      },
+    },
+    bots: [
+      {
+        id: 'poly_weather',
+        name: 'Погода v2',
+        subtitle: '',
+        strategy_type: 'Weather Quant',
+        module_type: 'poly_weather',
+        icon: 'cloud-sun',
+        accent_color: '#10b981',
+        db_path: '',
+        db_size_bytes: 0,
+        container_name: 'sim_poly_weather',
+        container: {},
+        state: {
+          initial_balance_usd: 2000,
+          cash_usd: 1000,
+          peak_equity_usd: 2320,
+          daily_start_equity_usd: 2000,
+          is_active: true,
+        },
+        metrics: {
+          initial_balance_usd: 2000,
+          cash_usd: 1000,
+          open_cost_usd: 1200,
+          open_mtm_value_usd: 1236.27,
+          realized_equity_usd: 2319.36,
+          mtm_equity_usd: 2355.63,
+          realized_pnl_usd: 319.36,
+          unrealized_pnl_usd: 36.27,
+          open_positions_count: 25,
+          closed_positions_count: 5,
+          total_fees_usd: 12,
+          win_potential: { cost_usd: 1200, payout_usd: 2500, net_profit_usd: 1300, roi_pct: 108 },
+        },
+        action_counts: {},
+        daily_stats: [],
+        sparkline: [],
+        open_positions: [
+          {
+            id: 10,
+            bot_id: 'poly_weather',
+            bot_name: 'Погода v2',
+            bot_color: '#10b981',
+            condition_id: '0xopen1',
+            market_label: 'London · 10°C',
+            outcome: 'NO',
+            token_id: 'tok10',
+            shares: 100,
+            cost_usd: 50,
+            status: 'OPEN',
+            opened_at: '2026-12-12T04:00:00Z',
+            unrealized_pnl_usd: 36.27,
+            win_potential: { cost_usd: 50, payout_usd: 100, net_profit_usd: 50, roi_pct: 100 },
+          },
+        ],
+        closed_positions: [],
+        details: {},
+      },
+    ],
+    open_positions: [],
+    events: [
+      {
+        id: 'w:1',
+        bot_id: 'poly_weather',
+        bot_name: 'Погода v2',
+        bot_color: '#10b981',
+        timestamp: '2026-12-11T22:26:51Z',
+        action: 'BUY',
+        title: 'Chicago · 38-39°F',
+        outcome: 'NO',
+        size_usd: 55.46,
+      },
+      {
+        id: 'w:2',
+        bot_id: 'poly_weather',
+        bot_name: 'Погода v2',
+        bot_color: '#10b981',
+        timestamp: '2026-12-12T09:04:00Z', // 16:04 Tomsk!
+        action: 'RESOLVE',
+        title: 'Chicago · 38-39°F',
+        outcome: 'NO',
+        pnl_usd: -55.46,
+      },
+      {
+        id: 'w:3',
+        bot_id: 'poly_weather',
+        bot_name: 'Погода v2',
+        bot_color: '#10b981',
+        timestamp: '2026-12-12T10:15:00Z', // 17:15 Tomsk
+        action: 'RESOLVE',
+        title: 'San Francisco · 56-57°F',
+        outcome: 'NO',
+        pnl_usd: 134.45,
+      },
+      {
+        id: 'w:4',
+        bot_id: 'poly_weather',
+        bot_name: 'Погода v2',
+        bot_color: '#10b981',
+        timestamp: '2026-12-12T13:30:00Z', // 20:30 Tomsk
+        action: 'RESOLVE',
+        title: 'Wellington · 22°C',
+        outcome: 'NO',
+        pnl_usd: 240.37,
+      },
+    ],
+    clob_quotes_ok: 26,
+    clob_quotes_total: 26,
+  };
+  return { ...base, ...overrides };
+}
+
+function makePos(id: number, label: string, settlement: SettlementInfo): PositionItem {
+  return {
+    id,
+    bot_id: id === 1 ? 'poly_copy' : 'poly_weather',
+    bot_name: id === 1 ? 'Копитрейдер' : 'Погода v2',
+    bot_color: id === 1 ? '#3b82f6' : '#10b981',
+    condition_id: `0xc${id}`,
+    market_label: label,
+    outcome: 'NO',
+    token_id: `tok${id}`,
+    shares: 100,
+    cost_usd: 50,
+    status: 'OPEN',
+    win_potential: { cost_usd: 50, payout_usd: 100, net_profit_usd: 50, roi_pct: 100 },
+    settlement,
+  };
+}
+
+test('Profit chart generates distinct scales and labels for 24h, 7d, 30d, and all', () => {
+  const snap = makeSnapshot();
+  const labels = { start: 'Старт', now: 'Сейчас' };
+
+  const s24h = buildPortfolioProfitSeries(snap, labels, 'ru-RU', 'Asia/Tomsk', '24h');
+  const s7d = buildPortfolioProfitSeries(snap, labels, 'ru-RU', 'Asia/Tomsk', '7d');
+  const s30d = buildPortfolioProfitSeries(snap, labels, 'ru-RU', 'Asia/Tomsk', '30d');
+  const sAll = buildPortfolioProfitSeries(snap, labels, 'ru-RU', 'Asia/Tomsk', 'all');
+
+  // 7d must have strictly 7 calendar-day points, 30d strictly 30 calendar-day points
+  assert.equal(s7d.length, 7);
+  assert.equal(s30d.length, 30);
+  assert.notEqual(s24h.length, s7d.length);
+  assert.notEqual(s24h.length, s30d.length);
+
+  // All modes terminate with live "Сейчас" point
+  assert.equal(s24h[s24h.length - 1].label, 'Сейчас');
+  assert.equal(s7d[s7d.length - 1].label, 'Сейчас');
+  assert.equal(s30d[s30d.length - 1].label, 'Сейчас');
+  assert.equal(sAll[sAll.length - 1].label, 'Сейчас');
+
+  // 24h uses HH:mm intraday axis ticks AND captures the Chicago -$55.46 dip at 16:04 Tomsk
+  assert.match(s24h[0].label, /^\d{2}:\d{2}$/);
+  assert.ok(s24h.some((p) => p.label === '16:04' && p.realizedPnl < 0));
+
+  // 7d & 30d start with $0 pre-launch calendar dates
+  assert.equal(s7d[0].realizedPnl, 0);
+  assert.equal(s7d[0].mtmPnl, 0);
+  assert.equal(s30d[0].realizedPnl, 0);
+  assert.notEqual(s7d[0].label, s30d[0].label);
+
+  // 'all' (< 48h history) starts at 'Старт' and preserves the negative realized dip
+  assert.equal(sAll[0].label, 'Старт');
+  assert.ok(sAll.some((p) => p.realizedPnl < 0));
+
+  // Nice Y-scale includes 0 and negative min when series goes below $0
+  const minVal = Math.min(...s24h.map((p) => Math.min(p.realizedPnl, p.mtmPnl)));
+  const maxVal = Math.max(...s24h.map((p) => Math.max(p.realizedPnl, p.mtmPnl)));
+  const nice = computeNiceYTicks(minVal, maxVal);
+  assert.ok(nice.ticks.includes(0));
+  assert.ok(nice.domain[0] < 0);
+});
+
+test('24h window computes true 24h delta when prior history exists older than 24h', () => {
+  const snap = makeSnapshot({
+    collected_at: '2026-12-15T12:00:00Z',
+    summary: {
+      ...makeSnapshot().summary,
+      realized_pnl_usd: 250,
+      mtm_equity_usd: 6300,
+      unrealized_pnl_usd: 50,
+    },
+    events: [
+      {
+        id: 'old:1',
+        bot_id: 'poly_weather',
+        bot_name: 'Погода v2',
+        bot_color: '#10b981',
+        timestamp: '2026-12-13T10:00:00Z', // 50h ago (outside 24h window)
+        action: 'RESOLVE',
+        title: 'Old Win',
+        outcome: 'NO',
+        pnl_usd: 150,
+      },
+      {
+        id: 'recent:2',
+        bot_id: 'poly_weather',
+        bot_name: 'Погода v2',
+        bot_color: '#10b981',
+        timestamp: '2026-12-15T06:00:00Z', // 6h ago (inside 24h window)
+        action: 'RESOLVE',
+        title: 'Recent Win',
+        outcome: 'NO',
+        pnl_usd: 100,
+      },
+    ],
+  });
+
+  const w24 = buildPortfolioProfitWindow(
+    snap,
+    { start: 'Старт', now: 'Сейчас' },
+    'ru-RU',
+    'Asia/Tomsk',
+    '24h'
+  );
+  const wAll = buildPortfolioProfitWindow(
+    snap,
+    { start: 'Старт', now: 'Сейчас' },
+    'ru-RU',
+    'Asia/Tomsk',
+    'all'
+  );
+
+  // Only +$100 realized happened in the last 24h (vs +$250 all-time)
+  assert.equal(w24.periodRealizedDeltaUsd, 100);
+  assert.equal(wAll.periodRealizedDeltaUsd, 250);
+  // History > 48h -> 'all' auto-aggregates by days
+  assert.equal(wAll.points[0].label, 'Старт');
+  assert.equal(wAll.points[wAll.points.length - 1].label, 'Сейчас');
+});
+
+test('Upcoming Settlements puts fresh ~00:59 above delayed 08:00 and orders in_progress ascending', () => {
+  const nowMs = Date.parse('2026-12-12T16:31:35Z'); // 2026-12-12 23:31:35 Tomsk (UTC+7)
+
+  const spursDelayed = makePos(1, 'Spurs vs. Celtics', {
+    phase: 'awaiting_oracle',
+    market_end_utc: '2026-12-12T01:00:00Z', // 12 Dec 08:00 Tomsk
+    resolve_start_utc: '2026-12-12T01:00:00Z',
+    resolve_end_utc: '2026-12-12T03:00:00Z', // 12 Dec 10:00 Tomsk (>13h overdue!)
+  });
+
+  const taipeiFresh = makePos(2, 'Taipei · 22°C', {
+    phase: 'awaiting_oracle',
+    market_end_utc: '2026-12-12T15:59:59Z', // 12 Dec 22:59 Tomsk
+    resolve_start_utc: '2026-12-12T17:59:59Z', // 13 Dec 00:59 Tomsk
+    resolve_end_utc: '2026-12-12T20:59:59Z', // 13 Dec 03:59 Tomsk (fresh!)
+  });
+
+  const londonSoon = makePos(3, 'London · 10°C', {
+    phase: 'in_progress',
+    market_end_utc: '2026-12-12T23:59:59Z', // 13 Dec 06:59 Tomsk
+    resolve_start_utc: '2026-12-13T01:59:59Z', // 13 Dec 08:59 Tomsk
+    resolve_end_utc: '2026-12-13T04:59:59Z',
+  });
+
+  const tokyoLater = makePos(4, 'Tokyo · 14°C', {
+    phase: 'in_progress',
+    market_end_utc: '2026-12-14T14:59:59Z', // > 24h away!
+    resolve_start_utc: '2026-12-14T16:59:59Z', // 14 Dec 23:59 Tomsk
+    resolve_end_utc: '2026-12-14T19:59:59Z',
+  });
+
+  const unknownPos = makePos(5, 'Unknown Market', {
+    phase: 'unknown',
+    market_end_utc: null,
+    resolve_start_utc: null,
+    resolve_end_utc: null,
+  });
+
+  assert.equal(isSettlementDelayed(spursDelayed.settlement, nowMs), true);
+  assert.equal(isSettlementDelayed(taipeiFresh.settlement, nowMs), false);
+  assert.equal(getSettlementSortGroup(taipeiFresh.settlement, nowMs), 0);
+  assert.equal(getSettlementSortGroup(londonSoon.settlement, nowMs), 1);
+  assert.equal(getSettlementSortGroup(spursDelayed.settlement, nowMs), 2);
+  assert.equal(getSettlementSortGroup(unknownPos.settlement, nowMs), 3);
+
+  const sorted = [unknownPos, tokyoLater, spursDelayed, londonSoon, taipeiFresh].sort((a, b) =>
+    comparePositionsBySettlement(a, b, nowMs, 'asc')
+  );
+
+  assert.deepEqual(
+    sorted.map((p) => p.id),
+    [2, 3, 4, 1, 5] // Taipei fresh -> London soon -> Tokyo later -> Spurs delayed -> Unknown
+  );
+
+  // Date+time formatting rules
+  const taipeiLabel = fmtFeedSettlementTime(taipeiFresh.settlement, nowMs, ru, 'ru-RU', 'Asia/Tomsk');
+  const spursLabel = fmtFeedSettlementTime(spursDelayed.settlement, nowMs, ru, 'ru-RU', 'Asia/Tomsk');
+  const tokyoLabel = fmtFeedSettlementTime(tokyoLater.settlement, nowMs, ru, 'ru-RU', 'Asia/Tomsk');
+
+  assert.equal(taipeiLabel, '~00:59');
+  assert.match(spursLabel, /12.*~08:00/); // explicit date + time, NEVER bare ~08:00
+  assert.match(tokyoLabel, /14.*~23:59/); // >24h away -> explicit date + time
+
+  // Yesterday delayed item shows "вчера ~08:00"
+  const nextDayNowMs = Date.parse('2026-12-13T16:31:35Z');
+  const spursYesterdayLabel = fmtFeedSettlementTime(
+    spursDelayed.settlement,
+    nextDayNowMs,
+    ru,
+    'ru-RU',
+    'Asia/Tomsk'
+  );
+  assert.equal(spursYesterdayLabel, 'вчера ~08:00');
+});
+
+test('resolveClosedPositions resolves actual loss/win/manual payout, PnL, ROI, and totals', () => {
+  const weatherClosed: PositionItem[] = [
+    {
+      id: 7,
+      bot_id: 'poly_weather',
+      bot_name: 'Погода v2',
+      bot_color: '#10b981',
+      condition_id: '0xchi',
+      city: 'Chicago',
+      bucket_label: '42-43°F',
+      market_label: 'Chicago · 42-43°F',
+      outcome: 'NO',
+      side: 'NO',
+      token_id: 'tok_chi',
+      shares: 161.2509,
+      cost_usd: 55.46,
+      status: 'CLOSED',
+      closed_at: '2026-12-12T09:04:23+00:00',
+      win_potential: { cost_usd: 55.46, payout_usd: 161.25, net_profit_usd: 105.79, roi_pct: 190.7 },
+    },
+    {
+      id: 2,
+      bot_id: 'poly_weather',
+      bot_name: 'Погода v2',
+      bot_color: '#10b981',
+      condition_id: '0xsf',
+      city: 'San Francisco',
+      bucket_label: '56-57°F',
+      market_label: 'San Francisco · 56-57°F',
+      outcome: 'NO',
+      side: 'NO',
+      token_id: 'tok_sf',
+      shares: 187.6543,
+      cost_usd: 53.2,
+      status: 'CLOSED',
+      closed_at: '2026-12-12T09:49:29+00:00',
+      win_potential: { cost_usd: 53.2, payout_usd: 187.65, net_profit_usd: 134.45, roi_pct: 252.7 },
+    },
+  ];
+
+  const weatherLogs = [
+    {
+      id: 1909,
+      action: 'RESOLVE',
+      city: 'Chicago',
+      bucket_label: '42-43°F',
+      side: 'NO',
+      size_usd: 0.0,
+      shares: 161.2509,
+      pnl_usd: -55.46,
+      timestamp: '2026-12-12T09:04:23+00:00',
+    },
+    {
+      id: 2000,
+      action: 'RESOLVE',
+      city: 'San Francisco',
+      bucket_label: '56-57°F',
+      side: 'NO',
+      size_usd: 187.6543,
+      shares: 187.6543,
+      pnl_usd: 134.4543,
+      timestamp: '2026-12-12T09:49:29+00:00',
+    },
+  ];
+
+  const res = resolveClosedPositions(weatherClosed, weatherLogs);
+  const chi = res.rows.find((r) => r.position.city === 'Chicago')!;
+  const sf = res.rows.find((r) => r.position.city === 'San Francisco')!;
+
+  assert.equal(chi.kind, 'loss');
+  assert.equal(chi.payoutUsd, 0);
+  assert.equal(chi.realizedPnlUsd, -55.46);
+  assert.equal(chi.roiPct, -100);
+
+  assert.equal(sf.kind, 'win');
+  assert.equal(sf.payoutUsd, 187.65);
+  assert.equal(sf.realizedPnlUsd, 134.45);
+  assert.equal(sf.roiPct, 252.7);
+
+  assert.equal(res.totals.totalCostUsd, 108.66);
+  assert.equal(res.totals.totalPayoutUsd, 187.65);
+  assert.equal(res.totals.totalRealizedPnlUsd, 78.99);
+
+  // Manual close (poly_news style with direct pnl_usd + CLOSED_MANUAL)
+  const newsManual: PositionItem[] = [
+    {
+      id: 1,
+      bot_id: 'poly_news',
+      bot_name: 'Снайпер новостей',
+      bot_color: '#8b5cf6',
+      condition_id: '0xtsla',
+      market_label: 'Tesla and SpaceX merger by 2027?',
+      outcome: 'NO',
+      token_id: 'tok_tsla',
+      shares: 155.9454,
+      cost_usd: 60.0,
+      exit_price: 0.37,
+      pnl_usd: -2.3002,
+      status: 'CLOSED_MANUAL',
+      closed_at: '2026-12-12T16:11:33+00:00',
+      win_potential: { cost_usd: 60.0, payout_usd: 155.95, net_profit_usd: 95.95, roi_pct: 159.9 },
+    },
+  ];
+  const newsRes = resolveClosedPositions(newsManual);
+  assert.equal(newsRes.rows[0].kind, 'manual');
+  assert.equal(newsRes.rows[0].payoutUsd, 57.7);
+  assert.equal(newsRes.rows[0].realizedPnlUsd, -2.3);
+  assert.equal(newsRes.rows[0].roiPct, -3.8);
+});
+
+test('Strategy financial metrics compute turnover, bankroll multiplier, yield ROI, win rate, and max drawdown', () => {
+  const bot: BotData = {
+    id: 'poly_weather',
+    name: 'Погода v2',
+    subtitle: 'Weather Quant',
+    module_type: 'poly_weather',
+    container_name: 'sim_poly_weather',
+    accent_color: '#10b981',
+    icon: 'cloud-sun',
+    state: { is_active: true, pause_reason: '', updated_at: '2026-12-12T16:00:00Z' },
+    metrics: {
+      initial_balance_usd: 2000,
+      cash_usd: 1700,
+      open_cost_usd: 400,
+      open_mtm_value_usd: 460,
+      realized_equity_usd: 2100,
+      mtm_equity_usd: 2160,
+      realized_pnl_usd: 100,
+      unrealized_pnl_usd: 60,
+      unrealized_pnl_pct: 15,
+      fees_usd: 0,
+      open_positions_count: 2,
+      closed_positions_count: 3,
+      win_potential: { cost_usd: 400, payout_usd: 900, net_profit_usd: 500, roi_pct: 125 },
+    },
+    open_positions: [
+      {
+        id: 10,
+        bot_id: 'poly_weather',
+        bot_name: 'Погода v2',
+        bot_color: '#10b981',
+        condition_id: '0xo1',
+        market_label: 'London · 10°C',
+        outcome: 'NO',
+        token_id: 'to1',
+        shares: 450,
+        cost_usd: 200,
+        status: 'OPEN',
+        win_potential: { cost_usd: 200, payout_usd: 450, net_profit_usd: 250, roi_pct: 125 },
+      },
+      {
+        id: 11,
+        bot_id: 'poly_weather',
+        bot_name: 'Погода v2',
+        bot_color: '#10b981',
+        condition_id: '0xo2',
+        market_label: 'Paris · 12°C',
+        outcome: 'NO',
+        token_id: 'to2',
+        shares: 450,
+        cost_usd: 200,
+        status: 'OPEN',
+        win_potential: { cost_usd: 200, payout_usd: 450, net_profit_usd: 250, roi_pct: 125 },
+      },
+    ],
+    closed_positions: [
+      {
+        id: 1,
+        bot_id: 'poly_weather',
+        bot_name: 'Погода v2',
+        bot_color: '#10b981',
+        condition_id: '0xc1',
+        market_label: 'Win 1',
+        outcome: 'NO',
+        token_id: 'tc1',
+        shares: 180,
+        cost_usd: 100,
+        pnl_usd: 80,
+        status: 'CLOSED',
+        closed_at: '2026-12-12T08:00:00Z',
+        win_potential: { cost_usd: 100, payout_usd: 180, net_profit_usd: 80, roi_pct: 80 },
+      },
+      {
+        id: 2,
+        bot_id: 'poly_weather',
+        bot_name: 'Погода v2',
+        bot_color: '#10b981',
+        condition_id: '0xc2',
+        market_label: 'Loss 1',
+        outcome: 'NO',
+        token_id: 'tc2',
+        shares: 150,
+        cost_usd: 100,
+        pnl_usd: -100,
+        status: 'CLOSED',
+        closed_at: '2026-12-12T09:00:00Z',
+        win_potential: { cost_usd: 100, payout_usd: 150, net_profit_usd: 50, roi_pct: 50 },
+      },
+      {
+        id: 3,
+        bot_id: 'poly_weather',
+        bot_name: 'Погода v2',
+        bot_color: '#10b981',
+        condition_id: '0xc3',
+        market_label: 'Win 2',
+        outcome: 'NO',
+        token_id: 'tc3',
+        shares: 220,
+        cost_usd: 100,
+        pnl_usd: 120,
+        status: 'CLOSED',
+        closed_at: '2026-12-12T10:00:00Z',
+        win_potential: { cost_usd: 100, payout_usd: 220, net_profit_usd: 120, roi_pct: 120 },
+      },
+    ],
+    details: {},
+  };
+
+  const fin = computeStrategyFinancialMetrics(bot);
+  assert.equal(fin.closedTurnoverUsd, 300);
+  assert.equal(fin.openTurnoverUsd, 400);
+  assert.equal(fin.totalTurnoverUsd, 700);
+  assert.equal(fin.bankrollMultiplier, 0.35);
+  assert.equal(fin.totalDealsCount, 5);
+  assert.equal(fin.realizedPnlUsd, 100);
+  assert.equal(fin.turnoverYieldPct, 33.3);
+  assert.equal(fin.winsCount, 2);
+  assert.equal(fin.lossesCount, 1);
+  assert.equal(fin.winRatePct, 66.7);
+  assert.equal(fin.avgStakeUsd, 140);
+  assert.equal(fin.avgWinUsd, 100);
+  assert.equal(fin.avgLossUsd, -100);
+  // Peak after Win 1 = $2,080; after Loss 1 = $1,980 => DD = $100 (4.8%)
+  assert.equal(fin.maxDrawdownUsd, 100);
+  assert.equal(fin.maxDrawdownPct, 4.8);
+});
+
+test('Human action labels and note sanitization hide raw debug codes', () => {
+  assert.equal(humanActionLabel('BUY', ru), 'Покупка');
+  assert.equal(humanActionLabel('RESOLVE', ru), 'Расчёт биржи');
+  assert.equal(humanActionLabel('TAKE_PROFIT', ru), 'Фиксация прибыли');
+  assert.equal(humanActionLabel('SKIP_SPREAD', ru), 'Широкий спред');
+  assert.equal(humanActionLabel('SKIP_SUSPECT_EDGE', ru), 'Защита от аномалий');
+  assert.equal(humanActionLabel('SKIP_HORIZON', ru), 'Долгий срок (>30д)');
+  assert.equal(humanActionLabel('SKIP_OPPOSITE_SIDE', ru), 'Встречная ставка');
+  assert.equal(humanActionLabel('SKIP_OPPOSITE_SIDE', en), 'Opposite Side Blocked');
+  assert.equal(humanActionLabel('SKIP_SKEPTIC', en), 'Rejected by AI Skeptic');
+  assert.ok(humanSkipDescription('SKIP_LIQUIDITY', ru).length > 15);
+  const oppNote = humanizeEventNote(
+    'SKIP_OPPOSITE_SIDE',
+    'opposite_position_open (existing=Celtics, incoming=Spurs, pos_id=1)',
+    0,
+    ru
+  );
+  assert.ok(oppNote.summary.includes('противоположный исход'));
+  assert.ok(oppNote.techDetails?.includes('opposite_position_open'));
+
+  const buyRaw = humanizeEventNote(
+    'BUY',
+    'bias=+1.46;sig_eff=1.08;spr=0.030;depth3c=$420;levels=4',
+    0,
+    ru
+  );
+  assert.equal(buyRaw.summary, '');
+  assert.ok(buyRaw.techDetails?.includes('bias=+1.46'));
+
+  const winResolve = humanizeEventNote('RESOLVE', 'resolved_binary (WIN) settlement=1.00', 134.45, ru);
+  assert.equal(winResolve.summary, 'Победа по расчёту биржи');
+  assert.ok(winResolve.techDetails?.includes('resolved_binary'));
+
+  const lossResolve = humanizeEventNote('RESOLVE', 'resolved_binary (LOSS) settlement=0.00', -55.46, ru);
+  assert.equal(lossResolve.summary, 'Проигрыш по расчёту биржи');
+
+  const manualSell = humanizeEventNote('SELL', 'manual_horizon_cleanup', -2.3, ru);
+  assert.equal(manualSell.summary, 'Закрыто вручную (чистка долгосрочного рынка)');
+  assert.equal(manualSell.techDetails, 'manual_horizon_cleanup');
+});
+
+test('Upcoming Settlements MTM summary reconciles to exact cent on All tab and updates dynamically on 24h and Settling tabs', () => {
+  const nowMs = Date.parse('2026-12-12T17:00:00Z');
+  const positions: PositionItem[] = [
+    // Settling right now (awaiting_oracle), positive MTM
+    {
+      ...makePos(1, 'Singapore · 28°C', {
+        phase: 'awaiting_oracle',
+        source: 'weather_station_tz',
+        market_end_utc: '2026-12-12T15:59:59Z',
+        resolve_start_utc: '2026-12-12T17:59:59Z',
+        resolve_end_utc: '2026-12-12T20:59:59Z',
+      }),
+      cost_usd: 50,
+      mtm_value_usd: 68.4,
+      unrealized_pnl_usd: 18.4,
+      win_potential: { cost_usd: 50, payout_usd: 87, net_profit_usd: 37, roi_pct: 74 },
+    },
+    // Settling right now (awaiting_oracle), negative MTM
+    {
+      ...makePos(2, 'Manila · 30°C', {
+        phase: 'awaiting_oracle',
+        source: 'weather_station_tz',
+        market_end_utc: '2026-12-12T15:59:59Z',
+        resolve_start_utc: '2026-12-12T17:59:59Z',
+        resolve_end_utc: '2026-12-12T20:59:59Z',
+      }),
+      cost_usd: 60,
+      mtm_value_usd: 36.14,
+      unrealized_pnl_usd: -23.86,
+      win_potential: { cost_usd: 60, payout_usd: 120, net_profit_usd: 60, roi_pct: 100 },
+    },
+    // In progress within 24h (ends in 5h), derived from mtm_value - cost_usd fallback
+    {
+      ...makePos(3, 'London · 10°C', {
+        phase: 'in_progress',
+        source: 'weather_station_tz',
+        market_end_utc: '2026-12-12T22:00:00Z',
+        resolve_start_utc: '2026-12-13T00:00:00Z',
+        resolve_end_utc: '2026-12-13T03:00:00Z',
+      }),
+      cost_usd: 40,
+      mtm_value_usd: 52.15,
+      unrealized_pnl_usd: undefined,
+      win_potential: { cost_usd: 40, payout_usd: 90, net_profit_usd: 50, roi_pct: 125 },
+    },
+    // In progress BEYOND 24h (ends in 48h) — included in All, excluded from 24h & Settling
+    {
+      ...makePos(4, 'Miami · 78°F', {
+        phase: 'in_progress',
+        source: 'weather_station_tz',
+        market_end_utc: '2026-12-14T17:00:00Z',
+        resolve_start_utc: '2026-12-14T19:00:00Z',
+        resolve_end_utc: '2026-12-14T22:00:00Z',
+      }),
+      cost_usd: 55,
+      mtm_value_usd: 49.55,
+      unrealized_pnl_usd: -5.45,
+      win_potential: { cost_usd: 55, payout_usd: 135, net_profit_usd: 80, roi_pct: 145.5 },
+    },
+  ];
+
+  const allSummary = computeSettlementFeedSummary(positions, 'all', nowMs);
+  const sumAllCardsMtm = Number(
+    positions.reduce((acc, p) => acc + getPositionMtmPnl(p), 0).toFixed(2)
+  );
+  // Exact-cent reconciliation: All tab MTM === sum of cards === Floating Result KPI
+  assert.equal(allSummary.count, 4);
+  assert.equal(allSummary.mtmPnlUsd, sumAllCardsMtm);
+  assert.equal(allSummary.mtmPnlUsd, 1.24); // 18.40 - 23.86 + 12.15 - 5.45 = +1.24
+  assert.equal(allSummary.winProfitUsd, 227); // 37 + 60 + 50 + 80
+
+  // 24h tab excludes Miami (+48h)
+  const summary24h = computeSettlementFeedSummary(positions, '24h', nowMs);
+  assert.equal(summary24h.count, 3);
+  assert.equal(filterPositionsByFeedTab(positions, '24h', nowMs).length, 3);
+  assert.equal(summary24h.mtmPnlUsd, 6.69); // 18.40 - 23.86 + 12.15 = +6.69
+  assert.equal(summary24h.winProfitUsd, 147); // 37 + 60 + 50
+
+  // Settling tab includes ONLY Singapore + Manila (awaiting_oracle)
+  const summarySettling = computeSettlementFeedSummary(positions, 'settling', nowMs);
+  assert.equal(summarySettling.count, 2);
+  assert.equal(filterPositionsByFeedTab(positions, 'settling', nowMs).length, 2);
+  assert.equal(summarySettling.mtmPnlUsd, -5.46); // 18.40 - 23.86 = -5.46
+  assert.equal(summarySettling.winProfitUsd, 97); // 37 + 60
+
+  // Summary strip is rendered ONLY on the Settling tab (hidden on All and 24h)
+  assert.equal(shouldShowFeedSummary('all'), false);
+  assert.equal(shouldShowFeedSummary('24h'), false);
+  assert.equal(shouldShowFeedSummary('settling'), true);
+});
+
+test('In-progress deals sort strictly by displayed countdown (market_end_utc), not weather +2h oracle offset', () => {
+  const nowMs = Date.parse('2026-12-12T17:35:00Z'); // 00:35 Tomsk
+  // Moscow weather market ends in 3h 25m (market_end_utc = 20:59:59Z), oracle window starts +2h later (22:59:59Z)
+  const moscowWeather = makePos(10, 'Moscow · -5°C', {
+    phase: 'in_progress',
+    source: 'weather_station_tz',
+    market_end_utc: '2026-12-12T20:59:59Z',
+    resolve_start_utc: '2026-12-12T22:59:59Z',
+    resolve_end_utc: '2026-12-13T01:59:59Z',
+  });
+  // NBA game ends in 4h 25m (market_end_utc = 22:00:00Z), resolve_start_utc equals market_end_utc (22:00:00Z)
+  const bucksGame = makePos(11, 'Bucks vs. Grizzlies', {
+    phase: 'in_progress',
+    source: 'gamma_end_date',
+    market_end_utc: '2026-12-12T22:00:00Z',
+    resolve_start_utc: '2026-12-12T22:00:00Z',
+    resolve_end_utc: '2026-12-13T00:00:00Z',
+  });
+  // London weather market ends in 6h 25m
+  const londonWeather = makePos(12, 'London · 10°C', {
+    phase: 'in_progress',
+    source: 'weather_station_tz',
+    market_end_utc: '2026-12-12T23:59:59Z',
+    resolve_start_utc: '2026-12-13T01:59:59Z',
+    resolve_end_utc: '2026-12-13T04:59:59Z',
+  });
+
+  const sorted = [londonWeather, bucksGame, moscowWeather].sort((a, b) =>
+    comparePositionsBySettlement(a, b, nowMs, 'asc')
+  );
+
+  // Must strictly follow countdown order: 3h 25m (Moscow) -> 4h 25m (Bucks) -> 6h 25m (London)
+  assert.deepEqual(
+    sorted.map((p) => p.id),
+    [10, 11, 12]
+  );
+});
+
+test('SKIP_WHALE_CAP maps to localized human labels and humanizes raw whale_open_cap notes', () => {
+  assert.equal(humanActionLabel('SKIP_WHALE_CAP', ru), 'Лимит позиций кита');
+  assert.equal(humanActionLabel('SKIP_WHALE_CAP', en), 'Whale Position Cap');
+  assert.equal(humanActionLabel('SKIP_WHALE_CAP', fr), 'Limite par baleine');
+  assert.equal(humanActionLabel('SKIP_WHALE_CAP', vi), 'Giới hạn vị thế cá voi');
+
+  const h = humanizeEventNote('SKIP_WHALE_CAP', 'whale_open_cap (5 >= 5)', null, ru);
+  assert.equal(h.summary, humanSkipDescription('SKIP_WHALE_CAP', ru));
+  assert.equal(h.techDetails, 'whale_open_cap (5 >= 5)');
+});
+
+test('Crypto Options SKIP_* labels & 4-language strategy names resolve cleanly', () => {
+  assert.equal(ru.strategies.poly_crypto.name, 'Крипто-опционы');
+  assert.equal(en.strategies.poly_crypto.name, 'Crypto Options');
+  assert.equal(fr.strategies.poly_crypto.name, 'Options Crypto');
+  assert.equal(vi.strategies.poly_crypto.name, 'Quyền chọn Crypto');
+
+  assert.equal(humanActionLabel('SKIP_SHORT_TERM', ru), 'Сверхкороткий рынок');
+  assert.equal(humanActionLabel('SKIP_ASSET_CAP', ru), 'Лимит по монете');
+  assert.equal(humanActionLabel('SKIP_IV_UNAVAILABLE', ru), 'Нет опционной IV');
+  assert.equal(humanActionLabel('SKIP_PARSE', ru), 'Неясное условие');
+  assert.equal(humanActionLabel('SKIP_ALREADY_TOUCHED', ru), 'Барьер уже пробит');
+  assert.equal(humanActionLabel('SKIP_FEED_DIVERGENCE', ru), 'Расхождение цен бирж');
+
+  const hDiv = humanizeEventNote(
+    'SKIP_FEED_DIVERGENCE',
+    'feed_divergence=0.812% > 0.60% (deribit=48100, binance=47710)',
+    null,
+    ru
+  );
+  assert.equal(hDiv.summary, humanSkipDescription('SKIP_FEED_DIVERGENCE', ru));
+  assert.ok(hDiv.techDetails?.includes('feed_divergence'));
+});
+
+test('Server-enriched closed positions survive 500 SKIP_WHALE_CAP rows and zero-cost SELLs', () => {
+  const closedPositions: PositionItem[] = [
+    {
+      id: 1,
+      bot_id: 'poly_copy',
+      bot_name: 'Копитрейдер',
+      bot_color: '#38bdf8',
+      condition_id: '0xc1',
+      market_label: 'Spurs vs. Celtics',
+      outcome: 'Celtics',
+      token_id: 'tok_celtics',
+      shares: 263.3333,
+      entry_vwap: 0.45,
+      cost_usd: 120.0,
+      entry_cost_usd: 120.0,
+      payout_usd: 263.33,
+      realized_pnl_usd: 143.33,
+      roi_pct: 119.4,
+      close_status: 'win',
+      status: 'CLOSED',
+      opened_at: '2026-12-11T22:26:51Z',
+      closed_at: '2026-12-13T04:57:43Z',
+      win_potential: { payout_usd: 263.33, net_profit_usd: 143.33, roi_pct: 119.4 },
+    },
+    {
+      id: 8,
+      bot_id: 'poly_copy',
+      bot_name: 'Копитрейдер',
+      bot_color: '#38bdf8',
+      condition_id: '0xc_g2',
+      market_label: 'G2 vs THE ONE (BO3)',
+      outcome: 'G2',
+      token_id: 'tok_g2',
+      shares: 0,
+      entry_vwap: 0.42,
+      cost_usd: 0,
+      entry_cost_usd: 60.0,
+      payout_usd: 92.38,
+      realized_pnl_usd: 32.38,
+      roi_pct: 54.0,
+      close_status: 'sold_profit',
+      status: 'CLOSED',
+      opened_at: '2026-12-13T07:37:54Z',
+      closed_at: '2026-12-13T08:28:56Z',
+      win_potential: { payout_usd: 0, net_profit_usd: 0, roi_pct: 0 },
+    },
+    {
+      id: 9,
+      bot_id: 'poly_copy',
+      bot_name: 'Копитрейдер',
+      bot_color: '#38bdf8',
+      condition_id: '0xc_g2',
+      market_label: 'G2 vs THE ONE (BO3)',
+      outcome: 'G2',
+      token_id: 'tok_g2',
+      shares: 0,
+      entry_vwap: 0.56,
+      cost_usd: 0,
+      entry_cost_usd: 60.0,
+      payout_usd: 42.23,
+      realized_pnl_usd: -17.77,
+      roi_pct: -29.6,
+      close_status: 'sold_loss',
+      status: 'CLOSED',
+      opened_at: '2026-12-13T08:42:45Z',
+      closed_at: '2026-12-13T09:07:58Z',
+      win_potential: { payout_usd: 0, net_profit_usd: 0, roi_pct: 0 },
+    },
+  ];
+
+  // Even if client trades_log only holds 500 SKIP_WHALE_CAP rows, server fields remain intact
+  const noisyLogs = Array.from({ length: 500 }, (_, i) => ({
+    id: 1000 + i,
+    action: 'SKIP_WHALE_CAP',
+    timestamp: '2026-12-13T10:00:00Z',
+    token_id: `tok_skip_${i}`,
+    pnl_usd: 0,
+  }));
+
+  const resolved = resolveClosedPositions(closedPositions, noisyLogs);
+  assert.equal(resolved.totals.resolvedCount, 3);
+  assert.equal(resolved.totals.totalCostUsd, 240);
+  assert.equal(resolved.totals.totalPayoutUsd, 397.94);
+  assert.equal(resolved.totals.totalRealizedPnlUsd, 157.94);
+
+  const byId = new Map(resolved.rows.map((r) => [r.position.id, r]));
+  assert.equal(byId.get(1)?.kind, 'win');
+  assert.equal(byId.get(8)?.kind, 'sold_profit');
+  assert.equal(byId.get(8)?.costUsd, 60);
+  assert.equal(byId.get(9)?.kind, 'sold_loss');
+  assert.equal(byId.get(9)?.costUsd, 60);
+
+  const botStub = {
+    id: 'poly_copy',
+    name: 'Копитрейдер',
+    subtitle: '',
+    strategy_type: 'Copy Trading',
+    module_type: 'poly_copy',
+    icon: 'users',
+    accent_color: '#38bdf8',
+    db_path: '',
+    db_size_bytes: 0,
+    container_name: 'sim_poly_copy',
+    container: {},
+    state: {
+      initial_balance_usd: 2000,
+      cash_usd: 2157.94,
+      peak_equity_usd: 2175.71,
+      daily_start_equity_usd: 2000,
+      is_active: true,
+      pause_reason: null,
+      updated_at: null,
+    },
+    metrics: {
+      initial_balance_usd: 2000,
+      cash_usd: 2157.94,
+      open_positions_count: 0,
+      open_cost_usd: 0,
+      open_mtm_value_usd: 0,
+      realized_equity_usd: 2157.94,
+      mtm_equity_usd: 2157.94,
+      realized_pnl_usd: 157.94,
+      realized_pnl_pct: 7.9,
+      unrealized_pnl_usd: 0,
+      unrealized_pnl_pct: 0,
+      win_potential: { payout_usd: 0, net_profit_usd: 0, roi_pct: 0 },
+    },
+    sparkline: [],
+    action_counts: {},
+    daily_stats: [],
+    open_positions: [],
+    closed_positions: closedPositions,
+    details: { trades_log: noisyLogs },
+  } as BotData;
+
+  const fin = computeStrategyFinancialMetrics(botStub);
+  assert.equal(fin.closedTurnoverUsd, 240);
+  assert.equal(fin.winsCount, 2); // 1 RESOLVE win + 1 sold_profit
+  assert.equal(fin.lossesCount, 1); // 1 sold_loss
+  assert.equal(fin.winRatePct, 66.7);
+  assert.equal(fin.avgWinUsd, 87.86); // (143.33 + 32.38) / 2
+  assert.equal(fin.avgLossUsd, -17.77);
+  assert.equal(fin.maxDrawdownUsd, 17.77);
+});
+
+test('Sports Value 4-language names and SKIP_CROSS_BOT_OPPOSITE / sports skip labels resolve cleanly', () => {
+  assert.equal(ru.strategies.poly_sport.name, 'Спорт-Value');
+  assert.equal(en.strategies.poly_sport.name, 'Sports Value');
+  assert.equal(fr.strategies.poly_sport.name, 'Paris Value');
+  assert.equal(vi.strategies.poly_sport.name, 'Thể thao Value');
+
+  assert.equal(humanActionLabel('SKIP_LIVE_MATCH', ru), 'Матч уже идёт');
+  assert.equal(humanActionLabel('SKIP_MATCH_AMBIGUOUS', ru), 'Неясный матч');
+  assert.equal(humanActionLabel('SKIP_HIGH_VIG', ru), 'Высокая маржа линии');
+  assert.equal(humanActionLabel('SKIP_CROSS_BOT_OPPOSITE', ru), 'Встречная ставка бота');
+  assert.equal(humanActionLabel('SKIP_CROSS_BOT_OPPOSITE', en), 'Cross-bot opposite');
+  assert.equal(humanActionLabel('SKIP_CROSS_BOT_OPPOSITE', fr), 'Pari opposé (bot)');
+  assert.equal(humanActionLabel('SKIP_CROSS_BOT_OPPOSITE', vi), 'Cược ngược bot');
+
+  const hCross = humanizeEventNote(
+    'SKIP_CROSS_BOT_OPPOSITE',
+    'cross_bot_opposite (poly_copy: pos_id=14, existing_outcome=Nets)',
+    null,
+    ru
+  );
+  assert.equal(hCross.summary, humanSkipDescription('SKIP_CROSS_BOT_OPPOSITE', ru));
+  assert.ok(hCross.techDetails?.includes('cross_bot_opposite'));
+});

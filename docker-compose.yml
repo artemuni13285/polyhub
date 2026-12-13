@@ -1,0 +1,21 @@
+services:
+  poly_copy:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: sim_poly_copy
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      # Общая SQLite-база для всех будущих ботов (data/sim_bots.db)
+      - ./data:/app/data
+      # Конфигурация стратегии и списка отслеживаемых кошельков
+      - ./config.json:/app/config.json:ro
+      # Межботовая защита от встречных ставок с sim_poly_sport (строго read-only)
+      - /root/sim_bots/poly_sport/data:/sibling_sport_data:ro
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"

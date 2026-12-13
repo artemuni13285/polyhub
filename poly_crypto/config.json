@@ -1,0 +1,57 @@
+{
+  "bot_id": "poly_crypto",
+  "initial_balance_usd": 2000.0,
+  "db_path": "data/sim_crypto.db",
+  "assets": [
+    "BTC",
+    "ETH",
+    "SOL"
+  ],
+  "scan_interval_seconds": 300,
+  "resolve_interval_seconds": 180,
+  "kill_switch_interval_seconds": 60,
+  "deribit_cache_ttl_seconds": 75,
+  "max_feed_divergence_pct": 0.006,
+  "min_hours_to_expiry": 6.0,
+  "max_days_to_expiry": 14.0,
+  "already_touched_buffer_pct": 0.0025,
+  "min_iv": 0.15,
+  "max_iv": 2.5,
+  "max_front_expiry_fallback_days": 7.0,
+  "taker_fee_rate": 0.0125,
+  "max_spread": 0.05,
+  "max_ask_slippage_abs": 0.03,
+  "min_book_liquidity_usd": 100.0,
+  "min_entry_price": 0.12,
+  "max_entry_price": 0.88,
+  "min_edge": 0.07,
+  "max_suspect_edge": 0.35,
+  "kelly_fraction": 0.25,
+  "min_trade_usd": 10.0,
+  "max_trade_usd": 45.0,
+  "max_exposure_per_asset_usd": {
+    "BTC": 320.0,
+    "ETH": 320.0,
+    "SOL": 200.0
+  },
+  "max_total_exposure_pct": 0.5,
+  "max_new_trades_per_cycle": 5,
+  "skip_edge_log_threshold": 0.02,
+  "skip_log_cooldown_seconds": 7200,
+  "max_skip_logs_per_cycle": 50,
+  "kill_switch": {
+    "max_daily_loss_pct": 0.2,
+    "max_drawdown_pct": 0.25,
+    "max_consecutive_api_errors": 5
+  },
+  "telegram": {
+    "enabled": false,
+    "notify_buys": true,
+    "notify_resolves": true,
+    "notify_kill_switch": true,
+    "daily_summary_hour": 22,
+    "daily_summary_minute": 0
+  },
+  "http_timeout_seconds": 25.0,
+  "clob_concurrency": 8
+}

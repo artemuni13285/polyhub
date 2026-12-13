@@ -1,0 +1,228 @@
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from dotenv import load_dotenv
+
+DEFAULT_MAX_DAYS_TO_RESOLUTION = 30.0
+DEFAULT_MAX_OPEN_POSITIONS_PER_WHALE = 5
+
+
+@dataclass(slots=True)
+class WalletConfig:
+    address: str
+    label: str = ""
+    is_active: bool = True
+    category: str = ""
+
+
+@dataclass(slots=True)
+class BotConfig:
+    bot_id: str = "poly_copy"
+    db_path: str = "data/sim_bots.db"
+    sibling_sport_db_path: str = "/sibling_sport_data/sim_sport.db"
+    log_level: str = "INFO"
+
+    # Bankroll & sizing
+    initial_balance_usd: float = 2000.0
+    trade_size_usd: float = 40.0
+    max_market_exposure_usd: float = 180.0
+    max_total_open_usd: float = 1400.0
+    min_cash_reserve_usd: float = 600.0
+    max_open_positions_per_whale: int = DEFAULT_MAX_OPEN_POSITIONS_PER_WHALE
+
+    # Whale signal filters
+    min_whale_trade_usd: float = 200.0
+    min_whale_price: float = 0.10
+    max_whale_price: float = 0.88
+    max_days_to_resolution: float = DEFAULT_MAX_DAYS_TO_RESOLUTION
+
+    # Execution simulation
+    reaction_delay_sec: float = 8.0
+    max_slippage_pct: float = 4.0
+    max_slippage_abs: float = 0.03
+    fee_rate: float = 0.0125
+
+    # Loop intervals
+    poll_interval_sec: float = 18.0
+    wallet_poll_delay_sec: float = 0.4
+    resolution_check_interval_sec: float = 180.0
+    kill_switch_check_interval_sec: float = 60.0
+    max_catchup_sec: int = 120
+
+    # Risk kill-switch
+    daily_loss_limit_pct: float = 5.0
+    max_drawdown_pct: float = 15.0
+    max_consecutive_api_errors: int = 5
+
+    # Telegram & scheduling
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+    timezone: str = "Asia/Tomsk"
+    daily_report_hour: int = 22
+    daily_report_minute: int = 0
+
+    # Wallets configured in config.json / TRACKED_WALLETS env
+    tracked_wallets: list[WalletConfig] = field(default_factory=list)
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return float(raw.strip())
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return int(raw.strip())
+
+
+def _parse_wallets_json(raw_wallets: Any) -> list[WalletConfig]:
+    result: list[WalletConfig] = []
+    if not isinstance(raw_wallets, list):
+        return result
+    for item in raw_wallets:
+        if isinstance(item, str):
+            addr = item.strip().lower()
+            if addr.startswith("0x") and len(addr) == 42:
+                result.append(WalletConfig(address=addr, label=addr[:10]))
+        elif isinstance(item, dict):
+            addr = str(item.get("address", "")).strip().lower()
+            if addr.startswith("0x") and len(addr) == 42:
+                label = str(item.get("label", "")).strip() or addr[:10]
+                is_active = bool(item.get("is_active", True))
+                category = str(item.get("category", "")).strip()
+                result.append(
+                    WalletConfig(address=addr, label=label, is_active=is_active, category=category)
+                )
+    return result
+
+
+def _parse_wallets_env(raw: str) -> list[WalletConfig]:
+    result: list[WalletConfig] = []
+    for chunk in raw.split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if ":" in chunk:
+            addr_part, label_part = chunk.split(":", 1)
+            addr = addr_part.strip().lower()
+            label = label_part.strip() or addr[:10]
+        else:
+            addr = chunk.lower()
+            label = addr[:10]
+        if addr.startswith("0x") and len(addr) == 42:
+            result.append(WalletConfig(address=addr, label=label, is_active=True))
+    return result
+
+
+def load_config(config_path: str | None = None) -> BotConfig:
+    load_dotenv(override=False)
+
+    resolved_path = Path(config_path or os.getenv("CONFIG_PATH", "config.json"))
+    raw_cfg: dict[str, Any] = {}
+    if resolved_path.exists():
+        with resolved_path.open("r", encoding="utf-8") as fh:
+            raw_cfg = json.load(fh)
+
+    wallets = _parse_wallets_json(raw_cfg.get("tracked_wallets", []))
+    env_wallets = os.getenv("TRACKED_WALLETS", "").strip()
+    if env_wallets:
+        wallets = _parse_wallets_env(env_wallets)
+
+    return BotConfig(
+        bot_id=os.getenv("BOT_ID", str(raw_cfg.get("bot_id", "poly_copy"))).strip(),
+        db_path=os.getenv("DB_PATH", str(raw_cfg.get("db_path", "data/sim_bots.db"))).strip(),
+        sibling_sport_db_path=os.getenv(
+            "SIBLING_SPORT_DB_PATH",
+            str(raw_cfg.get("sibling_sport_db_path", "/sibling_sport_data/sim_sport.db")),
+        ).strip(),
+        log_level=os.getenv("LOG_LEVEL", str(raw_cfg.get("log_level", "INFO"))).strip().upper(),
+        initial_balance_usd=_env_float(
+            "INITIAL_BALANCE_USD", float(raw_cfg.get("initial_balance_usd", 2000.0))
+        ),
+        trade_size_usd=_env_float(
+            "TRADE_SIZE_USD", float(raw_cfg.get("trade_size_usd", 40.0))
+        ),
+        max_market_exposure_usd=_env_float(
+            "MAX_MARKET_EXPOSURE_USD", float(raw_cfg.get("max_market_exposure_usd", 180.0))
+        ),
+        max_total_open_usd=_env_float(
+            "MAX_TOTAL_OPEN_USD", float(raw_cfg.get("max_total_open_usd", 1400.0))
+        ),
+        min_cash_reserve_usd=_env_float(
+            "MIN_CASH_RESERVE_USD", float(raw_cfg.get("min_cash_reserve_usd", 600.0))
+        ),
+        max_open_positions_per_whale=_env_int(
+            "MAX_OPEN_POSITIONS_PER_WHALE",
+            int(raw_cfg.get("max_open_positions_per_whale", DEFAULT_MAX_OPEN_POSITIONS_PER_WHALE)),
+        ),
+        min_whale_trade_usd=_env_float(
+            "MIN_WHALE_TRADE_USD", float(raw_cfg.get("min_whale_trade_usd", 200.0))
+        ),
+        min_whale_price=_env_float(
+            "MIN_WHALE_PRICE", float(raw_cfg.get("min_whale_price", 0.10))
+        ),
+        max_whale_price=_env_float(
+            "MAX_WHALE_PRICE", float(raw_cfg.get("max_whale_price", 0.88))
+        ),
+        max_days_to_resolution=_env_float(
+            "MAX_DAYS_TO_RESOLUTION",
+            float(raw_cfg.get("max_days_to_resolution", DEFAULT_MAX_DAYS_TO_RESOLUTION)),
+        ),
+        reaction_delay_sec=_env_float(
+            "REACTION_DELAY_SEC", float(raw_cfg.get("reaction_delay_sec", 8.0))
+        ),
+        max_slippage_pct=_env_float(
+            "MAX_SLIPPAGE_PCT", float(raw_cfg.get("max_slippage_pct", 4.0))
+        ),
+        max_slippage_abs=_env_float(
+            "MAX_SLIPPAGE_ABS", float(raw_cfg.get("max_slippage_abs", 0.03))
+        ),
+        fee_rate=_env_float(
+            "FEE_RATE", float(raw_cfg.get("fee_rate", 0.0125))
+        ),
+        poll_interval_sec=_env_float(
+            "POLL_INTERVAL_SEC", float(raw_cfg.get("poll_interval_sec", 18.0))
+        ),
+        wallet_poll_delay_sec=_env_float(
+            "WALLET_POLL_DELAY_SEC", float(raw_cfg.get("wallet_poll_delay_sec", 0.4))
+        ),
+        resolution_check_interval_sec=_env_float(
+            "RESOLUTION_CHECK_INTERVAL_SEC",
+            float(raw_cfg.get("resolution_check_interval_sec", 180.0)),
+        ),
+        kill_switch_check_interval_sec=_env_float(
+            "KILL_SWITCH_CHECK_INTERVAL_SEC",
+            float(raw_cfg.get("kill_switch_check_interval_sec", 60.0)),
+        ),
+        max_catchup_sec=_env_int(
+            "MAX_CATCHUP_SEC", int(raw_cfg.get("max_catchup_sec", 120))
+        ),
+        daily_loss_limit_pct=_env_float(
+            "DAILY_LOSS_LIMIT_PCT", float(raw_cfg.get("daily_loss_limit_pct", 5.0))
+        ),
+        max_drawdown_pct=_env_float(
+            "MAX_DRAWDOWN_PCT", float(raw_cfg.get("max_drawdown_pct", 15.0))
+        ),
+        max_consecutive_api_errors=_env_int(
+            "MAX_CONSECUTIVE_API_ERRORS", int(raw_cfg.get("max_consecutive_api_errors", 5))
+        ),
+        telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
+        telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", "").strip(),
+        timezone=os.getenv("TIMEZONE", str(raw_cfg.get("timezone", "Asia/Tomsk"))).strip(),
+        daily_report_hour=_env_int(
+            "DAILY_REPORT_HOUR", int(raw_cfg.get("daily_report_hour", 22))
+        ),
+        daily_report_minute=_env_int(
+            "DAILY_REPORT_MINUTE", int(raw_cfg.get("daily_report_minute", 0))
+        ),
+        tracked_wallets=wallets,
+    )

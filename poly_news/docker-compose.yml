@@ -1,0 +1,19 @@
+services:
+  poly_news:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: sim_poly_news
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+      - ./secrets:/app/secrets:ro
+      - ./config.json:/app/config.json:ro
+      - ./feeds.json:/app/feeds.json:ro
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"

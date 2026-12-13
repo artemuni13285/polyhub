@@ -1,0 +1,643 @@
+export interface WinPotential {
+  payout_usd: number;
+  net_profit_usd: number;
+  roi_pct: number;
+}
+
+export interface AllocationSegment {
+  id: string;
+  label: string;
+  color: string;
+  amount_usd: number;
+  cash_usd: number;
+  equity_usd: number;
+  pct_of_portfolio: number;
+}
+
+export interface VertexAIToday {
+  day_key: string;
+  calls: number;
+  quota_pct: number;
+  tokens_in: number;
+  tokens_out: number;
+  cost_usd: number;
+  articles_scanned: number;
+}
+
+export interface VertexAIAllTime {
+  signals_total: number;
+  skeptic_checks: number;
+  tokens_in: number;
+  tokens_out: number;
+  cost_usd: number;
+  articles_seen_total: number;
+  active_cooldowns: number;
+  first_signal_at: string | null;
+  last_signal_at: string | null;
+}
+
+export interface VertexAISummary {
+  stage1_model: string;
+  stage2_model: string;
+  daily_limit: number;
+  today: VertexAIToday;
+  all_time: VertexAIAllTime;
+}
+
+export interface SummaryMetrics {
+  initial_balance_usd: number;
+  realized_equity_usd: number;
+  mtm_equity_usd: number;
+  cash_usd: number;
+  open_cost_usd: number;
+  open_mtm_value_usd: number;
+  utilization_pct: number;
+  open_positions_count: number;
+  realized_pnl_usd: number;
+  realized_pnl_pct: number;
+  unrealized_pnl_usd: number;
+  unrealized_pnl_pct: number;
+  win_potential: WinPotential;
+  active_bots: number;
+  total_bots: number;
+  allocation: AllocationSegment[];
+  vertex_ai: VertexAISummary | null;
+}
+
+export interface ContainerInfo {
+  name: string;
+  image: string;
+  status: string;
+  running: boolean;
+  running_for: string;
+  cpu_pct: number;
+  mem_usage: string;
+  mem_used_mb: number;
+  mem_pct: number;
+  net_io: string;
+}
+
+export interface BotState {
+  initial_balance_usd: number;
+  cash_usd: number;
+  peak_equity_usd: number;
+  daily_start_equity_usd: number;
+  daily_realized_pnl_usd?: number;
+  is_active: boolean;
+  pause_reason: string | null;
+  updated_at: string | null;
+  daily_reset_date?: string | null;
+}
+
+export interface BotMetrics {
+  initial_balance_usd: number;
+  cash_usd: number;
+  open_positions_count: number;
+  open_cost_usd: number;
+  open_mtm_value_usd: number;
+  realized_equity_usd: number;
+  mtm_equity_usd: number;
+  realized_pnl_usd: number;
+  realized_pnl_pct: number;
+  unrealized_pnl_usd: number;
+  unrealized_pnl_pct: number;
+  win_potential: WinPotential;
+}
+
+export interface SparklinePoint {
+  label: string;
+  value: number;
+}
+
+export type SettlementPhase = 'in_progress' | 'awaiting_oracle' | 'unknown';
+export type OutcomeHint = 'likely_win' | 'likely_loss' | 'in_play';
+
+export interface SettlementInfo {
+  phase: SettlementPhase;
+  source: 'weather_station_tz' | 'db_end_date' | 'gamma_api' | 'unknown' | string;
+  market_end_utc: string | null;
+  resolve_start_utc: string | null;
+  resolve_end_utc: string | null;
+  market_end_tomsk: string | null;
+  resolve_start_tomsk: string | null;
+  resolve_end_tomsk: string | null;
+  local_timezone: string | null;
+  local_end_str: string | null;
+  seconds_to_market_end: number | null;
+  seconds_to_resolve_start: number | null;
+  is_within_24h: boolean;
+}
+
+export interface NextSettlementSummary {
+  position_id: number;
+  label: string;
+  market_label: string;
+  outcome: string;
+  phase: SettlementPhase;
+  market_end_utc: string | null;
+  resolve_start_utc: string | null;
+  resolve_end_utc: string | null;
+  market_end_tomsk: string | null;
+  resolve_start_tomsk: string | null;
+  resolve_end_tomsk: string | null;
+  local_timezone: string | null;
+  seconds_to_market_end: number | null;
+}
+
+export interface PositionItem {
+  id: number;
+  bot_id: string;
+  bot_name: string;
+  bot_color: string;
+  condition_id?: string;
+  event_slug?: string;
+  market_label: string;
+  market_question?: string;
+  question?: string;
+  city?: string;
+  station_icao?: string;
+  target_date?: string;
+  horizon_days?: number;
+  horizon_tag?: string;
+  bucket_label?: string;
+  asset?: string;
+  market_type?: string;
+  strike_low?: number;
+  strike_high?: number | null;
+  strike_label?: string;
+  end_date?: string;
+  spot_at_entry?: number;
+  current_spot?: number;
+  forward_at_entry?: number;
+  iv_at_entry?: number;
+  sport?: string;
+  league?: string;
+  match_title?: string;
+  home_team?: string;
+  away_team?: string;
+  start_time_utc?: string;
+  sharp_book?: string;
+  sharp_decimal_odds?: number;
+  overround?: number;
+  fair_prob?: number;
+  entry_cost_usd?: number;
+  payout_usd?: number | null;
+  realized_pnl_usd?: number | null;
+  roi_pct?: number | null;
+  close_status?: 'win' | 'loss' | 'sold_profit' | 'sold_loss' | 'manual' | 'closed' | string;
+  outcome: string;
+  side?: string;
+  token_id: string;
+  shares: number;
+  entry_vwap: number;
+  effective_price?: number;
+  model_prob?: number;
+  adjusted_prob?: number;
+  edge_at_entry?: number;
+  cost_usd: number;
+  fee_usd?: number;
+  mtm_price?: number;
+  mtm_source?: 'clob_mid' | 'entry_fallback';
+  mtm_value_usd?: number;
+  unrealized_pnl_usd?: number;
+  unrealized_pnl_pct?: number;
+  source_wallet?: string;
+  source_wallet_label?: string;
+  news_title?: string;
+  news_url?: string;
+  news_source?: string;
+  event_type?: string;
+  status: string;
+  exit_price?: number | null;
+  pnl_usd?: number | null;
+  opened_at: string | null;
+  closed_at: string | null;
+  win_potential: WinPotential;
+  settlement?: SettlementInfo;
+  outcome_hint?: OutcomeHint;
+  expected_pnl_usd?: number;
+  expected_payout_usd?: number;
+}
+
+export interface WalletStat {
+  address: string;
+  label: string;
+  is_active: boolean;
+  last_processed_ts: number;
+  buys: number;
+  sells: number;
+  resolves: number;
+  skip_slippage: number;
+  skip_filter: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  realized_pnl_usd: number;
+  unrealized_pnl_usd: number;
+  total_pnl_usd: number;
+  open_positions_count: number;
+  open_cost_usd: number;
+  avg_buy_slippage_pct: number | null;
+  avg_skip_slippage_pct: number | null;
+}
+
+export interface StationBiasEntry {
+  icao: string;
+  city: string;
+  unit: string;
+  bias: number;
+  rmse: number;
+  raw_rmse: number;
+  improvement: number;
+  samples: number;
+  calibrated: boolean;
+  source: string;
+  updated_at: string | null;
+}
+
+export interface StationBiasPayload {
+  updated_at: string | null;
+  lookback_days: number;
+  calibrated_count: number;
+  total_count: number;
+  stations: StationBiasEntry[];
+}
+
+export interface SkipSummaryItem {
+  action: string;
+  count: number;
+  pct: number;
+}
+
+export interface RssFeedItem {
+  id: string;
+  name: string;
+  category: string;
+  tier: number;
+  enabled: boolean;
+  url: string;
+  articles_count: number;
+  last_seen: string | null;
+}
+
+export interface NewsSignalItem {
+  id: number;
+  bot_id: string;
+  timestamp: string;
+  action: string;
+  condition_id: string;
+  question: string;
+  side: string | null;
+  event_type: string | null;
+  news_source: string | null;
+  news_title: string | null;
+  news_url: string | null;
+  stage1_prob: number | null;
+  stage1_confidence: number | null;
+  adjusted_prob: number | null;
+  market_vwap: number | null;
+  effective_price: number | null;
+  net_edge: number | null;
+  size_usd: number | null;
+  shares: number | null;
+  fee_usd: number | null;
+  pnl_usd: number | null;
+  summary_ru: string | null;
+  rule_check: string | null;
+  skeptic_note_ru: string | null;
+  risk_flags: string[];
+  grounding_urls: string[];
+  model_name: string | null;
+  tokens_in: number;
+  tokens_out: number;
+  est_cost_usd: number;
+  latency_ms: number;
+  note: string | null;
+}
+
+export interface CryptoAssetExposure {
+  asset: string;
+  open_count: number;
+  cost_usd: number;
+  cap_usd: number;
+  utilization_pct: number;
+  deribit_spot: number | null;
+  binance_spot: number | null;
+  divergence_pct: number | null;
+  atm_iv_7d: number | null;
+  options_count: number;
+  feed_ok: boolean | null;
+}
+
+export interface ArchivedBotSummary {
+  id: string;
+  name: string;
+  subtitle: string;
+  strategy_type: string;
+  module_type: string;
+  icon: string;
+  accent_color: string;
+  db_path: string;
+  db_size_bytes: number;
+  container_name: string;
+  container: Partial<ContainerInfo>;
+  archived: boolean;
+  is_active: boolean;
+  pause_reason: string | null;
+}
+
+export interface BotData {
+  id: string;
+  name: string;
+  subtitle: string;
+  strategy_type: string;
+  module_type: 'poly_copy' | 'poly_weather' | 'poly_crypto' | 'poly_sport' | 'poly_news' | string;
+  icon: string;
+  accent_color: string;
+  db_path: string;
+  db_size_bytes: number;
+  container_name: string;
+  container: Partial<ContainerInfo>;
+  error?: string;
+  state: BotState;
+  metrics: BotMetrics;
+  total_fees_usd?: number;
+  sparkline: SparklinePoint[];
+  next_settlement?: NextSettlementSummary | null;
+  action_counts: Record<string, number>;
+  daily_stats: DailyActivityPoint[];
+  open_positions: PositionItem[];
+  closed_positions: PositionItem[];
+  details: Record<string, any>;
+}
+
+export interface UnifiedEvent {
+  id: string;
+  bot_id: string;
+  bot_name: string;
+  bot_color: string;
+  timestamp: string;
+  action: string;
+  title: string;
+  subtitle: string;
+  side: string;
+  price: number | null;
+  size_usd: number | null;
+  pnl_usd: number | null;
+  note: string;
+  url?: string;
+}
+
+export interface PnlSeriesPoint {
+  date: string;
+  realized_pnl_usd: number;
+  mtm_pnl_usd: number;
+  portfolio_mtm_usd: number;
+  daily_realized_pnl_usd: number;
+  buys: number;
+  closes: number;
+  skips: number;
+  buy_volume_usd: number;
+}
+
+export interface DailyActivityPoint {
+  date: string;
+  buys: number;
+  closes: number;
+  skips: number;
+  realized_pnl_usd: number;
+  buy_volume_usd: number;
+  by_bot_buys?: Record<string, number>;
+}
+
+export interface GeoblockInfo {
+  blocked: boolean | null;
+  ip: string;
+  country: string;
+  region: string;
+  cached?: boolean;
+  checked_at?: string;
+  error?: string;
+}
+
+export interface SystemMetrics {
+  hostname: string;
+  collected_at: string;
+  cpu: {
+    cores: number;
+    percent: number;
+    load_avg: number[];
+  };
+  ram: {
+    total_mb: number;
+    used_mb: number;
+    available_mb: number;
+    percent: number;
+  };
+  swap: {
+    total_mb: number;
+    used_mb: number;
+    percent: number;
+  };
+  disk: {
+    total_gb: number;
+    used_gb: number;
+    free_gb: number;
+    percent: number;
+  };
+  uptime_seconds: number;
+  geoblock: GeoblockInfo;
+  containers: ContainerInfo[];
+}
+
+export interface SshMeta {
+  host: string;
+  status: 'connected' | 'connecting' | 'error' | string;
+  last_success_at: string | null;
+  last_attempt_at: string | null;
+  last_latency_ms: number | null;
+  last_error: string | null;
+  cache_age_seconds: number | null;
+  refresh_interval_seconds: number;
+  next_refresh_in_seconds: number;
+}
+
+export interface DashboardSnapshot {
+  schema_version: string;
+  collected_at: string;
+  collect_duration_ms?: number;
+  clob_midpoints_fetched?: number;
+  clob_tokens_total?: number;
+  errors: Array<{ bot_id: string; error: string }>;
+  summary: SummaryMetrics;
+  analytics: {
+    pnl_series: PnlSeriesPoint[];
+    daily_activity: DailyActivityPoint[];
+  };
+  bots: BotData[];
+  archived_bots?: ArchivedBotSummary[];
+  open_positions: PositionItem[];
+  events: UnifiedEvent[];
+  system: SystemMetrics;
+  ssh: SshMeta;
+}
+
+export interface RegistryOnboardingInfo {
+  registry_path: string;
+  ssh_host: string;
+  collector_remote_path: string;
+  refresh_interval_seconds: number;
+  bots: Array<Record<string, any>>;
+  supported_module_types: Array<{ type: string; description: string }>;
+  template: Record<string, any>;
+  steps: string[];
+}
+
+export interface AuthUser {
+  id: number;
+  first_name: string;
+  last_name: string;
+  email: string;
+  plan_name: string;
+  language: 'ru' | 'en' | 'fr' | 'vi' | string;
+  timezone: string;
+  two_factor_enabled: boolean;
+  is_demo: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AuthSessionItem {
+  id: number;
+  device_label: string;
+  ip_address: string;
+  created_at: string;
+  last_seen_at: string;
+  is_current: boolean;
+}
+
+export interface WalletOnchainInfo {
+  ok: boolean;
+  rpc_url: string | null;
+  chain_id: number;
+  checked_at: string;
+  cached: boolean;
+  pol_balance: number;
+  usdc_e_balance: number;
+  usdc_native_balance: number;
+  native_usdc_warning: boolean;
+  gas_ok: boolean;
+  usdc_e_recommended_ok: boolean;
+  allowance_ctf_usd: number;
+  allowance_negrisk_usd: number;
+  allowance_ctf_ok: boolean;
+  allowance_negrisk_ok: boolean;
+  allowances_ok: boolean;
+  error: string | null;
+}
+
+export interface WalletProxyInfo {
+  configured: boolean;
+  proxy_masked: string;
+  geoblock_status: 'ALLOWED' | 'BLOCKED' | 'ERROR' | null;
+  ip: string;
+  country: string;
+  region: string;
+  checked_at: string | null;
+}
+
+export interface WalletLimitsInfo {
+  max_trade_usd: number;
+  daily_stop_loss_usd: number;
+  max_utilization_pct: number;
+  allowed_strategies: string[];
+}
+
+export interface WalletReadinessInfo {
+  completed_count: number;
+  total_count: number;
+  progress_pct: number;
+  can_enable_live: boolean;
+  missing_for_live: string[];
+  steps: {
+    wallet_connected: boolean;
+    balances_ready: boolean;
+    allowances_ready: boolean;
+    proxy_ready: boolean;
+    limits_ready: boolean;
+  };
+}
+
+export interface WalletStatusData {
+  wallet_address: string | null;
+  connection_mode: 'metamask' | 'watch_only' | 'bot_subwallet';
+  trading_mode: 'paper' | 'micro_live' | 'live';
+  onchain: WalletOnchainInfo | null;
+  proxy: WalletProxyInfo;
+  limits: WalletLimitsInfo;
+  credentials: {
+    configured: boolean;
+    api_key_preview: string;
+  };
+  readiness: WalletReadinessInfo;
+  contracts: {
+    chain_id: number;
+    chain_id_hex: string;
+    usdc_e: string;
+    usdc_native: string;
+    ctf_exchange: string;
+    neg_risk_exchange: string;
+    min_recommended_usdc_e: number;
+    min_recommended_pol: number;
+  };
+  updated_at: string;
+}
+
+export interface BotSettingField {
+  key: string;
+  value_type: 'float' | 'int';
+  min: number;
+  max: number;
+  step: number;
+  unit: 'USD' | '%' | 'days' | 'hours' | 'count';
+  risk_direction: 'higher_is_riskier' | 'lower_is_riskier' | 'neutral';
+  value: number | null;
+}
+
+export interface BotSettingsAuditEntry {
+  id: number;
+  user_label: string;
+  bot_id: string;
+  changes: Record<string, { old: number | null; new: number }>;
+  backup_path: string;
+  restarted: boolean;
+  created_at: string;
+}
+
+export interface BotSettingsPayload {
+  ok: boolean;
+  bot_id: string;
+  module_type: string;
+  container_name: string;
+  config_path: string;
+  initial_balance_usd: number;
+  cached?: boolean;
+  fields: BotSettingField[];
+  values: Record<string, number | null>;
+  changed?: Record<string, { old: number | null; new: number }>;
+  backup_path?: string;
+  restarted?: boolean;
+  restart_message?: string;
+  audit_log: BotSettingsAuditEntry[];
+  fetched_at?: string;
+  updated_at?: string;
+}
+
+export type ActiveRoute =
+  | { view: 'overview' }
+  | { view: 'bot'; botId: string; tab?: 'overview' | 'settings' }
+  | { view: 'events' }
+  | { view: 'wallet' }
+  | { view: 'pricing' }
+  | { view: 'account'; tab?: 'profile' | 'security' }
+  | { view: 'system' };

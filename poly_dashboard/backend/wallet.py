@@ -1,0 +1,863 @@
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import sqlite3
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+from urllib.parse import urlparse
+
+import httpx
+from cryptography.fernet import Fernet, InvalidToken
+
+from .auth import DEFAULT_USERS_DB_PATH
+from .registry import BASE_DIR
+
+logger = logging.getLogger("poly_dashboard.wallet")
+
+DEFAULT_VAULT_KEY_PATH = BASE_DIR / "data" / ".vault_key"
+
+# Polygon Mainnet (Chain ID 137 / 0x89) read-only contract addresses
+POLYGON_CHAIN_ID = 137
+POLYGON_CHAIN_ID_HEX = "0x89"
+USDC_E_CONTRACT = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
+USDC_NATIVE_CONTRACT = "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359"
+CTF_EXCHANGE_CONTRACT = "0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E"
+NEG_RISK_EXCHANGE_CONTRACT = "0xC5d563A36AE78145C45a50134d48A1215220f80a"
+
+POLYGON_RPC_URLS = (
+    "https://polygon-bor-rpc.publicnode.com",
+    "https://polygon-rpc.com",
+    "https://1rpc.io/matic",
+    "https://polygon.drpc.org",
+)
+
+GEOBLOCK_URL = "https://polymarket.com/api/geoblock"
+RPC_CACHE_TTL_SECONDS = 30.0
+MIN_RECOMMENDED_USDC_E = 200.0
+MIN_RECOMMENDED_POL_GAS = 0.5
+MIN_ALLOWANCE_USD = 100.0
+
+ETH_ADDRESS_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
+ALLOWED_CONNECTION_MODES = {"metamask", "watch_only", "bot_subwallet"}
+ALLOWED_TRADING_MODES = {"paper", "micro_live", "live"}
+ALLOWED_PROXY_SCHEMES = {"http", "https", "socks5", "socks5h"}
+DEFAULT_ALLOWED_STRATEGIES = ["poly_weather", "poly_copy", "poly_crypto", "poly_sport"]
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def validate_eth_address(raw: str) -> str:
+    cleaned = (raw or "").strip()
+    if not ETH_ADDRESS_RE.match(cleaned):
+        raise ValueError("invalid_wallet_address")
+    return "0x" + cleaned[2:].lower()
+
+
+def validate_proxy_url(raw: str) -> str:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return ""
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in ALLOWED_PROXY_SCHEMES:
+        raise ValueError("invalid_proxy_scheme")
+    if not parsed.hostname:
+        raise ValueError("invalid_proxy_host")
+    if parsed.port is not None and not (1 <= parsed.port <= 65535):
+        raise ValueError("invalid_proxy_port")
+    return cleaned
+
+
+def mask_proxy_url(raw: str | None) -> str:
+    """Masks user:password credentials in proxy URLs before returning to UI."""
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname or ""
+        port = f":{parsed.port}" if parsed.port else ""
+        if not scheme or not host:
+            return "***"
+        if parsed.username or parsed.password:
+            return f"{scheme}://***@{host}{port}"
+        return f"{scheme}://{host}{port}"
+    except Exception:
+        return "***"
+
+
+def mask_api_key(raw: str | None) -> str:
+    if not raw:
+        return ""
+    s = raw.strip()
+    if len(s) <= 8:
+        return "••••"
+    return f"{s[:4]}…{s[-4:]}"
+
+
+def _pad_address_word(address: str) -> str:
+    return address.lower().removeprefix("0x").rjust(64, "0")
+
+
+def _encode_balance_of(owner: str) -> str:
+    # balanceOf(address) selector: 0x70a08231
+    return "0x70a08231" + _pad_address_word(owner)
+
+
+def _encode_allowance(owner: str, spender: str) -> str:
+    # allowance(address,address) selector: 0xdd62ed3e
+    return "0xdd62ed3e" + _pad_address_word(owner) + _pad_address_word(spender)
+
+
+def _hex_to_int(val: Any) -> int:
+    if not isinstance(val, str) or not val.startswith("0x"):
+        return 0
+    raw = val[2:].strip()
+    if not raw:
+        return 0
+    try:
+        return int(raw, 16)
+    except ValueError:
+        return 0
+
+
+class SecretVault:
+    """Fernet symmetric encryption backed by a local .vault_key file inside poly_dashboard/data/."""
+
+    def __init__(self, key_path: Path | str = DEFAULT_VAULT_KEY_PATH) -> None:
+        self.key_path = Path(key_path)
+        self.key_path.parent.mkdir(parents=True, exist_ok=True)
+        self._fernet = Fernet(self._load_or_create_key())
+
+    def _load_or_create_key(self) -> bytes:
+        if self.key_path.exists():
+            raw = self.key_path.read_bytes().strip()
+            if raw:
+                return raw
+        key = Fernet.generate_key()
+        self.key_path.write_bytes(key)
+        try:
+            os.chmod(self.key_path, 0o600)
+        except OSError:
+            pass
+        return key
+
+    def encrypt(self, plaintext: str | None) -> str | None:
+        if plaintext is None:
+            return None
+        s = plaintext.strip()
+        if not s:
+            return None
+        return self._fernet.encrypt(s.encode("utf-8")).decode("ascii")
+
+    def decrypt(self, ciphertext: str | None) -> str:
+        if not ciphertext:
+            return ""
+        try:
+            return self._fernet.decrypt(ciphertext.encode("ascii")).decode("utf-8")
+        except (InvalidToken, ValueError):
+            return ""
+
+
+class PolygonRpcReader:
+    """Read-only Polygon JSON-RPC reader with fallback endpoints and 30s per-address cache."""
+
+    def __init__(
+        self,
+        rpc_urls: tuple[str, ...] = POLYGON_RPC_URLS,
+        cache_ttl: float = RPC_CACHE_TTL_SECONDS,
+        rpc_transport: Callable[[str, list[dict[str, Any]]], Awaitable[list[dict[str, Any]]]] | None = None,
+    ) -> None:
+        self.rpc_urls = rpc_urls
+        self.cache_ttl = cache_ttl
+        self._rpc_transport = rpc_transport
+        self._cache: dict[str, tuple[float, dict[str, Any]]] = {}
+
+    async def _post_batch(self, url: str, batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if self._rpc_transport is not None:
+            return await self._rpc_transport(url, batch)
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.post(
+                url,
+                json=batch,
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            if not isinstance(data, list):
+                raise ValueError("Unexpected JSON-RPC batch response")
+            return data
+
+    async def read_wallet_onchain(self, address: str, force_refresh: bool = False) -> dict[str, Any]:
+        norm = validate_eth_address(address)
+        now = time.time()
+        cached = self._cache.get(norm)
+        if not force_refresh and cached is not None and (now - cached[0]) < self.cache_ttl:
+            return {**cached[1], "cached": True}
+
+        batch = [
+            {"jsonrpc": "2.0", "id": 1, "method": "eth_getBalance", "params": [norm, "latest"]},
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "eth_call",
+                "params": [{"to": USDC_E_CONTRACT, "data": _encode_balance_of(norm)}, "latest"],
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "eth_call",
+                "params": [{"to": USDC_NATIVE_CONTRACT, "data": _encode_balance_of(norm)}, "latest"],
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "eth_call",
+                "params": [
+                    {"to": USDC_E_CONTRACT, "data": _encode_allowance(norm, CTF_EXCHANGE_CONTRACT)},
+                    "latest",
+                ],
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "eth_call",
+                "params": [
+                    {"to": USDC_E_CONTRACT, "data": _encode_allowance(norm, NEG_RISK_EXCHANGE_CONTRACT)},
+                    "latest",
+                ],
+            },
+        ]
+
+        last_err: str | None = None
+        for rpc_url in self.rpc_urls:
+            try:
+                rows = await self._post_batch(rpc_url, batch)
+                by_id = {int(item.get("id", -1)): item for item in rows if isinstance(item, dict)}
+                if not all(k in by_id for k in (1, 2, 3, 4, 5)):
+                    raise ValueError("Incomplete JSON-RPC batch response")
+                if any("error" in by_id[k] for k in (1, 2, 3, 4, 5)):
+                    first_err = next(by_id[k]["error"] for k in (1, 2, 3, 4, 5) if "error" in by_id[k])
+                    raise ValueError(f"RPC error: {first_err}")
+
+                pol_wei = _hex_to_int(by_id[1].get("result"))
+                usdc_e_raw = _hex_to_int(by_id[2].get("result"))
+                usdc_native_raw = _hex_to_int(by_id[3].get("result"))
+                allow_ctf_raw = _hex_to_int(by_id[4].get("result"))
+                allow_negrisk_raw = _hex_to_int(by_id[5].get("result"))
+
+                pol_balance = round(pol_wei / 1e18, 4)
+                usdc_e_balance = round(usdc_e_raw / 1e6, 2)
+                usdc_native_balance = round(usdc_native_raw / 1e6, 2)
+                allowance_ctf_usd = round(min(allow_ctf_raw / 1e6, 1e12), 2)
+                allowance_negrisk_usd = round(min(allow_negrisk_raw / 1e6, 1e12), 2)
+                allowance_ctf_ok = allowance_ctf_usd >= MIN_ALLOWANCE_USD
+                allowance_negrisk_ok = allowance_negrisk_usd >= MIN_ALLOWANCE_USD
+
+                payload = {
+                    "ok": True,
+                    "rpc_url": rpc_url,
+                    "chain_id": POLYGON_CHAIN_ID,
+                    "checked_at": utc_now_iso(),
+                    "cached": False,
+                    "pol_balance": pol_balance,
+                    "usdc_e_balance": usdc_e_balance,
+                    "usdc_native_balance": usdc_native_balance,
+                    "native_usdc_warning": usdc_native_balance >= 0.5,
+                    "gas_ok": pol_balance >= MIN_RECOMMENDED_POL_GAS,
+                    "usdc_e_recommended_ok": usdc_e_balance >= MIN_RECOMMENDED_USDC_E,
+                    "allowance_ctf_usd": allowance_ctf_usd,
+                    "allowance_negrisk_usd": allowance_negrisk_usd,
+                    "allowance_ctf_ok": allowance_ctf_ok,
+                    "allowance_negrisk_ok": allowance_negrisk_ok,
+                    "allowances_ok": allowance_ctf_ok and allowance_negrisk_ok,
+                    "error": None,
+                }
+                self._cache[norm] = (now, payload)
+                return payload
+            except Exception as exc:
+                last_err = str(exc)
+                logger.warning("Polygon RPC %s failed for %s: %s", rpc_url, norm, exc)
+                continue
+
+        return {
+            "ok": False,
+            "rpc_url": None,
+            "chain_id": POLYGON_CHAIN_ID,
+            "checked_at": utc_now_iso(),
+            "cached": False,
+            "pol_balance": 0.0,
+            "usdc_e_balance": 0.0,
+            "usdc_native_balance": 0.0,
+            "native_usdc_warning": False,
+            "gas_ok": False,
+            "usdc_e_recommended_ok": False,
+            "allowance_ctf_usd": 0.0,
+            "allowance_negrisk_usd": 0.0,
+            "allowance_ctf_ok": False,
+            "allowance_negrisk_ok": False,
+            "allowances_ok": False,
+            "error": last_err or "Polygon RPC unreachable",
+        }
+
+
+async def check_polymarket_geoblock(
+    proxy_url: str | None = None,
+    *,
+    geoblock_fetcher: Callable[[str | None], Awaitable[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Queries https://polymarket.com/api/geoblock directly or through an HTTP/SOCKS5 proxy."""
+    checked_at = utc_now_iso()
+    try:
+        if geoblock_fetcher is not None:
+            data = await geoblock_fetcher(proxy_url)
+        else:
+            client_kwargs: dict[str, Any] = {"timeout": 10.0, "follow_redirects": True}
+            if proxy_url:
+                client_kwargs["proxy"] = proxy_url
+            async with httpx.AsyncClient(**client_kwargs) as client:
+                resp = await client.get(
+                    GEOBLOCK_URL,
+                    headers={"Accept": "application/json", "User-Agent": "PolyHub/1.0"},
+                )
+                resp.raise_for_status()
+                data = resp.json()
+
+        blocked = bool(data.get("blocked", True))
+        return {
+            "ok": True,
+            "status": "BLOCKED" if blocked else "ALLOWED",
+            "blocked": blocked,
+            "ip": str(data.get("ip") or ""),
+            "country": str(data.get("country") or ""),
+            "region": str(data.get("region") or ""),
+            "proxy_masked": mask_proxy_url(proxy_url),
+            "checked_at": checked_at,
+            "error": None,
+        }
+    except Exception as exc:
+        err_msg = str(exc)
+        if proxy_url:
+            err_msg = err_msg.replace(proxy_url, mask_proxy_url(proxy_url))
+        return {
+            "ok": False,
+            "status": "ERROR",
+            "blocked": True,
+            "ip": "",
+            "country": "",
+            "region": "",
+            "proxy_masked": mask_proxy_url(proxy_url),
+            "checked_at": checked_at,
+            "error": err_msg[:240],
+        }
+
+
+class WalletStore:
+    """Encrypted SQLite store for user Polygon wallet config, proxy, CLOB creds, and risk limits."""
+
+    def __init__(
+        self,
+        db_path: Path | str = DEFAULT_USERS_DB_PATH,
+        vault: SecretVault | None = None,
+        rpc_reader: PolygonRpcReader | None = None,
+        geoblock_fetcher: Callable[[str | None], Awaitable[dict[str, Any]]] | None = None,
+        server_geoblock_checker: Callable[[str | None], Awaitable[dict[str, Any]]] | None = None,
+    ) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.vault = vault or SecretVault(self.db_path.parent / ".vault_key")
+        self.rpc_reader = rpc_reader or PolygonRpcReader()
+        self._geoblock_fetcher = geoblock_fetcher
+        self._server_geoblock_checker = server_geoblock_checker
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        return conn
+
+    def _init_db(self) -> None:
+        conn = self._connect()
+        try:
+            conn.executescript(
+                """
+                PRAGMA journal_mode = WAL;
+                CREATE TABLE IF NOT EXISTS wallet_configs (
+                    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                    wallet_address TEXT,
+                    connection_mode TEXT NOT NULL DEFAULT 'watch_only',
+                    trading_mode TEXT NOT NULL DEFAULT 'paper',
+                    max_trade_usd REAL NOT NULL DEFAULT 15.0,
+                    daily_stop_loss_usd REAL NOT NULL DEFAULT 50.0,
+                    max_utilization_pct REAL NOT NULL DEFAULT 50.0,
+                    allowed_strategies_json TEXT NOT NULL DEFAULT '["poly_weather","poly_copy","poly_crypto"]',
+                    proxy_url_enc TEXT,
+                    last_geoblock_status TEXT,
+                    last_geoblock_ip TEXT,
+                    last_geoblock_country TEXT,
+                    last_geoblock_region TEXT,
+                    last_geoblock_checked_at TEXT,
+                    clob_api_key_enc TEXT,
+                    clob_api_secret_enc TEXT,
+                    clob_api_passphrase_enc TEXT,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _ensure_row(self, conn: sqlite3.Connection, user_id: int) -> sqlite3.Row:
+        row = conn.execute("SELECT * FROM wallet_configs WHERE user_id = ?", (user_id,)).fetchone()
+        if row is None:
+            now = utc_now_iso()
+            conn.execute(
+                """
+                INSERT INTO wallet_configs (user_id, updated_at) VALUES (?, ?)
+                """,
+                (user_id, now),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM wallet_configs WHERE user_id = ?", (user_id,)).fetchone()
+        assert row is not None
+        return row
+
+    def _parse_strategies(self, raw_json: str | None) -> list[str]:
+        try:
+            parsed = json.loads(raw_json or "[]")
+            if isinstance(parsed, list):
+                return [str(x) for x in parsed if isinstance(x, str) and x.strip()]
+        except Exception:
+            pass
+        return list(DEFAULT_ALLOWED_STRATEGIES)
+
+    def _build_readiness(
+        self,
+        row: sqlite3.Row,
+        onchain: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        wallet_connected = bool(row["wallet_address"])
+        usdc_e = float((onchain or {}).get("usdc_e_balance") or 0.0)
+        pol = float((onchain or {}).get("pol_balance") or 0.0)
+        balances_ready = bool(
+            wallet_connected
+            and (onchain or {}).get("ok")
+            and usdc_e >= MIN_RECOMMENDED_USDC_E
+            and pol >= MIN_RECOMMENDED_POL_GAS
+        )
+        allowances_ready = bool(wallet_connected and (onchain or {}).get("allowances_ok"))
+        proxy_ready = str(row["last_geoblock_status"] or "").upper() == "ALLOWED"
+        strategies = self._parse_strategies(row["allowed_strategies_json"])
+        limits_ready = bool(
+            float(row["max_trade_usd"]) > 0
+            and float(row["daily_stop_loss_usd"]) > 0
+            and float(row["max_utilization_pct"]) > 0
+            and len(strategies) > 0
+        )
+
+        steps = [
+            {"id": "wallet_connected", "done": wallet_connected},
+            {"id": "balances_ready", "done": balances_ready},
+            {"id": "allowances_ready", "done": allowances_ready},
+            {"id": "proxy_ready", "done": proxy_ready},
+            {"id": "limits_ready", "done": limits_ready},
+        ]
+        completed = sum(1 for s in steps if s["done"])
+        can_enable_live = wallet_connected and balances_ready and allowances_ready and proxy_ready
+
+        missing = [s["id"] for s in steps[:4] if not s["done"]]
+        return {
+            "completed_count": completed,
+            "total_count": len(steps),
+            "progress_pct": round((completed / len(steps)) * 100),
+            "can_enable_live": can_enable_live,
+            "missing_for_live": missing,
+            "steps": {s["id"]: s["done"] for s in steps},
+        }
+
+    def _serialize(self, row: sqlite3.Row, onchain: dict[str, Any] | None) -> dict[str, Any]:
+        proxy_plain = self.vault.decrypt(row["proxy_url_enc"])
+        api_key_plain = self.vault.decrypt(row["clob_api_key_enc"])
+        has_secret = bool(self.vault.decrypt(row["clob_api_secret_enc"]))
+        has_passphrase = bool(self.vault.decrypt(row["clob_api_passphrase_enc"]))
+        has_clob_credentials = bool(api_key_plain and has_secret and has_passphrase)
+
+        readiness = self._build_readiness(row, onchain)
+
+        return {
+            "wallet_address": row["wallet_address"],
+            "connection_mode": str(row["connection_mode"] or "watch_only"),
+            "trading_mode": str(row["trading_mode"] or "paper"),
+            "onchain": onchain,
+            "proxy": {
+                "configured": bool(proxy_plain),
+                "proxy_masked": mask_proxy_url(proxy_plain),
+                "geoblock_status": row["last_geoblock_status"],
+                "ip": row["last_geoblock_ip"] or "",
+                "country": row["last_geoblock_country"] or "",
+                "region": row["last_geoblock_region"] or "",
+                "checked_at": row["last_geoblock_checked_at"],
+            },
+            "limits": {
+                "max_trade_usd": round(float(row["max_trade_usd"]), 2),
+                "daily_stop_loss_usd": round(float(row["daily_stop_loss_usd"]), 2),
+                "max_utilization_pct": round(float(row["max_utilization_pct"]), 1),
+                "allowed_strategies": self._parse_strategies(row["allowed_strategies_json"]),
+            },
+            "credentials": {
+                "configured": has_clob_credentials,
+                "api_key_preview": mask_api_key(api_key_plain) if has_clob_credentials else "",
+            },
+            "readiness": readiness,
+            "contracts": {
+                "chain_id": POLYGON_CHAIN_ID,
+                "chain_id_hex": POLYGON_CHAIN_ID_HEX,
+                "usdc_e": USDC_E_CONTRACT,
+                "usdc_native": USDC_NATIVE_CONTRACT,
+                "ctf_exchange": CTF_EXCHANGE_CONTRACT,
+                "neg_risk_exchange": NEG_RISK_EXCHANGE_CONTRACT,
+                "min_recommended_usdc_e": MIN_RECOMMENDED_USDC_E,
+                "min_recommended_pol": MIN_RECOMMENDED_POL_GAS,
+            },
+            "updated_at": str(row["updated_at"]),
+        }
+
+    async def get_status(self, user_id: int, force_refresh: bool = False) -> dict[str, Any]:
+        conn = self._connect()
+        try:
+            row = self._ensure_row(conn, user_id)
+            addr = row["wallet_address"]
+        finally:
+            conn.close()
+
+        onchain: dict[str, Any] | None = None
+        if addr:
+            onchain = await self.rpc_reader.read_wallet_onchain(addr, force_refresh=force_refresh)
+
+        conn = self._connect()
+        try:
+            row = self._ensure_row(conn, user_id)
+            return self._serialize(row, onchain)
+        finally:
+            conn.close()
+
+    async def connect_wallet(
+        self,
+        user_id: int,
+        *,
+        wallet_address: str,
+        connection_mode: str = "watch_only",
+    ) -> dict[str, Any]:
+        norm = validate_eth_address(wallet_address)
+        mode = (connection_mode or "watch_only").strip().lower()
+        if mode not in ALLOWED_CONNECTION_MODES:
+            raise ValueError("invalid_connection_mode")
+
+        now = utc_now_iso()
+        conn = self._connect()
+        try:
+            self._ensure_row(conn, user_id)
+            conn.execute(
+                """
+                UPDATE wallet_configs
+                   SET wallet_address = ?, connection_mode = ?, updated_at = ?
+                 WHERE user_id = ?
+                """,
+                (norm, mode, now, user_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        return await self.get_status(user_id, force_refresh=True)
+
+    async def disconnect_wallet(self, user_id: int) -> dict[str, Any]:
+        now = utc_now_iso()
+        conn = self._connect()
+        try:
+            self._ensure_row(conn, user_id)
+            conn.execute(
+                """
+                UPDATE wallet_configs
+                   SET wallet_address = NULL,
+                       connection_mode = 'watch_only',
+                       trading_mode = 'paper',
+                       updated_at = ?
+                 WHERE user_id = ?
+                """,
+                (now, user_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return await self.get_status(user_id, force_refresh=False)
+
+    async def check_and_save_proxy(
+        self,
+        user_id: int,
+        *,
+        proxy_url: str | None = None,
+        save_proxy: bool = True,
+        clear_proxy: bool = False,
+    ) -> dict[str, Any]:
+        conn = self._connect()
+        try:
+            row = self._ensure_row(conn, user_id)
+            existing_proxy = self.vault.decrypt(row["proxy_url_enc"])
+        finally:
+            conn.close()
+
+        if clear_proxy:
+            effective_proxy = ""
+        elif proxy_url is not None and proxy_url.strip():
+            effective_proxy = validate_proxy_url(proxy_url)
+        else:
+            effective_proxy = existing_proxy
+
+        if self._geoblock_fetcher is not None:
+            check_res = await check_polymarket_geoblock(
+                effective_proxy or None,
+                geoblock_fetcher=self._geoblock_fetcher,
+            )
+        elif not effective_proxy and not clear_proxy and self._server_geoblock_checker is not None:
+            # Prefer VPS-side preflight check (uses /root/sim_bots/.proxy.env when configured on equicore-server)
+            check_res = await self._server_geoblock_checker(None)
+            if not check_res.get("ok"):
+                check_res = await check_polymarket_geoblock(None)
+        else:
+            check_res = await check_polymarket_geoblock(effective_proxy or None)
+            if effective_proxy and not check_res.get("ok") and self._server_geoblock_checker is not None:
+                # Private VPS proxies allowlisted strictly for equicore-server IP must be checked from VPS
+                vps_res = await self._server_geoblock_checker(effective_proxy)
+                if vps_res.get("ok"):
+                    check_res = vps_res
+
+        now = utc_now_iso()
+        conn = self._connect()
+        try:
+            self._ensure_row(conn, user_id)
+            if clear_proxy:
+                conn.execute(
+                    """
+                    UPDATE wallet_configs
+                       SET proxy_url_enc = NULL,
+                           last_geoblock_status = ?,
+                           last_geoblock_ip = ?,
+                           last_geoblock_country = ?,
+                           last_geoblock_region = ?,
+                           last_geoblock_checked_at = ?,
+                           updated_at = ?
+                     WHERE user_id = ?
+                    """,
+                    (
+                        check_res["status"],
+                        check_res["ip"],
+                        check_res["country"],
+                        check_res["region"],
+                        check_res["checked_at"],
+                        now,
+                        user_id,
+                    ),
+                )
+            elif save_proxy and proxy_url is not None and proxy_url.strip():
+                conn.execute(
+                    """
+                    UPDATE wallet_configs
+                       SET proxy_url_enc = ?,
+                           last_geoblock_status = ?,
+                           last_geoblock_ip = ?,
+                           last_geoblock_country = ?,
+                           last_geoblock_region = ?,
+                           last_geoblock_checked_at = ?,
+                           updated_at = ?
+                     WHERE user_id = ?
+                    """,
+                    (
+                        self.vault.encrypt(effective_proxy),
+                        check_res["status"],
+                        check_res["ip"],
+                        check_res["country"],
+                        check_res["region"],
+                        check_res["checked_at"],
+                        now,
+                        user_id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE wallet_configs
+                       SET last_geoblock_status = ?,
+                           last_geoblock_ip = ?,
+                           last_geoblock_country = ?,
+                           last_geoblock_region = ?,
+                           last_geoblock_checked_at = ?,
+                           updated_at = ?
+                     WHERE user_id = ?
+                    """,
+                    (
+                        check_res["status"],
+                        check_res["ip"],
+                        check_res["country"],
+                        check_res["region"],
+                        check_res["checked_at"],
+                        now,
+                        user_id,
+                    ),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        status = await self.get_status(user_id, force_refresh=False)
+        return {
+            "ok": True,
+            "check": check_res,
+            "wallet": status,
+        }
+
+    async def update_limits_and_mode(
+        self,
+        user_id: int,
+        *,
+        max_trade_usd: float | None = None,
+        daily_stop_loss_usd: float | None = None,
+        max_utilization_pct: float | None = None,
+        allowed_strategies: list[str] | None = None,
+        trading_mode: str | None = None,
+        confirm_live: bool = False,
+    ) -> dict[str, Any]:
+        current_status = await self.get_status(user_id, force_refresh=False)
+        cur_limits = current_status["limits"]
+
+        new_max_trade = cur_limits["max_trade_usd"] if max_trade_usd is None else float(max_trade_usd)
+        new_stop_loss = (
+            cur_limits["daily_stop_loss_usd"] if daily_stop_loss_usd is None else float(daily_stop_loss_usd)
+        )
+        new_util = (
+            cur_limits["max_utilization_pct"] if max_utilization_pct is None else float(max_utilization_pct)
+        )
+        new_strats = (
+            cur_limits["allowed_strategies"]
+            if allowed_strategies is None
+            else [str(s).strip() for s in allowed_strategies if str(s).strip()]
+        )
+        new_mode = current_status["trading_mode"] if trading_mode is None else trading_mode.strip().lower()
+
+        if not (1.0 <= new_max_trade <= 10_000.0):
+            raise ValueError("invalid_max_trade_usd")
+        if not (1.0 <= new_stop_loss <= 50_000.0):
+            raise ValueError("invalid_daily_stop_loss_usd")
+        if not (5.0 <= new_util <= 100.0):
+            raise ValueError("invalid_max_utilization_pct")
+        if new_mode not in ALLOWED_TRADING_MODES:
+            raise ValueError("invalid_trading_mode")
+
+        # Strict safety guardrail before switching out of Paper Mode (or escalating to Full Live)
+        switching_to_live = new_mode in ("micro_live", "live") and new_mode != current_status["trading_mode"]
+        if switching_to_live:
+            if not current_status["readiness"]["can_enable_live"]:
+                raise PermissionError("readiness_incomplete")
+            if not confirm_live:
+                raise PermissionError("live_confirmation_required")
+
+        now = utc_now_iso()
+        conn = self._connect()
+        try:
+            self._ensure_row(conn, user_id)
+            conn.execute(
+                """
+                UPDATE wallet_configs
+                   SET max_trade_usd = ?,
+                       daily_stop_loss_usd = ?,
+                       max_utilization_pct = ?,
+                       allowed_strategies_json = ?,
+                       trading_mode = ?,
+                       updated_at = ?
+                 WHERE user_id = ?
+                """,
+                (
+                    round(new_max_trade, 2),
+                    round(new_stop_loss, 2),
+                    round(new_util, 1),
+                    json.dumps(new_strats, ensure_ascii=False),
+                    new_mode,
+                    now,
+                    user_id,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        return await self.get_status(user_id, force_refresh=False)
+
+    async def save_clob_credentials(
+        self,
+        user_id: int,
+        *,
+        api_key: str,
+        api_secret: str,
+        api_passphrase: str,
+    ) -> dict[str, Any]:
+        k = (api_key or "").strip()
+        s = (api_secret or "").strip()
+        p = (api_passphrase or "").strip()
+        if not k or not s or not p:
+            raise ValueError("credentials_incomplete")
+
+        now = utc_now_iso()
+        conn = self._connect()
+        try:
+            self._ensure_row(conn, user_id)
+            conn.execute(
+                """
+                UPDATE wallet_configs
+                   SET clob_api_key_enc = ?,
+                       clob_api_secret_enc = ?,
+                       clob_api_passphrase_enc = ?,
+                       updated_at = ?
+                 WHERE user_id = ?
+                """,
+                (
+                    self.vault.encrypt(k),
+                    self.vault.encrypt(s),
+                    self.vault.encrypt(p),
+                    now,
+                    user_id,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return await self.get_status(user_id, force_refresh=False)
+
+    async def delete_clob_credentials(self, user_id: int) -> dict[str, Any]:
+        now = utc_now_iso()
+        conn = self._connect()
+        try:
+            self._ensure_row(conn, user_id)
+            conn.execute(
+                """
+                UPDATE wallet_configs
+                   SET clob_api_key_enc = NULL,
+                       clob_api_secret_enc = NULL,
+                       clob_api_passphrase_enc = NULL,
+                       updated_at = ?
+                 WHERE user_id = ?
+                """,
+                (now, user_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return await self.get_status(user_id, force_refresh=False)

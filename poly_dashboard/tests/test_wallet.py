@@ -1,0 +1,451 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+DASHBOARD_DIR = Path(__file__).resolve().parent.parent
+if str(DASHBOARD_DIR) not in sys.path:
+    sys.path.insert(0, str(DASHBOARD_DIR))
+
+from backend.app import create_app  # noqa: E402
+from backend.auth import AuthStore  # noqa: E402
+from backend.registry import BotRegistry  # noqa: E402
+from backend.ssh_client import TelemetryManager  # noqa: E402
+from backend.wallet import (  # noqa: E402
+    PolygonRpcReader,
+    SecretVault,
+    WalletStore,
+    mask_api_key,
+    mask_proxy_url,
+    validate_eth_address,
+    validate_proxy_url,
+)
+
+
+def _to_hex(value: int) -> str:
+    return hex(value)
+
+
+def _mock_rpc_batch_ok(
+    pol_wei: int = int(2.5 * 1e18),
+    usdc_e_units: int = int(250.0 * 1e6),
+    usdc_native_units: int = int(12.5 * 1e6),
+    allow_ctf_units: int = int(5_000.0 * 1e6),
+    allow_negrisk_units: int = int(5_000.0 * 1e6),
+):
+    calls: list[str] = []
+
+    async def transport(url: str, batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        calls.append(url)
+        return [
+            {"jsonrpc": "2.0", "id": 1, "result": _to_hex(pol_wei)},
+            {"jsonrpc": "2.0", "id": 2, "result": _to_hex(usdc_e_units)},
+            {"jsonrpc": "2.0", "id": 3, "result": _to_hex(usdc_native_units)},
+            {"jsonrpc": "2.0", "id": 4, "result": _to_hex(allow_ctf_units)},
+            {"jsonrpc": "2.0", "id": 5, "result": _to_hex(allow_negrisk_units)},
+        ]
+
+    return transport, calls
+
+
+def test_eth_address_validation() -> None:
+    mixed = "  0xAbCdEf0123456789aBcDeF0123456789AbCdEf01  "
+    assert validate_eth_address(mixed) == "0xabcdef0123456789abcdef0123456789abcdef01"
+
+    for bad in [
+        "",
+        "0x1234",
+        "abcdef0123456789abcdef0123456789abcdef01",
+        "0xZZZZZZ0123456789abcdef0123456789abcdef01",
+        "0xabcdef0123456789abcdef0123456789abcdef0100",
+    ]:
+        with pytest.raises(ValueError, match="invalid_wallet_address"):
+            validate_eth_address(bad)
+
+
+def test_proxy_validation_and_masking() -> None:
+    assert validate_proxy_url("") == ""
+    assert (
+        validate_proxy_url("socks5://user:pass@nl.example.com:1080")
+        == "socks5://user:pass@nl.example.com:1080"
+    )
+    assert validate_proxy_url("http://1.2.3.4:8080") == "http://1.2.3.4:8080"
+
+    with pytest.raises(ValueError, match="invalid_proxy_scheme"):
+        validate_proxy_url("ftp://example.com:21")
+    with pytest.raises(ValueError, match="invalid_proxy_host"):
+        validate_proxy_url("socks5://:1080")
+
+    assert mask_proxy_url("socks5://alice:supersecret@nl.proxy.io:1080") == "socks5://***@nl.proxy.io:1080"
+    assert mask_proxy_url("http://10.0.0.5:3128") == "http://10.0.0.5:3128"
+    assert mask_proxy_url("") == ""
+
+    assert mask_api_key("pk_live_1234567890abcd") == "pk_l…abcd"
+    assert mask_api_key("short") == "••••"
+    assert mask_api_key("") == ""
+
+
+def test_secret_vault_fernet_roundtrip(tmp_path: Path) -> None:
+    key_path = tmp_path / ".vault_key"
+    vault = SecretVault(key_path)
+    secret = "super-sensitive-clob-secret-999"
+
+    token = vault.encrypt(secret)
+    assert token is not None
+    assert secret not in token
+    assert vault.decrypt(token) == secret
+
+    # New instance reloads existing key cleanly
+    vault2 = SecretVault(key_path)
+    assert vault2.decrypt(token) == secret
+    assert vault2.decrypt("not-a-valid-fernet-token") == ""
+    assert vault2.encrypt("   ") is None
+
+
+def test_polygon_rpc_reader_fallback_cache_and_native_usdc_warning() -> None:
+    attempts: list[str] = []
+
+    async def flaky_transport(url: str, batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        attempts.append(url)
+        if url == "https://rpc-fail.local":
+            raise RuntimeError("timeout")
+        return [
+            {"jsonrpc": "2.0", "id": 1, "result": _to_hex(int(1.25 * 1e18))},
+            {"jsonrpc": "2.0", "id": 2, "result": _to_hex(int(310.45 * 1e6))},
+            {"jsonrpc": "2.0", "id": 3, "result": _to_hex(int(50.0 * 1e6))},
+            {"jsonrpc": "2.0", "id": 4, "result": _to_hex(int(1000.0 * 1e6))},
+            {"jsonrpc": "2.0", "id": 5, "result": _to_hex(int(0))},
+        ]
+
+    reader = PolygonRpcReader(
+        rpc_urls=("https://rpc-fail.local", "https://rpc-good.local"),
+        cache_ttl=30.0,
+        rpc_transport=flaky_transport,
+    )
+    addr = "0x1111111111111111111111111111111111111111"
+    first = asyncio.run(reader.read_wallet_onchain(addr))
+    assert first["ok"] is True
+    assert first["rpc_url"] == "https://rpc-good.local"
+    assert first["pol_balance"] == 1.25
+    assert first["usdc_e_balance"] == 310.45
+    assert first["usdc_native_balance"] == 50.0
+    assert first["native_usdc_warning"] is True
+    assert first["gas_ok"] is True
+    assert first["usdc_e_recommended_ok"] is True
+    assert first["allowance_ctf_ok"] is True
+    assert first["allowance_negrisk_ok"] is False
+    assert first["allowances_ok"] is False
+    assert attempts == ["https://rpc-fail.local", "https://rpc-good.local"]
+
+    # Cached call hits memory cache without another RPC call
+    second = asyncio.run(reader.read_wallet_onchain(addr))
+    assert second["cached"] is True
+    assert len(attempts) == 2
+
+
+def test_wallet_api_lifecycle_secrets_masking_and_live_guardrails(tmp_path: Path) -> None:
+    reg_path = tmp_path / "bots_registry.json"
+    reg_path.write_text(
+        json.dumps(
+            {
+                "ssh_host": "equicore-server",
+                "collector_remote_path": "~/sim_bots/hub_collector.py",
+                "refresh_interval_seconds": 30,
+                "bots": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    reg = BotRegistry(reg_path)
+    mgr = TelemetryManager(reg, ssh_runner=lambda *a, **kw: (0, "{}", "", 10))
+    auth = AuthStore(tmp_path / "users.db")
+
+    rpc_transport, _ = _mock_rpc_batch_ok(
+        pol_wei=int(2.5 * 1e18),
+        usdc_e_units=int(275.0 * 1e6),
+        usdc_native_units=0,
+        allow_ctf_units=int(10_000.0 * 1e6),
+        allow_negrisk_units=int(10_000.0 * 1e6),
+    )
+
+    async def mock_geoblock(proxy_url: str | None) -> dict[str, Any]:
+        if proxy_url and "blocked" in proxy_url:
+            return {"blocked": True, "ip": "1.1.1.1", "country": "US", "region": "NY"}
+        return {"blocked": False, "ip": "185.10.20.30", "country": "NL", "region": "NH"}
+
+    wallet_store = WalletStore(
+        db_path=auth.db_path,
+        vault=SecretVault(tmp_path / ".vault_key"),
+        rpc_reader=PolygonRpcReader(rpc_urls=("https://rpc.mock",), rpc_transport=rpc_transport),
+        geoblock_fetcher=mock_geoblock,
+    )
+    app = create_app(
+        registry=reg,
+        telemetry=mgr,
+        auth_store=auth,
+        wallet_store=wallet_store,
+        enable_background_refresh=False,
+    )
+
+    with TestClient(app) as client:
+        # Must require auth
+        assert client.get("/api/wallet/status").status_code == 401
+
+        # Login with pre-seeded demo account
+        login = client.post("/api/auth/demo")
+        assert login.status_code == 200
+
+        # Initial default state: paper mode, disconnected, default limits ready (1/5)
+        st0 = client.get("/api/wallet/status")
+        assert st0.status_code == 200
+        d0 = st0.json()["wallet"]
+        assert d0["trading_mode"] == "paper"
+        assert d0["wallet_address"] is None
+        assert d0["limits"]["max_trade_usd"] == 15.0
+        assert d0["limits"]["daily_stop_loss_usd"] == 50.0
+        assert d0["limits"]["max_utilization_pct"] == 50.0
+        assert d0["readiness"]["can_enable_live"] is False
+        assert d0["readiness"]["completed_count"] == 1
+
+        # Invalid address rejected cleanly
+        bad_addr = client.post(
+            "/api/wallet/connect",
+            json={"wallet_address": "0xnot-valid", "connection_mode": "watch_only"},
+        )
+        assert bad_addr.status_code == 400
+        assert bad_addr.json()["detail"] == "invalid_wallet_address"
+
+        # Connect valid Polygon wallet -> steps 1, 2, 3, 5 complete (4/5), proxy still pending
+        conn = client.post(
+            "/api/wallet/connect",
+            json={
+                "wallet_address": "0xD8dA6BF26964aF9D7eEd9e03E53415D37aA96045",
+                "connection_mode": "bot_subwallet",
+            },
+        )
+        assert conn.status_code == 200
+        d1 = conn.json()["wallet"]
+        assert d1["wallet_address"] == "0xd8da6bf26964af9d7eed9e03e53415d37aa96045"
+        assert d1["onchain"]["ok"] is True
+        assert d1["onchain"]["usdc_e_balance"] == 275.0
+        assert d1["onchain"]["pol_balance"] == 2.5
+        assert d1["onchain"]["allowances_ok"] is True
+        assert d1["readiness"]["completed_count"] == 4
+        assert d1["readiness"]["can_enable_live"] is False
+        assert d1["readiness"]["missing_for_live"] == ["proxy_ready"]
+
+        # Guardrail: cannot switch to micro_live while proxy check not ALLOWED
+        blocked_live = client.patch(
+            "/api/wallet/limits",
+            json={"trading_mode": "micro_live", "confirm_live": True},
+        )
+        assert blocked_live.status_code == 400
+        assert blocked_live.json()["detail"] == "readiness_incomplete"
+
+        # Check & save proxy with password -> Geoblock ALLOWED, password strictly masked!
+        proxy_secret = "ULTRA_SECRET_PROXY_PWD_42"
+        px = client.post(
+            "/api/wallet/check-proxy",
+            json={
+                "proxy_url": f"socks5://polybot:{proxy_secret}@nl.proxy.example:1080",
+                "save_proxy": True,
+            },
+        )
+        assert px.status_code == 200
+        px_text = px.text
+        assert proxy_secret not in px_text
+        px_json = px.json()
+        assert px_json["check"]["status"] == "ALLOWED"
+        assert px_json["wallet"]["proxy"]["proxy_masked"] == "socks5://***@nl.proxy.example:1080"
+        assert px_json["wallet"]["readiness"]["completed_count"] == 5
+        assert px_json["wallet"]["readiness"]["can_enable_live"] is True
+
+        # Save CLOB API credentials -> encrypted in DB, never returned plaintext in API!
+        raw_key = "pk_live_0123456789abcdef"
+        raw_secret = "TOP_SECRET_CLOB_SIGNING_SECRET"
+        raw_pass = "TOP_SECRET_PASSPHRASE_999"
+        creds = client.post(
+            "/api/wallet/credentials",
+            json={
+                "api_key": raw_key,
+                "api_secret": raw_secret,
+                "api_passphrase": raw_pass,
+            },
+        )
+        assert creds.status_code == 200
+        creds_text = creds.text
+        assert raw_key not in creds_text
+        assert raw_secret not in creds_text
+        assert raw_pass not in creds_text
+        creds_json = creds.json()["wallet"]
+        assert creds_json["credentials"]["configured"] is True
+        assert creds_json["credentials"]["api_key_preview"] == "pk_l…cdef"
+
+        # Verify SQLite stores ciphertext, NEVER plaintext secrets
+        raw_conn = sqlite3.connect(str(auth.db_path))
+        row = raw_conn.execute(
+            "SELECT proxy_url_enc, clob_api_key_enc, clob_api_secret_enc, clob_api_passphrase_enc FROM wallet_configs"
+        ).fetchone()
+        raw_conn.close()
+        assert row is not None
+        for cipher, plain in zip(row, [proxy_secret, raw_key, raw_secret, raw_pass]):
+            assert cipher is not None
+            assert plain not in cipher
+
+        # Guardrail: switching to micro_live without confirm_live=True rejected
+        no_confirm = client.patch(
+            "/api/wallet/limits",
+            json={"trading_mode": "micro_live", "confirm_live": False},
+        )
+        assert no_confirm.status_code == 400
+        assert no_confirm.json()["detail"] == "live_confirmation_required"
+
+        # Confirmed switch to micro_live succeeds
+        go_micro = client.patch(
+            "/api/wallet/limits",
+            json={"trading_mode": "micro_live", "confirm_live": True},
+        )
+        assert go_micro.status_code == 200
+        assert go_micro.json()["wallet"]["trading_mode"] == "micro_live"
+
+        # Updating limits while staying in micro_live persists cleanly without error
+        upd_limits = client.patch(
+            "/api/wallet/limits",
+            json={
+                "max_trade_usd": 20.0,
+                "daily_stop_loss_usd": 65.0,
+                "max_utilization_pct": 40.0,
+                "allowed_strategies": ["poly_weather", "poly_copy"],
+            },
+        )
+        assert upd_limits.status_code == 200
+        upd_w = upd_limits.json()["wallet"]
+        lim = upd_w["limits"]
+        assert lim["max_trade_usd"] == 20.0
+        assert lim["daily_stop_loss_usd"] == 65.0
+        assert lim["max_utilization_pct"] == 40.0
+        assert lim["allowed_strategies"] == ["poly_weather", "poly_copy"]
+        assert upd_w["trading_mode"] == "micro_live"
+
+        # Delete CLOB credentials cleanly
+        del_creds = client.delete("/api/wallet/credentials")
+        assert del_creds.status_code == 200
+        assert del_creds.json()["wallet"]["credentials"]["configured"] is False
+        assert del_creds.json()["wallet"]["credentials"]["api_key_preview"] == ""
+
+        # Disconnect wallet automatically returns trading_mode safely to paper
+        disc = client.post("/api/wallet/disconnect")
+        assert disc.status_code == 200
+        assert disc.json()["wallet"]["wallet_address"] is None
+        assert disc.json()["wallet"]["trading_mode"] == "paper"
+
+
+def test_separate_kpi_fact_vs_floating_math() -> None:
+    """Validates strict Fact vs Floating separation matching OverviewScreen formulas."""
+    initial_deposit = 6000.0
+    realized_pnl = 142.96
+    open_cost = 1320.0
+    unrealized_mtm = 208.90
+
+    booked_capital = round(initial_deposit + realized_pnl, 2)
+    free_cash = round(booked_capital - open_cost, 2)
+    realized_pct = round((realized_pnl / initial_deposit) * 100.0, 2)
+    floating_pct_of_open = round((unrealized_mtm / open_cost) * 100.0, 2)
+    total_profit = round(realized_pnl + unrealized_mtm, 2)
+    total_profit_pct = round((total_profit / initial_deposit) * 100.0, 2)
+
+    assert booked_capital == 6142.96
+    assert free_cash == 4822.96
+    assert realized_pct == 2.38  # ~+2.4% strictly vs initial deposit
+    assert floating_pct_of_open == 15.83  # ~+15.8% strictly vs open_cost_usd
+    assert total_profit == 351.86
+    assert total_profit_pct == 5.86  # ~+5.9% total vs initial deposit
+    # Ensure Fact% and Floating% are never conflated
+    assert realized_pct != floating_pct_of_open
+    assert realized_pct != total_profit_pct
+
+
+def test_wallet_server_geoblock_checker_uses_vps_proxy(tmp_path: Path) -> None:
+    auth = AuthStore(tmp_path / "users.db")
+    demo_id = 1
+    calls: list[str | None] = []
+
+    async def mock_vps_checker(proxy_url: str | None) -> dict[str, Any]:
+        calls.append(proxy_url)
+        return {
+            "ok": True,
+            "status": "ALLOWED",
+            "blocked": False,
+            "ip": "198.51.100.10",
+            "country": "LV",
+            "region": "RIX",
+            "proxy_masked": "http://***@198.51.100.10:31280",
+            "checked_at": "2026-12-13T15:15:00Z",
+            "error": None,
+        }
+
+    store = WalletStore(
+        db_path=auth.db_path,
+        vault=SecretVault(tmp_path / ".vault_key"),
+        server_geoblock_checker=mock_vps_checker,
+    )
+    res = asyncio.run(store.check_and_save_proxy(demo_id, proxy_url="", save_proxy=False))
+    assert calls == [None]
+    assert res["check"]["status"] == "ALLOWED"
+    assert res["check"]["ip"] == "198.51.100.10"
+    assert res["check"]["country"] == "LV"
+    assert res["wallet"]["proxy"]["geoblock_status"] == "ALLOWED"
+    assert res["wallet"]["readiness"]["steps"]["proxy_ready"] is True
+
+    # Also verify app.py wires _server_geoblock_checker cleanly via reg.get_collector_path()
+    reg_path = tmp_path / "bots_registry.json"
+    reg_path.write_text(
+        json.dumps(
+            {
+                "ssh_host": "equicore-server",
+                "proxy_ssh_host": "poly-riga",
+                "collector_remote_path": "~/sim_bots/hub_collector.py",
+                "refresh_interval_seconds": 30,
+                "bots": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    reg = BotRegistry(reg_path)
+    ssh_cmds: list[str] = []
+
+    def fake_ssh(_host: str, cmd: str, _stdin: str | None = None, _timeout: float = 12.0):
+        ssh_cmds.append(cmd)
+        return (
+            0,
+            json.dumps(
+                {
+                    "blocked": False,
+                    "ip": "198.51.100.10",
+                    "country": "LV",
+                    "region": "RIX",
+                    "via_proxy": True,
+                    "proxy_masked": "http://***@198.51.100.10:31280",
+                    "checked_at": "2026-12-13T15:20:00Z",
+                }
+            ),
+            "",
+            12,
+        )
+
+    mgr = TelemetryManager(reg, ssh_runner=fake_ssh)
+    app = create_app(registry=reg, telemetry=mgr, auth_store=auth, enable_background_refresh=False)
+    with TestClient(app) as client:
+        assert client.post("/api/auth/demo").status_code == 200
+        px = client.post("/api/wallet/check-proxy", json={"proxy_url": "", "save_proxy": False})
+        assert px.status_code == 200
+        assert px.json()["check"]["status"] == "ALLOWED"
+        assert px.json()["check"]["country"] == "LV"
+        assert any("--action geoblock --proxy-stdin" in c for c in ssh_cmds)
