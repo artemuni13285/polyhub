@@ -26,6 +26,8 @@ class BotTarget:
 class HubConfig:
     bot_token: str = ""
     allowed_chat_ids: frozenset[int] = field(default_factory=frozenset)
+    hub_title: str = "PolyHub Control"
+    env_badge: str = ""  # "" for Paper; "[LIVE · DRY-RUN]" or "[LIVE]" for Live
     control_socket_path: str = "/run/poly_control/control.sock"
     control_bridge_secret: str = ""
     state_db_path: str = "data/state.db"
@@ -79,11 +81,19 @@ def load_config(config_path: str | Path = "config.json") -> HubConfig:
     if p.exists():
         raw = json.loads(p.read_text(encoding="utf-8"))
 
-    token = (os.getenv("POLY_TG_HUB_TOKEN") or str(raw.get("bot_token") or "")).strip()
+    token = (
+        os.getenv("POLY_TG_HUB_TOKEN")
+        or os.getenv("TG_BOT_TOKEN")
+        or str(raw.get("bot_token") or "")
+    ).strip()
     allowed_raw = os.getenv("ALLOWED_CHAT_IDS")
+    if allowed_raw is None:
+        allowed_raw = os.getenv("TG_CHAT_ID")
     if allowed_raw is None:
         allowed_raw = raw.get("allowed_chat_ids")
     allowed_ids = parse_allowed_chat_ids(allowed_raw)
+    hub_title = str(os.getenv("HUB_TITLE") or raw.get("hub_title") or "PolyHub Control").strip()
+    env_badge = str(os.getenv("HUB_ENV_BADGE") or raw.get("env_badge") or "").strip()
 
     bots: list[BotTarget] = []
     for item in raw.get("bots") or []:
@@ -104,6 +114,8 @@ def load_config(config_path: str | Path = "config.json") -> HubConfig:
     return HubConfig(
         bot_token=token,
         allowed_chat_ids=allowed_ids,
+        hub_title=hub_title,
+        env_badge=env_badge,
         control_socket_path=str(
             os.getenv("CONTROL_SOCKET_PATH")
             or raw.get("control_socket_path")

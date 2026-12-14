@@ -19,9 +19,9 @@ from .ssh_client import _run_ssh_sync
 
 logger = logging.getLogger("poly_dashboard.bot_settings")
 
-SAFE_CONTAINER_RE = re.compile(r"^sim_poly_[a-z0-9_]{2,32}$")
-SAFE_CONFIG_PATH_RE = re.compile(r"^/root/sim_bots/[a-z0-9_]+/config\.json$")
-SAFE_DB_PATH_RE = re.compile(r"^/root/sim_bots/[a-z0-9_]+/data/[a-z0-9_]+\.db$")
+SAFE_CONTAINER_RE = re.compile(r"^(sim|live)_poly_[a-z0-9_]{2,32}$")
+SAFE_CONFIG_PATH_RE = re.compile(r"^/root/(sim|live)_bots/[a-z0-9_]+/config\.json$")
+SAFE_DB_PATH_RE = re.compile(r"^/root/(sim|live)_bots/[a-z0-9_]+/data/[a-z0-9_]+\.db$")
 SAFE_WHALE_ADDR_RE = re.compile(r"^0x[a-f0-9]{40}$")
 SETTINGS_CACHE_TTL_SEC = 45.0
 
@@ -71,9 +71,19 @@ BOT_SETTINGS_SPECS: dict[str, tuple[SettingFieldSpec, ...]] = {
             key="max_total_exposure_usd",
             config_path=("max_total_exposure_usd",),
             value_type="float",
-            min_val=100.0,
+            min_val=20.0,
             max_val=5000.0,
-            step=50.0,
+            step=20.0,
+            unit="USD",
+            risk_direction="higher_is_riskier",
+        ),
+        SettingFieldSpec(
+            key="max_city_total_exposure_usd",
+            config_path=("max_city_total_exposure_usd",),
+            value_type="float",
+            min_val=0.0,
+            max_val=500.0,
+            step=5.0,
             unit="USD",
             risk_direction="higher_is_riskier",
         ),
@@ -157,9 +167,9 @@ BOT_SETTINGS_SPECS: dict[str, tuple[SettingFieldSpec, ...]] = {
             key="max_total_exposure_usd",
             config_path=("max_total_open_usd",),
             value_type="float",
-            min_val=100.0,
+            min_val=20.0,
             max_val=5000.0,
-            step=50.0,
+            step=20.0,
             unit="USD",
             risk_direction="higher_is_riskier",
         ),
@@ -169,7 +179,7 @@ BOT_SETTINGS_SPECS: dict[str, tuple[SettingFieldSpec, ...]] = {
             value_type="float",
             min_val=0.0,
             max_val=5000.0,
-            step=50.0,
+            step=20.0,
             unit="USD",
             risk_direction="lower_is_riskier",
         ),
@@ -177,9 +187,9 @@ BOT_SETTINGS_SPECS: dict[str, tuple[SettingFieldSpec, ...]] = {
             key="max_market_exposure_usd",
             config_path=("max_market_exposure_usd",),
             value_type="float",
-            min_val=15.0,
+            min_val=5.0,
             max_val=1000.0,
-            step=15.0,
+            step=5.0,
             unit="USD",
             risk_direction="higher_is_riskier",
         ),
@@ -197,9 +207,9 @@ BOT_SETTINGS_SPECS: dict[str, tuple[SettingFieldSpec, ...]] = {
             key="max_usd_per_market",
             config_path=("max_usd_per_market",),
             value_type="float",
-            min_val=10.0,
+            min_val=5.0,
             max_val=1000.0,
-            step=10.0,
+            step=5.0,
             unit="USD",
             risk_direction="higher_is_riskier",
         ),

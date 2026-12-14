@@ -77,6 +77,7 @@ class AssistantStore:
                 CREATE TABLE IF NOT EXISTS assistant_messages (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    env TEXT NOT NULL DEFAULT 'paper',
                     role TEXT NOT NULL,
                     content TEXT NOT NULL,
                     model TEXT NOT NULL DEFAULT '',
@@ -87,26 +88,34 @@ class AssistantStore:
                     ON assistant_messages (user_id, id DESC);
                 """
             )
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(assistant_messages)").fetchall()}
+            if "env" not in cols:
+                conn.execute("ALTER TABLE assistant_messages ADD COLUMN env TEXT NOT NULL DEFAULT 'paper';")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_assistant_messages_user_env ON assistant_messages (user_id, env, id DESC);"
+            )
             conn.commit()
         finally:
             conn.close()
 
-    def get_history(self, user_id: int, limit: int = HISTORY_CONTEXT_LIMIT) -> list[dict[str, Any]]:
+    def get_history(self, user_id: int, limit: int = HISTORY_CONTEXT_LIMIT, *, env: str = "paper") -> list[dict[str, Any]]:
+        env_key = "live" if str(env or "").strip().lower() == "live" else "paper"
         conn = self._connect()
         try:
             rows = conn.execute(
                 """
-                SELECT id, role, content, model, latency_ms, created_at
+                SELECT id, env, role, content, model, latency_ms, created_at
                   FROM assistant_messages
-                 WHERE user_id = ?
+                 WHERE user_id = ? AND COALESCE(env, 'paper') = ?
                  ORDER BY id DESC
                  LIMIT ?
                 """,
-                (int(user_id), int(limit)),
+                (int(user_id), env_key, int(limit)),
             ).fetchall()
             items = [
                 {
                     "id": int(r["id"]),
+                    "env": str(r["env"] or "paper"),
                     "role": str(r["role"]),
                     "content": str(r["content"]),
                     "model": str(r["model"] or ""),
@@ -125,22 +134,25 @@ class AssistantStore:
         role: str,
         content: str,
         *,
+        env: str = "paper",
         model: str = "",
         latency_ms: int = 0,
     ) -> dict[str, Any]:
+        env_key = "live" if str(env or "").strip().lower() == "live" else "paper"
         now = utc_now_iso()
         conn = self._connect()
         try:
             cur = conn.execute(
                 """
-                INSERT INTO assistant_messages (user_id, role, content, model, latency_ms, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO assistant_messages (user_id, env, role, content, model, latency_ms, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (int(user_id), role, content, model, int(latency_ms), now),
+                (int(user_id), env_key, role, content, model, int(latency_ms), now),
             )
             conn.commit()
             return {
                 "id": int(cur.lastrowid),
+                "env": env_key,
                 "role": role,
                 "content": content,
                 "model": model,
@@ -150,10 +162,14 @@ class AssistantStore:
         finally:
             conn.close()
 
-    def clear_history(self, user_id: int) -> int:
+    def clear_history(self, user_id: int, *, env: str = "paper") -> int:
+        env_key = "live" if str(env or "").strip().lower() == "live" else "paper"
         conn = self._connect()
         try:
-            cur = conn.execute("DELETE FROM assistant_messages WHERE user_id = ?", (int(user_id),))
+            cur = conn.execute(
+                "DELETE FROM assistant_messages WHERE user_id = ? AND COALESCE(env, 'paper') = ?",
+                (int(user_id), env_key),
+            )
             conn.commit()
             return int(cur.rowcount)
         finally:
@@ -177,17 +193,21 @@ class AssistantService:
     def get_status(self) -> dict[str, Any]:
         return self.analyst.status_info
 
-    def get_history(self, user_id: int) -> dict[str, Any]:
+    def get_history(self, user_id: int, *, env: str = "paper") -> dict[str, Any]:
+        env_key = "live" if str(env or "").strip().lower() == "live" else "paper"
         return {
             "ok": True,
+            "env": env_key,
             "status": self.get_status(),
-            "messages": self.store.get_history(user_id, limit=HISTORY_CONTEXT_LIMIT),
+            "messages": self.store.get_history(user_id, limit=HISTORY_CONTEXT_LIMIT, env=env_key),
         }
 
-    def clear_history(self, user_id: int) -> dict[str, Any]:
-        deleted = self.store.clear_history(user_id)
+    def clear_history(self, user_id: int, *, env: str = "paper") -> dict[str, Any]:
+        env_key = "live" if str(env or "").strip().lower() == "live" else "paper"
+        deleted = self.store.clear_history(user_id, env=env_key)
         return {
             "ok": True,
+            "env": env_key,
             "deleted": deleted,
             "status": self.get_status(),
             "messages": [],
@@ -198,7 +218,10 @@ class AssistantService:
         user_id: int,
         message: str,
         snapshot: dict[str, Any],
+        *,
+        env: str = "paper",
     ) -> dict[str, Any]:
+        env_key = "live" if str(env or "").strip().lower() == "live" else "paper"
         text = (message or "").strip()
         if not text:
             raise ValueError("empty_message")
@@ -209,10 +232,12 @@ class AssistantService:
         if not allowed:
             raise PermissionError(f"rate_limited:{retry_after}")
 
-        prev_history = self.store.get_history(user_id, limit=HISTORY_CONTEXT_LIMIT)
-        facts = build_facts_from_snapshot(snapshot)
+        prev_history = self.store.get_history(user_id, limit=HISTORY_CONTEXT_LIMIT, env=env_key)
+        snap_with_env = dict(snapshot)
+        snap_with_env["env"] = env_key
+        facts = build_facts_from_snapshot(snap_with_env)
 
-        self.store.append_message(user_id, "user", text)
+        self.store.append_message(user_id, "user", text, env=env_key)
         reply = await self.analyst.ask(
             text,
             facts,
@@ -223,15 +248,17 @@ class AssistantService:
             user_id,
             "assistant",
             reply.answer,
+            env=env_key,
             model=reply.model,
             latency_ms=reply.latency_ms,
         )
         return {
             "ok": reply.ok,
+            "env": env_key,
             "status": self.get_status(),
             "reply": assistant_msg,
             "error": reply.error or None,
-            "messages": self.store.get_history(user_id, limit=HISTORY_CONTEXT_LIMIT),
+            "messages": self.store.get_history(user_id, limit=HISTORY_CONTEXT_LIMIT, env=env_key),
         }
 
     async def aclose(self) -> None:

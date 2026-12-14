@@ -75,12 +75,46 @@ def build_main_reply_keyboard() -> dict[str, Any]:
     }
 
 
-def format_welcome_message(portfolio: PortfolioSnapshot) -> str:
+def with_env_badge(text: str, env_badge: str = "") -> str:
+    """Prefix Telegram HTML messages with `[LIVE · DRY-RUN]` / `[LIVE]` when running the Live hub."""
+    badge = (env_badge or "").strip()
+    if not badge:
+        return text
+    prefix = f"<code>{esc(badge)}</code> "
+    if text.startswith(prefix) or badge in text[:80]:
+        return text
+    return f"{prefix}{text}"
+
+
+def format_welcome_message(
+    portfolio: PortfolioSnapshot,
+    *,
+    hub_title: str = "PolyHub Control",
+    env_badge: str = "",
+) -> str:
     active_cnt = sum(1 for b in portfolio.bots if b.is_active)
+    bots_line = " · ".join(f"{b.target.emoji} {esc(b.target.name)}" for b in portfolio.bots)
+    if env_badge:
+        mode_note = (
+            f"🛡 Режим исполнения: <b>{esc(env_badge)}</b> "
+            f"(полная проверка прокси <code>poly-riga</code>, минималки ≥5 акций и валидация ордеров без отправки POST /order в биржу).\n"
+            if "DRY" in env_badge.upper()
+            else f"⚡ Режим исполнения: <b>{esc(env_badge)}</b> (реальная торговля через CLOB).\n"
+        )
+        return (
+            f"🎛 <b>{esc(hub_title)}</b> · <code>{esc(env_badge)}</code>\n\n"
+            f"Подключены изолированные Live-стратегии (<b>{len(portfolio.bots)}</b>, <code>:ro</code>):\n"
+            f"{bots_line}\n\n"
+            f"💼 Депозит (Live): <b>{fmt_usd(portfolio.initial_deposit_usd, 0)}</b> · "
+            f"Активно ботов: <b>{active_cnt}/{len(portfolio.bots)}</b>\n"
+            f"{mode_note}"
+            f"🧠 Ежедневный AI-разбор в 22:00 Томск настроен отдельно по Live-счёту.\n\n"
+            "Используйте постоянное меню ниже 👇"
+        )
     return (
-        "🎛 <b>PolyHub Control — Единый центр управления</b>\n\n"
+        f"🎛 <b>{esc(hub_title)} — Единый центр управления</b>\n\n"
         f"Подключены все <b>{len(portfolio.bots)} стратегии</b> в режиме чтения (<code>:ro</code>):\n"
-        f"🔵 Копитрейдер · 🟢 Погода v2 · 🟣 Крипто-опционы · 🟠 Спорт-Value\n\n"
+        f"{bots_line or '🔵 Копитрейдер · 🟢 Погода v2 · 🟣 Крипто-опционы · 🟠 Спорт-Value'}\n\n"
         f"💼 Депозит (Paper): <b>{fmt_usd(portfolio.initial_deposit_usd, 0)}</b> · "
         f"Активно ботов: <b>{active_cnt}/{len(portfolio.bots)}</b>\n"
         f"🔔 Старые чаты отключены — все живые сделки, расчёты и Kill-Switch теперь приходят сюда.\n\n"

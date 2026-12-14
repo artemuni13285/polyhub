@@ -26,12 +26,14 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
-export function fetchSnapshot(): Promise<DashboardSnapshot> {
-  return requestJson<DashboardSnapshot>('/api/snapshot');
+export function fetchSnapshot(env: 'paper' | 'live' = 'paper'): Promise<DashboardSnapshot> {
+  return requestJson<DashboardSnapshot>(`/api/snapshot?env=${encodeURIComponent(env)}`);
 }
 
-export function triggerRefresh(): Promise<DashboardSnapshot> {
-  return requestJson<DashboardSnapshot>('/api/refresh', { method: 'POST' });
+export function triggerRefresh(env: 'paper' | 'live' = 'paper'): Promise<DashboardSnapshot> {
+  return requestJson<DashboardSnapshot>(`/api/refresh?env=${encodeURIComponent(env)}`, {
+    method: 'POST',
+  });
 }
 
 export function toggleBotState(
@@ -276,32 +278,40 @@ export interface AssistantStatus {
   credentials_hint?: string;
 }
 
-export function fetchAssistantHistory(): Promise<{
+export function fetchAssistantHistory(env: 'paper' | 'live' = 'paper'): Promise<{
   ok: boolean;
+  env?: 'paper' | 'live';
   status: AssistantStatus;
   messages: AssistantMessage[];
 }> {
-  return requestJson('/api/assistant/history');
+  return requestJson(`/api/assistant/history?env=${encodeURIComponent(env)}`);
 }
 
-export function sendAssistantMessage(message: string): Promise<{
+export function sendAssistantMessage(
+  message: string,
+  env: 'paper' | 'live' = 'paper'
+): Promise<{
   ok: boolean;
+  env?: 'paper' | 'live';
   status: AssistantStatus;
   reply: AssistantMessage;
   error?: string | null;
   messages: AssistantMessage[];
 }> {
-  return requestJson('/api/assistant/chat', {
+  return requestJson(`/api/assistant/chat?env=${encodeURIComponent(env)}`, {
     method: 'POST',
-    body: JSON.stringify({ message }),
+    body: JSON.stringify({ message, env }),
   });
 }
 
-export function clearAssistantHistory(): Promise<{
+export function clearAssistantHistory(env: 'paper' | 'live' = 'paper'): Promise<{
   ok: boolean;
+  env?: 'paper' | 'live';
   deleted: number;
   status: AssistantStatus;
   messages: AssistantMessage[];
 }> {
-  return requestJson('/api/assistant/history', { method: 'DELETE' });
+  return requestJson(`/api/assistant/history?env=${encodeURIComponent(env)}`, {
+    method: 'DELETE',
+  });
 }

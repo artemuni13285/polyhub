@@ -9,6 +9,12 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_REGISTRY_PATH = BASE_DIR / "bots_registry.json"
 
 BOT_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+ALLOWED_ENVS = frozenset({"paper", "live"})
+
+
+def normalize_env(raw: str | None) -> str:
+    val = str(raw or "paper").strip().lower()
+    return val if val in ALLOWED_ENVS else "paper"
 
 NEW_BOT_TEMPLATE: dict[str, Any] = {
     "id": "avito_radar",
@@ -53,13 +59,32 @@ class BotRegistry:
         except (TypeError, ValueError):
             return 30
 
-    def get_bots(self) -> list[dict[str, Any]]:
-        return [b for b in self.load().get("bots", []) if isinstance(b, dict)]
+    def get_bots(self, env: str | None = None) -> list[dict[str, Any]]:
+        bots = [b for b in self.load().get("bots", []) if isinstance(b, dict)]
+        if env is None:
+            return bots
+        target = normalize_env(env)
+        return [b for b in bots if normalize_env(b.get("env")) == target]
 
-    def get_bot(self, bot_id: str) -> dict[str, Any] | None:
+    def get_registry_for_env(self, env: str = "paper") -> dict[str, Any]:
+        reg = dict(self.load())
+        target = normalize_env(env)
+        reg["env"] = target
+        reg["bots"] = [
+            b
+            for b in reg.get("bots", [])
+            if isinstance(b, dict) and normalize_env(b.get("env")) == target
+        ]
+        return reg
+
+    def get_bot_env(self, bot_id: str) -> str:
+        bot = self.get_bot(bot_id)
+        return normalize_env(bot.get("env") if bot else "paper")
+
+    def get_bot(self, bot_id: str, env: str | None = None) -> dict[str, Any] | None:
         if not BOT_ID_RE.match(bot_id):
             return None
-        for b in self.get_bots():
+        for b in self.get_bots(env=env):
             if b.get("id") == bot_id:
                 return b
         return None

@@ -776,6 +776,10 @@ export const fr: TranslationDict = {
         label: 'Entrées max par cycle',
         tip: 'Nombre maximal de nouvelles positions par cycle de scan.',
       },
+      max_city_total_exposure_usd: {
+        label: 'Limite par ville toutes dates ($)',
+        tip: 'Exposition cumulée maximale sur la même ville tous horizons confondus (+0d/+1d/+2d).',
+      },
       min_net_edge_pct: {
         label: 'Avantage net min (Edge, %)',
         tip: 'Écart minimal requis entre la probabilité du modèle et le prix du marché.',

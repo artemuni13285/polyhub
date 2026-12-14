@@ -173,6 +173,16 @@ class SimDatabase:
                  WHERE status = 'OPEN'
                 """
             )
+        if "execution_status" not in pcols:
+            await self._conn.execute(
+                "ALTER TABLE positions ADD COLUMN execution_status TEXT NOT NULL DEFAULT 'paper';"
+            )
+        tcur = await self._conn.execute("PRAGMA table_info(trades_log);")
+        tcols = {row["name"] for row in await tcur.fetchall()}
+        if "execution_status" not in tcols:
+            await self._conn.execute(
+                "ALTER TABLE trades_log ADD COLUMN execution_status TEXT NOT NULL DEFAULT 'paper';"
+            )
         await self._conn.commit()
 
     async def close(self) -> None:
@@ -762,8 +772,8 @@ class SimDatabase:
                     INSERT INTO positions (
                         bot_id, condition_id, market_question, token_id, outcome,
                         shares, avg_entry_price, cost_usd, source_wallet,
-                        status, opened_at, closed_at, buy_count
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, NULL, 1)
+                        status, opened_at, closed_at, buy_count, execution_status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, NULL, 1, ?)
                     """,
                     (
                         bot_id,
@@ -776,6 +786,7 @@ class SimDatabase:
                         gross_usd,
                         wallet_norm,
                         now,
+                        execution_status,
                     ),
                 )
 
@@ -817,6 +828,7 @@ class SimDatabase:
         min_cash_reserve_usd: float,
         dedup_cooldown_sec: float = 0.0,
         note: str = "",
+        execution_status: str = "paper",
     ) -> tuple[bool, float, str | None, str]:
         """Atomically verify all market/dedup/cash guards and commit BUY inside BEGIN IMMEDIATE.
 
@@ -938,8 +950,8 @@ class SimDatabase:
                     bot_id, timestamp, action, source_wallet, tx_hash,
                     market_question, token_id, outcome,
                     wallet_price, sim_price, slippage_pct,
-                    size_usd, shares, fee_usd, pnl_usd, note
-                ) VALUES (?, ?, 'BUY', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?)
+                    size_usd, shares, fee_usd, pnl_usd, note, execution_status
+                ) VALUES (?, ?, 'BUY', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?)
                 """,
                 (
                     bot_id,
@@ -956,6 +968,7 @@ class SimDatabase:
                     shares,
                     fee_usd,
                     note,
+                    execution_status,
                 ),
             )
             if cur.rowcount == 0:
@@ -1010,8 +1023,8 @@ class SimDatabase:
                     INSERT INTO positions (
                         bot_id, condition_id, market_question, token_id, outcome,
                         shares, avg_entry_price, cost_usd, source_wallet,
-                        status, opened_at, closed_at, buy_count
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, NULL, 1)
+                        status, opened_at, closed_at, buy_count, execution_status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, NULL, 1, ?)
                     """,
                     (
                         bot_id,
@@ -1024,6 +1037,7 @@ class SimDatabase:
                         gross_usd,
                         wallet_norm,
                         now,
+                        execution_status,
                     ),
                 )
 
@@ -1062,6 +1076,7 @@ class SimDatabase:
         cost_basis_sold: float,
         close_completely: bool,
         note: str = "",
+        execution_status: str = "paper",
     ) -> tuple[bool, float, float]:
         """Atomically record SELL trade, credit cash, reduce/close position.
 
@@ -1077,8 +1092,8 @@ class SimDatabase:
                     bot_id, timestamp, action, source_wallet, tx_hash,
                     market_question, token_id, outcome,
                     wallet_price, sim_price, slippage_pct,
-                    size_usd, shares, fee_usd, pnl_usd, note
-                ) VALUES (?, ?, 'SELL', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    size_usd, shares, fee_usd, pnl_usd, note, execution_status
+                ) VALUES (?, ?, 'SELL', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     bot_id,
@@ -1096,6 +1111,7 @@ class SimDatabase:
                     fee_usd,
                     pnl_usd,
                     note,
+                    execution_status,
                 ),
             )
 

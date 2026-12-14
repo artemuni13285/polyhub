@@ -1,0 +1,20 @@
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    EXECUTION_MODE=LIVE_DRY_RUN \
+    LIVE_DRY_RUN=true
+
+WORKDIR /app
+
+COPY poly_weather/requirements.txt poly_weather/requirements-live.txt ./
+RUN pip install --no-cache-dir -r requirements-live.txt
+
+COPY shared ./shared
+COPY poly_weather/src ./src
+COPY poly_weather/bot_poly_weather.py poly_weather/stations.json ./
+
+RUN mkdir -p /app/data /app/secrets
+
+CMD ["python", "bot_poly_weather.py"]

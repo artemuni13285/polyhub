@@ -97,8 +97,9 @@ def _enrich_db_extras(db_paths: dict[str, str]) -> dict[str, Any]:
     cut_24h = now_utc - timedelta(hours=24)
     cut_7d = now_utc - timedelta(days=7)
 
-    # 1. poly_copy: whale slippage + BUY counts
-    copy_conn = _open_sqlite_ro(db_paths.get("poly_copy", ""))
+    # 1. poly_copy / live_poly_copy: whale slippage + BUY counts
+    copy_db_path = db_paths.get("poly_copy") or db_paths.get("live_poly_copy") or ""
+    copy_conn = _open_sqlite_ro(copy_db_path)
     if copy_conn is not None:
         try:
             tbls = _get_tables(copy_conn)
@@ -139,8 +140,9 @@ def _enrich_db_extras(db_paths: dict[str, str]) -> dict[str, Any]:
         finally:
             copy_conn.close()
 
-    # 2. poly_weather: city & horizon calibration (model_prob vs actual winrate)
-    w_conn = _open_sqlite_ro(db_paths.get("poly_weather", ""))
+    # 2. poly_weather / live_poly_weather: city & horizon calibration (model_prob vs actual winrate)
+    weather_db_path = db_paths.get("poly_weather") or db_paths.get("live_poly_weather") or ""
+    w_conn = _open_sqlite_ro(weather_db_path)
     if w_conn is not None:
         try:
             tbls = _get_tables(w_conn)
@@ -431,7 +433,8 @@ def build_facts_from_snapshot(
             }
         )
 
-        if bid == "poly_copy":
+        mtype = str(b.get("module_type") or "")
+        if bid in ("poly_copy", "live_poly_copy") or mtype == "poly_copy":
             slip_map = extras["copy_whale_slippage"]
             for w in det.get("wallets") or []:
                 addr = str(w.get("address") or w.get("wallet") or "").lower()
@@ -511,7 +514,7 @@ def build_facts_from_snapshot(
                 reverse=True,
             )
 
-        elif bid == "poly_weather":
+        elif bid in ("poly_weather", "live_poly_weather") or mtype == "poly_weather":
             weather_detail = {
                 "calibration": extras["weather_calibration"],
                 "by_horizon": extras["weather_horizon_stats"],
@@ -575,12 +578,21 @@ def build_facts_from_snapshot(
             top_10_open.append(item)
 
     geo = (snapshot.get("system") or {}).get("geoblock") or {}
+    snap_env = str(snapshot.get("env") or "paper").strip().lower()
+    live_exec_mode = str(snapshot.get("live_execution_mode") or "").strip().upper()
+    if snap_env == "live":
+        portfolio_mode = live_exec_mode or "LIVE_DRY_RUN"
+    else:
+        portfolio_mode = "PAPER_SIMULATION"
 
     return {
         "generated_at_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "env": snap_env,
+        "live_execution_mode": live_exec_mode or None,
         "min_sample_size_rule": MIN_SAMPLE_SIZE,
         "portfolio": {
-            "mode": "PAPER_SIMULATION",
+            "env": snap_env,
+            "mode": portfolio_mode,
             "initial_deposit_usd": _r2(init_total),
             "current_mtm_equity_usd": mtm_total,
             "realized_balance_excl_open_usd": _r2(init_total + realized_total),
@@ -664,13 +676,15 @@ def build_facts_from_sqlite(
             for p in b.closed_positions
         ]
         details: dict[str, Any] = {}
-        if bid == "poly_copy":
+        mtype = str(getattr(b.target, "module_type", "") or "")
+        if bid in ("poly_copy", "live_poly_copy") or mtype == "poly_copy":
             details["wallets"] = b.top_whales
         elif bid == "poly_sport":
             details["last_scan_summary"] = b.sport_summary
         bots_list.append(
             {
                 "id": bid,
+                "module_type": mtype,
                 "name": b.target.name,
                 "db_path": db_paths.get(bid, b.target.db_path),
                 "state": {"is_active": b.is_active, "pause_reason": b.pause_reason},
@@ -690,7 +704,9 @@ def build_facts_from_sqlite(
             }
         )
 
+    inferred_env = "live" if any(str(b.get("id", "")).startswith("live_") for b in bots_list) else "paper"
     pseudo_snapshot = {
+        "env": inferred_env,
         "summary": {
             "initial_balance_usd": portfolio.initial_deposit_usd,
             "cash_usd": portfolio.cash_usd,

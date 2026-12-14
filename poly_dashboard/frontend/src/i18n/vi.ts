@@ -776,6 +776,10 @@ export const vi: TranslationDict = {
         label: 'Số lệnh mới tối đa / chu kỳ',
         tip: 'Giới hạn số lượng giao dịch mở trong một lượt quét.',
       },
+      max_city_total_exposure_usd: {
+        label: 'Giới hạn theo thành phố mọi ngày ($)',
+        tip: 'Tổng vốn mở tối đa cho cùng một thành phố trên mọi khung ngày (+0d/+1d/+2d).',
+      },
       min_net_edge_pct: {
         label: 'Lợi thế ròng tối thiểu (%)',
         tip: 'Mức chênh lệch tối thiểu giữa mô hình và giá thị trường để vào lệnh.',

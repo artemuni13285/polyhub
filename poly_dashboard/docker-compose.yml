@@ -21,6 +21,7 @@ services:
       - /root/sim_bots/poly_crypto:/root/sim_bots/poly_crypto
       - /root/sim_bots/poly_sport:/root/sim_bots/poly_sport
       - /root/sim_bots/poly_news:/root/sim_bots/poly_news:ro
+      - /root/live_bots:/root/live_bots
       - /var/run/docker.sock:/var/run/docker.sock
     networks:
       - default

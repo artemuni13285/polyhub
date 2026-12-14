@@ -45,10 +45,150 @@ from src.telegram_bot import (
     short_addr,
 )
 
+# Ensure shared/clob_executor is importable both in Docker (/app/shared) and local repo root
+_REPO_ROOT = Path(__file__).resolve().parent
+if (_REPO_ROOT / "shared").is_dir() and str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from shared.clob_executor import (  # noqa: E402
+    ClobExecutor,
+    ClobExecutorConfig,
+    load_live_credentials,
+    mask_proxy_url,
+)
+
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 logger = logging.getLogger("poly_copy")
+
+
+@dataclass(frozen=True, slots=True)
+class SellPlan:
+    action: str  # "SELL" | "SKIP_SELL_DUST"
+    shares_to_sell: float
+    close_completely: bool
+    reason: str
+
+
+def plan_sell_execution(
+    pos_shares: float,
+    sell_ratio: float,
+    *,
+    min_shares: float = 5.0,
+    enforce_dust_guard: bool = True,
+) -> SellPlan:
+    """Apply Polymarket CLOB dust-sell protection (>= 5 shares) for Live mode.
+
+    Rules when `enforce_dust_guard=True`:
+    - If total `pos_shares < min_shares`: skip with `SKIP_SELL_DUST`.
+    - If `sell_ratio >= 0.999`: sell 100% (`pos_shares`).
+    - If partial `shares_to_sell < min_shares`:
+      - when `sell_ratio < 0.50` -> skip (`SKIP_SELL_DUST`),
+      - when `sell_ratio >= 0.50` -> upgrade to 100% full exit.
+    - If remaining shares after partial sell would be `0 < remaining < min_shares`:
+      - upgrade to 100% full exit so no unsellable dust remains.
+    """
+    pos_sh = max(0.0, float(pos_shares))
+    ratio = max(0.0, min(1.0, float(sell_ratio)))
+    if not enforce_dust_guard or min_shares <= 0.0:
+        return SellPlan(
+            action="SELL",
+            shares_to_sell=pos_sh * ratio,
+            close_completely=(ratio >= 0.999),
+            reason="paper_proportional",
+        )
+
+    if pos_sh < min_shares - 1e-6:
+        return SellPlan(
+            action="SKIP_SELL_DUST",
+            shares_to_sell=0.0,
+            close_completely=False,
+            reason=f"pos_below_clob_min ({pos_sh:.2f} < {min_shares:.1f} shares)",
+        )
+
+    if ratio >= 0.999:
+        return SellPlan(
+            action="SELL",
+            shares_to_sell=pos_sh,
+            close_completely=True,
+            reason="full_exit",
+        )
+
+    desired = pos_sh * ratio
+    remaining = pos_sh - desired
+
+    if desired < min_shares - 1e-6:
+        if ratio < 0.50:
+            return SellPlan(
+                action="SKIP_SELL_DUST",
+                shares_to_sell=0.0,
+                close_completely=False,
+                reason=(
+                    f"partial_sell_dust (ratio={ratio:.0%} < 50%, "
+                    f"shares={desired:.2f} < {min_shares:.1f})"
+                ),
+            )
+        return SellPlan(
+            action="SELL",
+            shares_to_sell=pos_sh,
+            close_completely=True,
+            reason=(
+                f"dust_upgraded_full_exit (ratio={ratio:.0%} >= 50%, "
+                f"partial={desired:.2f} < {min_shares:.1f})"
+            ),
+        )
+
+    if remaining > 1e-6 and remaining < min_shares - 1e-6:
+        return SellPlan(
+            action="SELL",
+            shares_to_sell=pos_sh,
+            close_completely=True,
+            reason=(
+                f"remainder_dust_upgraded_full_exit (rem={remaining:.2f} < {min_shares:.1f})"
+            ),
+        )
+
+    return SellPlan(
+        action="SELL",
+        shares_to_sell=desired,
+        close_completely=False,
+        reason=f"partial_sell_ok ({desired:.2f} sh, rem={remaining:.2f} sh)",
+    )
+
+
+def evaluate_sell_slippage(
+    slippage_pct: float,
+    vwap_price: float,
+    wallet_price: float,
+    *,
+    max_sell_slippage_pct: float = 5.0,
+    block_non_emergency: bool = False,
+) -> tuple[bool, bool, str]:
+    """Evaluate SELL slippage without ever blocking emergency exits crashing toward zero.
+
+    Returns (allow_sell, is_warning, note).
+    """
+    if max_sell_slippage_pct <= 0.0 or slippage_pct <= max_sell_slippage_pct + 1e-9:
+        return True, False, ""
+    is_emergency = (vwap_price <= 0.15) or (wallet_price <= 0.15)
+    if is_emergency:
+        return (
+            True,
+            True,
+            f"sell_slip_emergency_override ({slippage_pct:+.2f}% > {max_sell_slippage_pct:.1f}%, px=${vwap_price:.3f})",
+        )
+    if block_non_emergency:
+        return (
+            False,
+            True,
+            f"sell_slip_blocked ({slippage_pct:+.2f}% > {max_sell_slippage_pct:.1f}%)",
+        )
+    return (
+        True,
+        True,
+        f"sell_slip_warn ({slippage_pct:+.2f}% > {max_sell_slippage_pct:.1f}%)",
+    )
 
 
 @dataclass(slots=True)
@@ -79,12 +219,39 @@ class PortfolioSnapshot:
 class PolyCopyBot:
     """Async Paper-Mode Copy-Trading Simulator for Polymarket."""
 
-    def __init__(self, cfg: BotConfig) -> None:
+    def __init__(self, cfg: BotConfig, executor: ClobExecutor | None = None) -> None:
         self.cfg = cfg
         self.tz = ZoneInfo(cfg.timezone)
         self.db = SimDatabase(cfg.db_path)
-        self.api = PolymarketClient(timeout=15.0, max_retries=2)
+        self.api = PolymarketClient(
+            timeout=15.0,
+            max_retries=2,
+            proxy_url=cfg.proxy_url or None,
+        )
         self.tg = TelegramNotifier(cfg.telegram_bot_token, cfg.telegram_chat_id)
+        if executor is not None:
+            self.executor: ClobExecutor | None = executor
+        elif cfg.execution_mode in ("LIVE_DRY_RUN", "MICRO_LIVE"):
+            creds = load_live_credentials()
+            eff_proxy = cfg.proxy_url or creds.proxy_url
+            if eff_proxy and not cfg.proxy_url:
+                cfg.proxy_url = eff_proxy
+                self.api = PolymarketClient(timeout=15.0, max_retries=2, proxy_url=eff_proxy)
+            hard_cap = cfg.max_order_usd if cfg.max_order_usd > 0 else max(cfg.trade_size_usd * 1.5, 10.0)
+            self.executor = ClobExecutor(
+                ClobExecutorConfig(
+                    execution_mode=cfg.execution_mode,
+                    proxy_url=eff_proxy,
+                    require_proxy=True,
+                    min_shares=max(5.0, cfg.min_sell_shares),
+                    max_order_usd=hard_cap,
+                    fee_rate_bps=int(round(cfg.fee_rate * 10_000)),
+                    max_consecutive_errors=cfg.max_consecutive_api_errors,
+                ),
+                credentials=creds,
+            )
+        else:
+            self.executor = None
 
         self.stop_event = asyncio.Event()
         self._trade_lock = asyncio.Lock()
@@ -97,6 +264,14 @@ class PolyCopyBot:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._consecutive_api_errors: int = 0
         self._wallet_labels: dict[str, str] = {}
+
+    @property
+    def _execution_status_label(self) -> str:
+        if self.cfg.execution_mode == "LIVE_DRY_RUN":
+            return "dry_run"
+        if self.cfg.execution_mode == "MICRO_LIVE":
+            return "live"
+        return "paper"
 
     def _today_local_str(self) -> str:
         return datetime.now(self.tz).strftime("%Y-%m-%d")
@@ -140,9 +315,11 @@ class PolyCopyBot:
             self._config_mtime = None
 
         logger.info(
-            "Инициализировано состояние бота %s: cash=$%.2f, peak=$%.2f, active=%s, wallets=%d, "
+            "Инициализировано состояние бота %s [mode=%s, proxy=%s]: cash=$%.2f, peak=$%.2f, active=%s, wallets=%d, "
             "trade_size=$%.2f, max_per_market=%dx/$%.2f, dedup=%.0fs, max_open_per_whale=%d, poll=%.1fs (step=%.2fs)",
             state.bot_id,
+            self.cfg.execution_mode,
+            mask_proxy_url(self.cfg.proxy_url) or "direct",
             state.cash_usd,
             state.peak_equity_usd,
             state.is_active,
@@ -1226,6 +1403,62 @@ class PolyCopyBot:
                     )
                     return
 
+                exec_price = sim.vwap_price
+                exec_gross_usd = sim.gross_usd
+                exec_shares = sim.shares
+                exec_fee_usd = sim.fee_usd
+                exec_note = f"levels={sim.levels_used}, whale_usd={whale_usdc:.2f}"
+
+                if self.executor is not None:
+                    order_res = await self.executor.place_order(
+                        token_id=token_id,
+                        side="BUY",
+                        price=sim.vwap_price,
+                        size_usd=sim.gross_usd,
+                        order_type=self.cfg.live_order_type,
+                        market_label=question,
+                    )
+                    if order_res.kill_switch_triggered:
+                        await self.db.set_bot_active(
+                            self.cfg.bot_id,
+                            False,
+                            f"KILL-SWITCH: {order_res.kill_switch_reason}",
+                        )
+                        logger.error("KILL-SWITCH triggered by CLOB executor: %s", order_res.kill_switch_reason)
+                    if not order_res.ok:
+                        await self.db.record_skip(
+                            bot_id=self.cfg.bot_id,
+                            action=order_res.reason or "SKIP_LIVE_REJECTED",
+                            source_wallet=wallet.address,
+                            tx_hash=tx_hash,
+                            market_question=question,
+                            token_id=token_id,
+                            outcome=outcome,
+                            wallet_price=wallet_price,
+                            sim_price=sim.vwap_price,
+                            slippage_pct=sim.slippage_pct,
+                            size_usd=self.cfg.trade_size_usd,
+                            note=f"clob_{order_res.reason}: {order_res.error}",
+                        )
+                        logger.warning(
+                            "%s [%s] %s (%s): %s",
+                            order_res.reason or "SKIP_LIVE_REJECTED",
+                            wallet.label,
+                            question[:50],
+                            outcome,
+                            order_res.error,
+                        )
+                        return
+                    if not order_res.dry_run and order_res.shares > 0:
+                        exec_price = order_res.fill_price
+                        exec_gross_usd = order_res.filled_usd
+                        exec_shares = order_res.shares
+                        exec_fee_usd = order_res.fee_usd
+                    exec_note = (
+                        f"exec={self._execution_status_label};oid={order_res.order_id};"
+                        f"signed={int(order_res.signed)};{exec_note}"
+                    )
+
                 committed, new_cash, reject_action, reject_reason = await self.db.commit_buy_atomic(
                     bot_id=self.cfg.bot_id,
                     source_wallet=wallet.address,
@@ -1235,17 +1468,18 @@ class PolyCopyBot:
                     token_id=token_id,
                     outcome=outcome,
                     wallet_price=wallet_price,
-                    sim_price=sim.vwap_price,
+                    sim_price=exec_price,
                     slippage_pct=sim.slippage_pct,
-                    gross_usd=sim.gross_usd,
-                    shares=sim.shares,
-                    fee_usd=sim.fee_usd,
+                    gross_usd=exec_gross_usd,
+                    shares=exec_shares,
+                    fee_usd=exec_fee_usd,
                     max_buys_per_market=self.cfg.max_buys_per_market,
                     max_usd_per_market=self.cfg.effective_max_usd_per_market,
                     max_total_open_usd=self.cfg.max_total_open_usd,
                     min_cash_reserve_usd=self.cfg.min_cash_reserve_usd,
                     dedup_cooldown_sec=self.cfg.market_dedup_cooldown_sec,
-                    note=f"levels={sim.levels_used}, whale_usd={whale_usdc:.2f}",
+                    note=exec_note,
+                    execution_status=self._execution_status_label,
                 )
 
                 if not committed and reject_action:
@@ -1439,7 +1673,38 @@ class PolyCopyBot:
                 if pos is None or pos.shares <= 1e-9:
                     return
 
-                shares_to_sell = pos.shares * sell_ratio
+                enforce_dust = self.executor is not None
+                sell_plan = plan_sell_execution(
+                    pos.shares,
+                    sell_ratio,
+                    min_shares=self.cfg.min_sell_shares,
+                    enforce_dust_guard=enforce_dust,
+                )
+                if sell_plan.action == "SKIP_SELL_DUST":
+                    await self.db.record_skip(
+                        bot_id=self.cfg.bot_id,
+                        action="SKIP_SELL_DUST",
+                        source_wallet=wallet.address,
+                        tx_hash=tx_hash,
+                        market_question=pos.market_question,
+                        token_id=token_id,
+                        outcome=pos.outcome,
+                        wallet_price=wallet_price,
+                        sim_price=wallet_price,
+                        slippage_pct=0.0,
+                        size_usd=pos.cost_usd * sell_ratio,
+                        note=sell_plan.reason,
+                    )
+                    logger.info(
+                        "SKIP_SELL_DUST [%s] %s [%s]: %s",
+                        wallet.label,
+                        pos.market_question[:50],
+                        pos.outcome,
+                        sell_plan.reason,
+                    )
+                    return
+
+                shares_to_sell = sell_plan.shares_to_sell
                 sim = simulate_sell_from_book(
                     book=book,
                     shares_to_sell=shares_to_sell,
@@ -1455,9 +1720,91 @@ class PolyCopyBot:
                     )
                     return
 
-                actual_fraction = min(1.0, sim.shares_sold / pos.shares)
-                close_completely = (pos.shares - sim.shares_sold <= 1e-5) or (
-                    sell_ratio >= 0.999 and sim.shares_sold >= pos.shares - 1e-5
+                allow_sell, slip_warn, slip_note = evaluate_sell_slippage(
+                    sim.slippage_pct,
+                    sim.vwap_price,
+                    wallet_price,
+                    max_sell_slippage_pct=self.cfg.max_sell_slippage_pct,
+                    block_non_emergency=self.cfg.block_sell_on_high_slippage,
+                )
+                if slip_warn:
+                    logger.warning(
+                        "SELL slippage alert [%s] %s [%s]: %s",
+                        wallet.label,
+                        pos.market_question[:50],
+                        pos.outcome,
+                        slip_note,
+                    )
+                if not allow_sell:
+                    await self.db.record_skip(
+                        bot_id=self.cfg.bot_id,
+                        action="SKIP_SELL_SLIPPAGE",
+                        source_wallet=wallet.address,
+                        tx_hash=tx_hash,
+                        market_question=pos.market_question,
+                        token_id=token_id,
+                        outcome=pos.outcome,
+                        wallet_price=wallet_price,
+                        sim_price=sim.vwap_price,
+                        slippage_pct=sim.slippage_pct,
+                        size_usd=sim.gross_usd,
+                        note=slip_note,
+                    )
+                    return
+
+                exec_sell_price = sim.vwap_price
+                exec_sell_shares = sim.shares_sold
+                exec_gross_usd = sim.gross_usd
+                exec_fee_usd = sim.fee_usd
+                exec_net_usd = sim.net_usd
+                note_parts = [f"ratio={min(1.0, sim.shares_sold / pos.shares):.2%}", sell_plan.reason, sim.reason]
+                if slip_note:
+                    note_parts.append(slip_note)
+
+                if self.executor is not None:
+                    sell_res = await self.executor.place_order(
+                        token_id=token_id,
+                        side="SELL",
+                        price=sim.vwap_price,
+                        size_usd=sim.gross_usd,
+                        shares=sim.shares_sold,
+                        order_type="FAK",
+                        market_label=pos.market_question,
+                    )
+                    if sell_res.kill_switch_triggered:
+                        await self.db.set_bot_active(
+                            self.cfg.bot_id,
+                            False,
+                            f"KILL-SWITCH: {sell_res.kill_switch_reason}",
+                        )
+                    if not sell_res.ok:
+                        await self.db.record_skip(
+                            bot_id=self.cfg.bot_id,
+                            action=sell_res.reason or "SKIP_SELL_REJECTED",
+                            source_wallet=wallet.address,
+                            tx_hash=tx_hash,
+                            market_question=pos.market_question,
+                            token_id=token_id,
+                            outcome=pos.outcome,
+                            wallet_price=wallet_price,
+                            sim_price=sim.vwap_price,
+                            slippage_pct=sim.slippage_pct,
+                            size_usd=sim.gross_usd,
+                            note=f"clob_sell_{sell_res.reason}: {sell_res.error}",
+                        )
+                        return
+                    if not sell_res.dry_run and sell_res.shares > 0:
+                        exec_sell_price = sell_res.fill_price
+                        exec_sell_shares = sell_res.shares
+                        exec_gross_usd = sell_res.filled_usd
+                        exec_fee_usd = sell_res.fee_usd
+                        exec_net_usd = max(0.0, exec_gross_usd - exec_fee_usd)
+                    note_parts.insert(0, f"exec={self._execution_status_label};oid={sell_res.order_id}")
+
+                actual_fraction = min(1.0, exec_sell_shares / pos.shares)
+                close_completely = (pos.shares - exec_sell_shares <= 1e-5) or (
+                    (sell_plan.close_completely or sell_ratio >= 0.999)
+                    and exec_sell_shares >= pos.shares - 1e-5
                 )
                 cost_basis_sold = pos.cost_usd if close_completely else (pos.cost_usd * actual_fraction)
 
@@ -1470,15 +1817,16 @@ class PolyCopyBot:
                     token_id=token_id,
                     outcome=pos.outcome,
                     wallet_price=wallet_price,
-                    sim_price=sim.vwap_price,
+                    sim_price=exec_sell_price,
                     slippage_pct=sim.slippage_pct,
-                    shares_sold=sim.shares_sold,
-                    gross_proceeds_usd=sim.gross_usd,
-                    net_proceeds_usd=sim.net_usd,
-                    fee_usd=sim.fee_usd,
+                    shares_sold=exec_sell_shares,
+                    gross_proceeds_usd=exec_gross_usd,
+                    net_proceeds_usd=exec_net_usd,
+                    fee_usd=exec_fee_usd,
                     cost_basis_sold=cost_basis_sold,
                     close_completely=close_completely,
-                    note=f"ratio={actual_fraction:.2%}, {sim.reason}",
+                    note="; ".join(p for p in note_parts if p),
+                    execution_status=self._execution_status_label,
                 )
 
                 if committed:

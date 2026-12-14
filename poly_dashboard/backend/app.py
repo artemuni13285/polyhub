@@ -17,7 +17,7 @@ from pydantic import BaseModel
 from .assistant import AssistantService
 from .auth import AuthStore, LoginRateLimiter, SESSION_COOKIE_NAME, SESSION_TTL_DAYS, env_flag
 from .bot_settings import BotSettingsManager
-from .registry import BASE_DIR, BotRegistry
+from .registry import BASE_DIR, BotRegistry, normalize_env
 from .ssh_client import TelemetryManager
 from .wallet import WalletStore, mask_proxy_url, utc_now_iso
 
@@ -89,6 +89,7 @@ class WhaleToggleRequest(BaseModel):
 
 class AssistantChatRequest(BaseModel):
     message: str
+    env: str | None = None
 
 logging.basicConfig(
     level=logging.INFO,
@@ -543,16 +544,22 @@ def create_app(
         }
 
     @app.get("/api/snapshot")
-    async def api_snapshot(request: Request) -> dict[str, Any]:
+    async def api_snapshot(
+        request: Request,
+        env: str = Query(default="paper"),
+    ) -> dict[str, Any]:
         if auth_required_all:
             _require_auth(request)
-        return await mgr.get_snapshot()
+        return await mgr.get_snapshot(env=normalize_env(env))
 
     @app.post("/api/refresh")
-    async def api_refresh(request: Request) -> dict[str, Any]:
+    async def api_refresh(
+        request: Request,
+        env: str = Query(default="paper"),
+    ) -> dict[str, Any]:
         if auth_required_all:
             _require_auth(request)
-        return await mgr.refresh(force=True)
+        return await mgr.refresh(force=True, env=normalize_env(env))
 
     @app.get("/api/registry")
     async def api_registry(request: Request) -> dict[str, Any]:
@@ -561,14 +568,20 @@ def create_app(
         return reg.get_onboarding_info()
 
     @app.get("/api/bots/{bot_id}")
-    async def api_bot_detail(bot_id: str, request: Request) -> dict[str, Any]:
+    async def api_bot_detail(
+        bot_id: str,
+        request: Request,
+        env: str | None = Query(default=None),
+    ) -> dict[str, Any]:
         if auth_required_all:
             _require_auth(request)
-        snap = await mgr.get_snapshot()
+        target_env = normalize_env(env) if env is not None else reg.get_bot_env(bot_id)
+        snap = await mgr.get_snapshot(env=target_env)
         bot = next((b for b in snap.get("bots", []) if b.get("id") == bot_id), None)
         if bot is None:
-            raise HTTPException(status_code=404, detail=f"Bot '{bot_id}' not found")
+            raise HTTPException(status_code=404, detail=f"Bot '{bot_id}' not found in env '{target_env}'")
         return {
+            "env": target_env,
             "collected_at": snap.get("collected_at"),
             "ssh": snap.get("ssh"),
             "bot": bot,
@@ -609,7 +622,7 @@ def create_app(
                 user_label=user_label,
             )
             if res.get("restarted"):
-                await mgr.refresh(force=True)
+                await mgr.refresh(force=True, env=reg.get_bot_env(bot_id))
             return res
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -637,7 +650,7 @@ def create_app(
                 user_id=user.get("id"),
                 user_label=user_label,
             )
-            snapshot = await mgr.refresh(force=True)
+            snapshot = await mgr.refresh(force=True, env=reg.get_bot_env(bot_id))
             return {
                 "ok": True,
                 "whale": toggle_res,
@@ -679,6 +692,7 @@ def create_app(
     @app.get("/api/events")
     async def api_events(
         request: Request,
+        env: str = Query(default="paper"),
         bot_id: str | None = Query(default=None),
         action: str | None = Query(default=None),
         hide_skips: bool = Query(default=False),
@@ -687,7 +701,7 @@ def create_app(
     ) -> dict[str, Any]:
         if auth_required_all:
             _require_auth(request)
-        snap = await mgr.get_snapshot()
+        snap = await mgr.get_snapshot(env=normalize_env(env))
         events: list[dict[str, Any]] = list(snap.get("events", []))
 
         if bot_id and bot_id != "all":
@@ -717,21 +731,32 @@ def create_app(
         }
 
     @app.get("/api/assistant/history")
-    async def api_assistant_history(request: Request) -> dict[str, Any]:
+    async def api_assistant_history(
+        request: Request,
+        env: str = Query(default="paper"),
+    ) -> dict[str, Any]:
         _session, user = _require_auth(request)
-        return assistant.get_history(user["id"])
+        return assistant.get_history(user["id"], env=normalize_env(env))
 
     @app.delete("/api/assistant/history")
-    async def api_assistant_clear(request: Request) -> dict[str, Any]:
+    async def api_assistant_clear(
+        request: Request,
+        env: str = Query(default="paper"),
+    ) -> dict[str, Any]:
         _session, user = _require_auth(request)
-        return assistant.clear_history(user["id"])
+        return assistant.clear_history(user["id"], env=normalize_env(env))
 
     @app.post("/api/assistant/chat")
-    async def api_assistant_chat(body: AssistantChatRequest, request: Request) -> dict[str, Any]:
+    async def api_assistant_chat(
+        body: AssistantChatRequest,
+        request: Request,
+        env: str | None = Query(default=None),
+    ) -> dict[str, Any]:
         _session, user = _require_auth(request)
+        target_env = normalize_env(env or body.env)
         try:
-            snap = await mgr.get_snapshot()
-            return await assistant.chat(user["id"], body.message, snap)
+            snap = await mgr.get_snapshot(env=target_env)
+            return await assistant.chat(user["id"], body.message, snap, env=target_env)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except PermissionError as exc:

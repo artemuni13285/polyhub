@@ -1,3 +1,5 @@
+export type ContourEnv = 'paper' | 'live';
+
 export interface WinPotential {
   payout_usd: number;
   net_profit_usd: number;
@@ -378,6 +380,8 @@ export interface ArchivedBotSummary {
 
 export interface BotData {
   id: string;
+  env?: ContourEnv;
+  execution_mode?: string;
   name: string;
   subtitle: string;
   strategy_type: string;
@@ -494,6 +498,8 @@ export interface SshMeta {
 
 export interface DashboardSnapshot {
   schema_version: string;
+  env?: ContourEnv;
+  live_execution_mode?: string;
   collected_at: string;
   collect_duration_ms?: number;
   clob_midpoints_fetched?: number;

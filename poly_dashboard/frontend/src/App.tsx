@@ -28,6 +28,7 @@ import type {
   ActiveRoute,
   AuthUser,
   BotData,
+  ContourEnv,
   DashboardSnapshot,
   WalletStatusData,
 } from './types';
@@ -44,6 +45,10 @@ export const App: React.FC = () => {
   const [authChecked, setAuthChecked] = useState<boolean>(false);
 
   // Dashboard state
+  const [activeEnv, setActiveEnv] = useState<ContourEnv>(() => {
+    const saved = localStorage.getItem('polyhub-env');
+    return saved === 'live' ? 'live' : 'paper';
+  });
   const [route, setRoute] = useState<ActiveRoute>({ view: 'overview' });
   const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
   const [walletStatus, setWalletStatus] = useState<WalletStatusData | null>(null);
@@ -92,31 +97,53 @@ export const App: React.FC = () => {
     return () => window.clearInterval(cdId);
   }, []);
 
-  const loadSnapshot = useCallback(async (force = false) => {
-    if (force) setRefreshing(true);
-    try {
-      const data = force ? await triggerRefresh() : await fetchSnapshot();
-      setSnapshot(data);
-      setCountdownNowMs(Date.now());
-      setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : t.auth.errors.generic);
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  }, [t.auth.errors.generic]);
+  const loadSnapshot = useCallback(
+    async (force = false, targetEnv: ContourEnv = activeEnv) => {
+      if (force) setRefreshing(true);
+      try {
+        const data = force ? await triggerRefresh(targetEnv) : await fetchSnapshot(targetEnv);
+        setSnapshot(data);
+        setCountdownNowMs(Date.now());
+        setError(null);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : t.auth.errors.generic);
+      } finally {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [activeEnv, t.auth.errors.generic]
+  );
+
+  const handleSelectEnv = useCallback(
+    (nextEnv: ContourEnv) => {
+      if (nextEnv === activeEnv) return;
+      setActiveEnv(nextEnv);
+      localStorage.setItem('polyhub-env', nextEnv);
+      // Reset bot-detail route when switching contours so Paper/Live routes never collide
+      setRoute((cur) => (cur.view === 'bot' ? { view: 'overview' } : cur));
+      if (user) {
+        loadSnapshot(false, nextEnv);
+        if (nextEnv === 'live') {
+          fetchWalletStatus(false)
+            .then((res) => setWalletStatus(res.wallet))
+            .catch(() => {});
+        }
+      }
+    },
+    [activeEnv, user, loadSnapshot]
+  );
 
   // Poll live telemetry when signed in
   useEffect(() => {
     if (!user) return;
-    loadSnapshot(false);
+    loadSnapshot(false, activeEnv);
     fetchWalletStatus(false)
       .then((res) => setWalletStatus(res.wallet))
       .catch(() => {});
-    const id = window.setInterval(() => loadSnapshot(false), 30000);
+    const id = window.setInterval(() => loadSnapshot(false, activeEnv), 30000);
     return () => window.clearInterval(id);
-  }, [user, loadSnapshot]);
+  }, [user, activeEnv, loadSnapshot]);
 
   const handleAuthenticated = (authedUser: AuthUser) => {
     setUser(authedUser);
@@ -211,9 +238,12 @@ export const App: React.FC = () => {
               title={headerTitle}
               user={user}
               ssh={snapshot?.ssh}
+              activeEnv={activeEnv}
+              liveExecutionMode={snapshot?.live_execution_mode}
               tradingMode={walletStatus?.trading_mode || 'paper'}
               refreshing={refreshing}
-              onRefresh={() => loadSnapshot(true)}
+              onSelectEnv={handleSelectEnv}
+              onRefresh={() => loadSnapshot(true, activeEnv)}
               onOpenWallet={() => setRoute({ view: 'wallet' })}
               onOpenPricing={() => setRoute({ view: 'pricing' })}
               onOpenAccount={(tab) => setRoute({ view: 'account', tab })}
@@ -271,12 +301,15 @@ export const App: React.FC = () => {
                     <OverviewScreen
                       snapshot={snapshot}
                       theme={theme}
+                      activeEnv={activeEnv}
+                      walletStatus={walletStatus}
                       countdownNowMs={countdownNowMs}
                       onSelectBot={(botId) => setRoute({ view: 'bot', botId })}
                       onRequestToggleBot={(bot) => {
                         setToggleError(null);
                         setPendingToggleBot(bot);
                       }}
+                      onOpenWallet={() => setRoute({ view: 'wallet' })}
                     />
                   )}
 
@@ -290,7 +323,7 @@ export const App: React.FC = () => {
                         setToggleError(null);
                         setPendingToggleBot(bot);
                       }}
-                      onSnapshotRefresh={() => loadSnapshot(true)}
+                      onSnapshotRefresh={() => loadSnapshot(true, activeEnv)}
                       onSnapshotUpdated={(nextSnap) => setSnapshot(nextSnap)}
                     />
                   )}
@@ -331,7 +364,7 @@ export const App: React.FC = () => {
       <AddBotModal open={addBotOpen} onClose={() => setAddBotOpen(false)} />
 
       {/* Floating Read-Only Vertex AI Assistant Widget (authenticated owner only) */}
-      {user && <AssistantWidget />}
+      {user && <AssistantWidget env={activeEnv} />}
     </div>
   );
 };

@@ -103,6 +103,14 @@ class WeatherDB:
         await self._conn.execute("PRAGMA synchronous=NORMAL;")
         await self._conn.execute("PRAGMA busy_timeout=5000;")
         await self._conn.executescript(SCHEMA_SQL)
+        # Forward-compatible execution_status migration (paper | dry_run | live)
+        for tbl in ("positions", "trades_log"):
+            async with self._conn.execute(f"PRAGMA table_info({tbl});") as cur:
+                cols = {r["name"] for r in await cur.fetchall()}
+            if "execution_status" not in cols:
+                await self._conn.execute(
+                    f"ALTER TABLE {tbl} ADD COLUMN execution_status TEXT NOT NULL DEFAULT 'paper';"
+                )
         await self._conn.commit()
 
     async def close(self) -> None:
@@ -257,6 +265,20 @@ class WeatherDB:
         by_event = {str(r["event_slug"]): float(r["event_cost"] or 0.0) for r in rows}
         return sum(by_event.values()), by_event
 
+    async def get_city_exposure_summary(self, bot_id: str) -> dict[str, float]:
+        """Return {city_lower: total_open_cost_usd} across ALL open dates/horizons for each city."""
+        async with self.conn.execute(
+            """
+            SELECT LOWER(TRIM(city)) AS city_key, SUM(cost_usd) AS city_cost
+              FROM positions
+             WHERE bot_id = ? AND status = 'OPEN'
+             GROUP BY LOWER(TRIM(city))
+            """,
+            (bot_id,),
+        ) as cur:
+            rows = await cur.fetchall()
+        return {str(r["city_key"]): float(r["city_cost"] or 0.0) for r in rows if r["city_key"]}
+
     async def open_position_and_log_buy(
         self,
         *,
@@ -280,6 +302,7 @@ class WeatherDB:
         ensemble_mean: float,
         ensemble_std: float,
         note: str = "",
+        execution_status: str = "paper",
     ) -> tuple[int, float]:
         """Atomically debit cash, create OPEN position, and insert BUY trade log.
 
@@ -300,8 +323,8 @@ class WeatherDB:
                 bot_id, event_slug, condition_id, city, station_icao, target_date,
                 horizon_days, bucket_label, side, token_id, shares, entry_vwap,
                 effective_price, model_prob, edge_at_entry, cost_usd, status,
-                opened_at, closed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, NULL)
+                opened_at, closed_at, execution_status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, NULL, ?)
             """,
             (
                 bot_id,
@@ -321,6 +344,7 @@ class WeatherDB:
                 edge_at_entry,
                 cost_usd,
                 now,
+                execution_status,
             ),
         )
         pos_id = int(cur.lastrowid)
@@ -335,8 +359,8 @@ class WeatherDB:
             INSERT INTO trades_log (
                 bot_id, timestamp, action, city, target_date, horizon_days,
                 bucket_label, side, token_id, model_prob, market_vwap, net_edge,
-                ensemble_mean, ensemble_std, size_usd, shares, fee_usd, pnl_usd, note
-            ) VALUES (?, ?, 'BUY', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                ensemble_mean, ensemble_std, size_usd, shares, fee_usd, pnl_usd, note, execution_status
+            ) VALUES (?, ?, 'BUY', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
             """,
             (
                 bot_id,
@@ -356,6 +380,7 @@ class WeatherDB:
                 shares,
                 fee_usd,
                 note,
+                execution_status,
             ),
         )
         await self.conn.commit()

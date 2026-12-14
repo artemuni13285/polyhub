@@ -8,9 +8,10 @@ import {
   Shield,
   User,
   Wallet,
+  Zap,
 } from 'lucide-react';
 import { useI18n, type LangCode } from '../i18n';
-import type { AuthUser, SshMeta } from '../types';
+import type { AuthUser, ContourEnv, SshMeta } from '../types';
 import { fmtTimeOnly } from '../utils/format';
 import { LanguageSwitcher } from './LanguageSwitcher';
 
@@ -18,8 +19,11 @@ interface TopBarProps {
   title: string;
   user: AuthUser;
   ssh?: SshMeta;
+  activeEnv: ContourEnv;
+  liveExecutionMode?: string;
   tradingMode: 'paper' | 'micro_live' | 'live';
   refreshing: boolean;
+  onSelectEnv: (env: ContourEnv) => void;
   onRefresh: () => void;
   onOpenWallet: () => void;
   onOpenPricing: () => void;
@@ -34,8 +38,11 @@ export const TopBar: React.FC<TopBarProps> = ({
   title,
   user,
   ssh,
+  activeEnv,
+  liveExecutionMode,
   tradingMode,
   refreshing,
+  onSelectEnv,
   onRefresh,
   onOpenWallet,
   onOpenPricing,
@@ -102,34 +109,83 @@ export const TopBar: React.FC<TopBarProps> = ({
               className="h-full w-full object-cover block"
             />
           </button>
-          <h1 className="text-base sm:text-xl font-bold tracking-tight text-slate-900 dark:text-white truncate">
+          <h1 className="hidden sm:block text-base sm:text-xl font-bold tracking-tight text-slate-900 dark:text-white truncate">
             {title}
           </h1>
         </div>
 
         {/* Right Controls */}
-        <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
-          {/* Clickable Trading Mode Status Pill -> Wallet & Live Mode */}
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {/* Global Paper | Live Segmented Contour Switcher (desktop + mobile) */}
+          <div
+            role="group"
+            aria-label="Переключатель контура Paper / Live"
+            data-testid="env-switcher"
+            className="inline-flex items-center p-0.5 rounded-full bg-slate-200/75 dark:bg-white/[0.08] border border-slate-300/70 dark:border-white/15 backdrop-blur-md"
+          >
+            <button
+              type="button"
+              data-testid="env-btn-paper"
+              onClick={() => onSelectEnv('paper')}
+              aria-pressed={activeEnv === 'paper'}
+              className={`h-7 sm:h-8 px-2 sm:px-3 rounded-full text-[11px] sm:text-xs font-semibold transition-all focus:outline-none ${
+                activeEnv === 'paper'
+                  ? 'bg-sky-500/20 dark:bg-sky-500/25 border border-sky-400/45 text-sky-700 dark:text-sky-200 shadow-sm'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white border border-transparent'
+              }`}
+            >
+              Paper
+            </button>
+            <button
+              type="button"
+              data-testid="env-btn-live"
+              onClick={() => onSelectEnv('live')}
+              aria-pressed={activeEnv === 'live'}
+              className={`h-7 sm:h-8 px-2 sm:px-3 rounded-full text-[11px] sm:text-xs font-semibold inline-flex items-center gap-1.5 transition-all focus:outline-none whitespace-nowrap ${
+                activeEnv === 'live'
+                  ? liveExecutionMode === 'MICRO_LIVE'
+                    ? 'bg-emerald-500/20 dark:bg-emerald-500/25 border border-emerald-400/50 text-emerald-700 dark:text-emerald-200 shadow-sm'
+                    : 'bg-amber-500/20 dark:bg-amber-500/25 border border-amber-400/50 text-amber-800 dark:text-amber-200 shadow-sm'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white border border-transparent'
+              }`}
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                  activeEnv === 'live'
+                    ? liveExecutionMode === 'MICRO_LIVE'
+                      ? 'bg-emerald-400 animate-pulse'
+                      : 'bg-amber-400 animate-pulse'
+                    : 'bg-slate-400/70'
+                }`}
+              />
+              <span className="md:hidden">Live</span>
+              <span className="hidden md:inline">
+                {activeEnv === 'live'
+                  ? liveExecutionMode === 'MICRO_LIVE'
+                    ? 'LIVE'
+                    : 'LIVE · DRY-RUN'
+                  : 'Live'}
+              </span>
+            </button>
+          </div>
+
+          {/* Wallet Quick Button (wide desktop only; also in Sidebar & Live Banner) */}
           <button
             type="button"
             onClick={onOpenWallet}
             title={t.topBar.modeChipTooltip}
-            className={`hidden md:inline-flex items-center gap-1.5 h-9 px-3 rounded-full text-xs font-semibold border transition-all focus:outline-none ${
+            className={`hidden 2xl:inline-flex items-center gap-1.5 h-9 px-3 rounded-full text-xs font-semibold border transition-all focus:outline-none ${
               tradingMode === 'paper'
-                ? 'bg-sky-500/15 hover:bg-sky-500/20 border-sky-400/25 text-sky-700 dark:text-sky-300'
-                : tradingMode === 'micro_live'
-                  ? 'bg-amber-500/15 hover:bg-amber-500/20 border-amber-400/30 text-amber-700 dark:text-amber-300'
-                  : 'bg-emerald-500/15 hover:bg-emerald-500/20 border-emerald-400/30 text-emerald-700 dark:text-emerald-300'
+                ? 'glass-control text-slate-700 dark:text-slate-200'
+                : 'bg-emerald-500/15 hover:bg-emerald-500/20 border-emerald-400/30 text-emerald-700 dark:text-emerald-300'
             }`}
           >
-            <Wallet size={13} className="shrink-0" />
-            <span>
-              {tradingMode === 'paper'
-                ? t.topBar.paperMode
-                : tradingMode === 'micro_live'
-                  ? t.topBar.microLiveMode
-                  : t.topBar.liveMode}
-            </span>
+            {tradingMode === 'paper' ? (
+              <Wallet size={13} className="shrink-0 text-sky-500" />
+            ) : (
+              <Zap size={13} className="shrink-0 text-emerald-400" />
+            )}
+            <span>{t.wallet.title}</span>
           </button>
 
           {/* Minimalist Online Status */}
@@ -171,11 +227,11 @@ export const TopBar: React.FC<TopBarProps> = ({
             <RefreshCw size={15} className={refreshing ? 'animate-spin text-blue-500' : ''} />
           </button>
 
-          {/* Pricing Button (separate from Account!) */}
+          {/* Pricing Button (wide desktop only; also in Sidebar) */}
           <button
             type="button"
             onClick={onOpenPricing}
-            className="glass-control hidden md:inline-flex items-center gap-1.5 h-9 px-3.5 rounded-full text-xs font-semibold text-slate-800 dark:text-white focus:outline-none"
+            className="glass-control hidden xl:inline-flex items-center gap-1.5 h-9 px-3.5 rounded-full text-xs font-semibold text-slate-800 dark:text-white focus:outline-none"
           >
             <Crown size={13} className="text-sky-500 dark:text-sky-400" />
             <span>{t.topBar.pricing}</span>

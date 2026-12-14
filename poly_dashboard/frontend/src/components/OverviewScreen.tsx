@@ -4,14 +4,16 @@ import {
   ArrowDownRight,
   ArrowUpRight,
   Clock,
+  Globe,
   Pause,
   Play,
+  ShieldCheck,
   TrendingUp,
   Trophy,
   Wallet,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
-import type { BotData, DashboardSnapshot } from '../types';
+import type { BotData, ContourEnv, DashboardSnapshot, WalletStatusData } from '../types';
 import {
   buildBotSparklineSeries,
   buildPeriodActivitySeries,
@@ -43,17 +45,23 @@ import { UpcomingSettlementsFeed } from './UpcomingSettlementsFeed';
 interface OverviewScreenProps {
   snapshot: DashboardSnapshot;
   theme: 'dark' | 'light';
+  activeEnv?: ContourEnv;
+  walletStatus?: WalletStatusData | null;
   countdownNowMs: number;
   onSelectBot: (botId: string) => void;
   onRequestToggleBot: (bot: BotData) => void;
+  onOpenWallet?: () => void;
 }
 
 export const OverviewScreen: React.FC<OverviewScreenProps> = ({
   snapshot,
   theme,
+  activeEnv = 'paper',
+  walletStatus,
   countdownNowMs,
   onSelectBot,
   onRequestToggleBot,
+  onOpenWallet,
 }) => {
   const { t, locale, timezone, formatDeals, botName, botTag } = useI18n();
   const [chartTab, setChartTab] = useState<'pnl' | 'trades'>('pnl');
@@ -166,8 +174,64 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
       ? Math.max(0, (summary.cash_usd / summary.realized_equity_usd) * 100)
       : 100;
 
+  const isLiveContour = activeEnv === 'live';
+  const liveModeTag = snapshot.live_execution_mode === 'MICRO_LIVE' ? 'LIVE' : 'LIVE · DRY-RUN';
+  const geo = snapshot.system?.geoblock;
+  const onchain = walletStatus?.onchain;
+
   return (
     <div className="space-y-6">
+      {isLiveContour && (
+        <section
+          data-testid="live-contour-banner"
+          className={`glass-card px-4 sm:px-5 py-3.5 border flex flex-col md:flex-row md:items-center md:justify-between gap-3 ${
+            snapshot.live_execution_mode === 'MICRO_LIVE'
+              ? 'border-emerald-400/35 bg-emerald-500/[0.06]'
+              : 'border-amber-400/35 bg-amber-500/[0.06]'
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-2.5 text-xs">
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-bold tracking-wide ${
+                snapshot.live_execution_mode === 'MICRO_LIVE'
+                  ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-200 border border-emerald-400/40'
+                  : 'bg-amber-500/20 text-amber-800 dark:text-amber-200 border border-amber-400/40'
+              }`}
+            >
+              <ShieldCheck size={13} />
+              <span>{liveModeTag}</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/60 dark:bg-white/[0.06] border border-slate-200/80 dark:border-white/10 text-slate-700 dark:text-slate-200 font-medium">
+              <Globe size={12} className={geo?.blocked === false ? 'text-emerald-500' : 'text-amber-500'} />
+              <span>
+                Прокси: {geo?.country || 'LV'} · {geo?.blocked === false ? 'ALLOWED' : 'проверка'}
+              </span>
+            </span>
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/60 dark:bg-white/[0.06] border border-slate-200/80 dark:border-white/10 text-slate-700 dark:text-slate-200 font-medium tabular-nums">
+              <Wallet size={12} className="text-sky-500" />
+              {walletStatus?.wallet_address ? (
+                <span>
+                  On-chain: <b>{fmtUsd(onchain?.usdc_e_balance ?? 0)}</b> USDC.e ·{' '}
+                  {(onchain?.pol_balance ?? 0).toFixed(2)} POL
+                </span>
+              ) : (
+                <span>Кошелёк Polygon не подключён (режим Dry-Run)</span>
+              )}
+            </span>
+          </div>
+
+          {onOpenWallet && (
+            <button
+              type="button"
+              onClick={onOpenWallet}
+              className="glass-control self-start md:self-auto px-3 py-1.5 rounded-xl text-xs font-semibold text-slate-800 dark:text-white inline-flex items-center gap-1.5 shrink-0 focus:outline-none"
+            >
+              <Wallet size={13} className="text-amber-500" />
+              <span>Кошелёк и запуск Live</span>
+            </button>
+          )}
+        </section>
+      )}
       {/* UPPER 2-COLUMN WORKSPACE */}
       <div className="xl:flex xl:items-stretch xl:gap-6">
         <div className="flex-1 min-w-0 space-y-6">

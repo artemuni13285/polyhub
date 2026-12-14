@@ -1,0 +1,477 @@
+"""Unit tests for Live Contour: shared/clob_executor.py, dust-SELL guard, and weather city exposure cap."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock
+
+from cryptography.fernet import Fernet
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from bot_poly_copy import evaluate_sell_slippage, plan_sell_execution
+from shared.clob_executor import (
+    ClobExecutor,
+    ClobExecutorConfig,
+    LiveCredentials,
+    load_live_credentials,
+    mask_proxy_url,
+    resolve_execution_mode,
+    snap_price_to_tick,
+)
+
+# Import poly_weather modules via isolated path helper
+WEATHER_ROOT = REPO_ROOT / "poly_weather"
+
+
+def _load_weather_modules():
+    import importlib.util
+
+    # Temporarily prioritize poly_weather so `from src...` resolves cleanly inside poly_weather
+    orig_path = list(sys.path)
+    orig_src = {k: v for k, v in sys.modules.items() if k == "src" or k.startswith("src.")}
+    for k in list(orig_src.keys()):
+        sys.modules.pop(k, None)
+    sys.path.insert(0, str(WEATHER_ROOT))
+    try:
+        from src.config import BotConfig as WeatherBotConfig
+        from src.db import WeatherDB
+        from src.sizing import evaluate_side_entry
+
+        return WeatherBotConfig, WeatherDB, evaluate_side_entry
+    finally:
+        sys.path[:] = orig_path
+        for k in [k for k in sys.modules if k == "src" or k.startswith("src.")]:
+            sys.modules.pop(k, None)
+        sys.modules.update(orig_src)
+
+
+class TestClobExecutor(unittest.TestCase):
+    def test_resolve_execution_mode_fail_safe_dry_run_default(self) -> None:
+        self.assertEqual(resolve_execution_mode("PAPER", env_mode="PAPER", live_dry_run_env="true"), "PAPER")
+        # Even if MICRO_LIVE is requested, LIVE_DRY_RUN=true forces LIVE_DRY_RUN!
+        self.assertEqual(
+            resolve_execution_mode("MICRO_LIVE", env_mode="MICRO_LIVE", live_dry_run_env="true"),
+            "LIVE_DRY_RUN",
+        )
+        self.assertEqual(
+            resolve_execution_mode("LIVE", env_mode="LIVE", live_dry_run_env=""),
+            "LIVE_DRY_RUN",
+        )
+        # Only explicit LIVE_DRY_RUN=false unlocks MICRO_LIVE
+        self.assertEqual(
+            resolve_execution_mode("MICRO_LIVE", env_mode="MICRO_LIVE", live_dry_run_env="false"),
+            "MICRO_LIVE",
+        )
+
+    def test_tick_snapping_and_proxy_masking(self) -> None:
+        self.assertEqual(snap_price_to_tick(0.5432, 0.01, "BUY"), 0.54)
+        self.assertEqual(snap_price_to_tick(0.5462, 0.01, "BUY"), 0.55)
+        self.assertEqual(snap_price_to_tick(0.5499, 0.01, "SELL"), 0.54)
+        self.assertEqual(snap_price_to_tick(0.999, 0.01, "BUY"), 0.99)
+        self.assertEqual(snap_price_to_tick(0.001, 0.01, "SELL"), 0.01)
+        self.assertEqual(
+            mask_proxy_url("http://user:supersecret@198.51.100.10:31280"),
+            "http://***@198.51.100.10:31280",
+        )
+
+    def test_dry_run_validates_order_and_never_calls_post_order(self) -> None:
+        mock_client = MagicMock()
+        seen_proxies: list[str | None] = []
+
+        async def fake_geoblock(px: str | None) -> dict:
+            seen_proxies.append(px)
+            return {"blocked": False, "ip": "185.10.20.30", "country": "LV", "region": "Riga"}
+
+        proxy = "http://rigauser:secretpass@198.51.100.42:31280"
+        ex = ClobExecutor(
+            ClobExecutorConfig(
+                execution_mode="LIVE_DRY_RUN",
+                proxy_url=proxy,
+                require_proxy=True,
+                min_shares=5.0,
+                max_order_usd=10.0,
+            ),
+            clob_client=mock_client,
+            geoblock_fetcher=fake_geoblock,
+        )
+
+        res = asyncio.run(
+            ex.place_order(
+                token_id="12345678901234567890",
+                side="BUY",
+                price=0.504,
+                size_usd=5.0,
+                order_type="FOK",
+                market_label="Test Market",
+            )
+        )
+        self.assertTrue(res.ok)
+        self.assertTrue(res.dry_run)
+        self.assertEqual(res.status, "DRY_RUN_VALIDATED")
+        self.assertEqual(res.limit_price, 0.50)
+        self.assertAlmostEqual(res.shares, 10.0, places=3)
+        self.assertEqual(seen_proxies, [proxy])
+        self.assertEqual(res.payload["proxy"], "http://***@198.51.100.42:31280")
+        self.assertNotIn("secretpass", json.dumps(res.payload))
+        # CRITICAL: post_order MUST NEVER be invoked in LIVE_DRY_RUN!
+        self.assertEqual(mock_client.post_order.call_count, 0)
+
+    def test_clob_min_5_shares_guard(self) -> None:
+        async def ok_geo(_px: str | None) -> dict:
+            return {"blocked": False, "ip": "1.2.3.4", "country": "LV", "region": ""}
+
+        ex = ClobExecutor(
+            ClobExecutorConfig(
+                execution_mode="LIVE_DRY_RUN",
+                proxy_url="http://127.0.0.1:8888",
+                min_shares=5.0,
+                max_order_usd=10.0,
+            ),
+            geoblock_fetcher=ok_geo,
+        )
+
+        # $2.00 at $0.50 = 4.0 shares < 5.0 -> REJECTED
+        bad = asyncio.run(ex.place_order("tok1", "BUY", 0.50, 2.0, "FOK"))
+        self.assertFalse(bad.ok)
+        self.assertEqual(bad.reason, "SKIP_MIN_SIZE")
+        self.assertLess(bad.shares, 5.0)
+
+        # $5.00 at $0.89 = 5.618 shares >= 5.0 -> VALIDATED
+        good = asyncio.run(ex.place_order("tok1", "BUY", 0.89, 5.0, "FOK"))
+        self.assertTrue(good.ok)
+        self.assertGreaterEqual(good.shares, 5.0)
+
+    def test_proxy_required_and_geoblock_triggers_kill_switch(self) -> None:
+        # Missing proxy rejected when require_proxy=True
+        ex_no_proxy = ClobExecutor(
+            ClobExecutorConfig(execution_mode="LIVE_DRY_RUN", proxy_url="", require_proxy=True)
+        )
+        res = asyncio.run(ex_no_proxy.place_order("tok1", "BUY", 0.50, 5.0, "FOK"))
+        self.assertFalse(res.ok)
+        self.assertEqual(res.reason, "PROXY_REQUIRED")
+
+        # Blocked geoblock triggers immediate Kill-Switch
+        async def blocked_geo(_px: str | None) -> dict:
+            return {"blocked": True, "ip": "5.5.5.5", "country": "US", "region": "NY"}
+
+        ex_blocked = ClobExecutor(
+            ClobExecutorConfig(
+                execution_mode="LIVE_DRY_RUN",
+                proxy_url="http://user:pw@1.2.3.4:3128",
+                require_proxy=True,
+            ),
+            geoblock_fetcher=blocked_geo,
+        )
+        res2 = asyncio.run(ex_blocked.place_order("tok1", "BUY", 0.50, 5.0, "FOK"))
+        self.assertFalse(res2.ok)
+        self.assertEqual(res2.reason, "PROXY_GEOBLOCK_FAILED")
+        self.assertTrue(res2.kill_switch_triggered)
+        self.assertTrue(ex_blocked.kill_switch_triggered)
+
+    def test_micro_live_submits_and_reconciles_and_trips_on_5_errors(self) -> None:
+        async def ok_geo(_px: str | None) -> dict:
+            return {"blocked": False, "ip": "1.2.3.4", "country": "LV", "region": ""}
+
+        # 1. Success path with mock CLOB client
+        mock_ok = MagicMock()
+        mock_ok.create_order.return_value = {"signed": True}
+        mock_ok.post_order.return_value = {"orderID": "ord_live_999", "status": "MATCHED", "success": True}
+        mock_ok.get_order.return_value = {
+            "status": "MATCHED",
+            "size_matched": "10.0",
+            "original_size": "10.0",
+            "price": "0.50",
+        }
+        ex_ok = ClobExecutor(
+            ClobExecutorConfig(
+                execution_mode="MICRO_LIVE",
+                proxy_url="http://127.0.0.1:8888",
+                max_consecutive_errors=5,
+            ),
+            credentials=LiveCredentials(
+                wallet_address="0x" + "a" * 40,
+                private_key="b" * 64,
+                api_key="k",
+                api_secret="s",
+                api_passphrase="p",
+                proxy_url="http://127.0.0.1:8888",
+            ),
+            clob_client=mock_ok,
+            geoblock_fetcher=ok_geo,
+        )
+        res = asyncio.run(ex_ok.place_order("tok_live", "BUY", 0.50, 5.0, "FOK"))
+        self.assertTrue(res.ok)
+        self.assertFalse(res.dry_run)
+        self.assertEqual(res.order_id, "ord_live_999")
+        self.assertEqual(mock_ok.post_order.call_count, 1)
+
+        # 2. 5 consecutive CLOB errors trigger Kill-Switch
+        mock_fail = MagicMock()
+        mock_fail.create_order.return_value = {"signed": True}
+        mock_fail.post_order.side_effect = RuntimeError("clob 503 unavailable")
+        ex_fail = ClobExecutor(
+            ClobExecutorConfig(
+                execution_mode="MICRO_LIVE",
+                proxy_url="http://127.0.0.1:8888",
+                max_consecutive_errors=5,
+            ),
+            clob_client=mock_fail,
+            geoblock_fetcher=ok_geo,
+        )
+        for i in range(4):
+            r = asyncio.run(ex_fail.place_order("tok_live", "BUY", 0.50, 5.0, "FOK"))
+            self.assertFalse(r.ok)
+            self.assertFalse(r.kill_switch_triggered, f"should not trip on error #{i + 1}")
+        r5 = asyncio.run(ex_fail.place_order("tok_live", "BUY", 0.50, 5.0, "FOK"))
+        self.assertFalse(r5.ok)
+        self.assertTrue(r5.kill_switch_triggered)
+
+    def test_vault_credential_loading_never_leaks_secrets_in_repr(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            key = Fernet.generate_key()
+            f = Fernet(key)
+            key_path = root / ".vault_key"
+            key_path.write_bytes(key)
+            db_path = root / "users.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                """
+                CREATE TABLE wallet_configs (
+                    user_id INTEGER PRIMARY KEY,
+                    wallet_address TEXT,
+                    proxy_url_enc TEXT,
+                    clob_api_key_enc TEXT,
+                    clob_api_secret_enc TEXT,
+                    clob_api_passphrase_enc TEXT
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO wallet_configs VALUES (1, ?, ?, ?, ?, ?)",
+                (
+                    "0x1111111111111111111111111111111111111111",
+                    f.encrypt(b"http://u:topsecret@10.0.0.1:3128").decode("ascii"),
+                    f.encrypt(b"ak_live_secret").decode("ascii"),
+                    f.encrypt(b"as_live_secret").decode("ascii"),
+                    f.encrypt(b"ap_live_secret").decode("ascii"),
+                ),
+            )
+            conn.commit()
+            conn.close()
+
+            sec_dir = root / "secrets"
+            sec_dir.mkdir()
+            (sec_dir / "wallet_private_key.enc").write_text(
+                f.encrypt(("0x" + "12" * 32).encode("utf-8")).decode("ascii"),
+                encoding="utf-8",
+            )
+
+            creds = load_live_credentials(
+                vault_db_path=db_path,
+                vault_key_path=key_path,
+                secrets_dir=sec_dir,
+                proxy_env_path=root / "missing.env",
+            )
+            self.assertTrue(creds.has_private_key)
+            self.assertTrue(creds.has_l2_credentials)
+            self.assertEqual(creds.api_key, "ak_live_secret")
+            self.assertNotIn("topsecret", repr(creds))
+            self.assertNotIn("ak_live_secret", repr(creds))
+            self.assertNotIn("121212", repr(creds))
+
+
+class TestDustSellAndSlippageGuard(unittest.TestCase):
+    def test_dust_sell_skip_below_50pct(self) -> None:
+        # 5% sell on an 8-share ($5) position = 0.4 shares < 5 -> SKIP_SELL_DUST
+        plan = plan_sell_execution(pos_shares=8.0, sell_ratio=0.05, min_shares=5.0, enforce_dust_guard=True)
+        self.assertEqual(plan.action, "SKIP_SELL_DUST")
+        self.assertEqual(plan.shares_to_sell, 0.0)
+        self.assertFalse(plan.close_completely)
+
+    def test_dust_sell_upgrades_to_full_exit_at_50pct_or_above(self) -> None:
+        # 55% sell on an 8-share position = 4.4 shares < 5, ratio >= 50% -> close 100% (8.0 shares)
+        plan = plan_sell_execution(pos_shares=8.0, sell_ratio=0.55, min_shares=5.0, enforce_dust_guard=True)
+        self.assertEqual(plan.action, "SELL")
+        self.assertAlmostEqual(plan.shares_to_sell, 8.0)
+        self.assertTrue(plan.close_completely)
+
+    def test_remainder_dust_upgrades_to_full_exit(self) -> None:
+        # 65% sell on 8 shares = 5.2 shares, leaves 2.8 dust shares < 5 -> close 100%
+        plan = plan_sell_execution(pos_shares=8.0, sell_ratio=0.65, min_shares=5.0, enforce_dust_guard=True)
+        self.assertEqual(plan.action, "SELL")
+        self.assertAlmostEqual(plan.shares_to_sell, 8.0)
+        self.assertTrue(plan.close_completely)
+
+    def test_valid_partial_sell_preserves_partial_ratio(self) -> None:
+        # 50% sell on 20 shares = 10 sold, 10 remaining (both >= 5) -> partial sell
+        plan = plan_sell_execution(pos_shares=20.0, sell_ratio=0.50, min_shares=5.0, enforce_dust_guard=True)
+        self.assertEqual(plan.action, "SELL")
+        self.assertAlmostEqual(plan.shares_to_sell, 10.0)
+        self.assertFalse(plan.close_completely)
+
+    def test_position_below_5_shares_skipped_as_dust(self) -> None:
+        plan = plan_sell_execution(pos_shares=4.2, sell_ratio=1.0, min_shares=5.0, enforce_dust_guard=True)
+        self.assertEqual(plan.action, "SKIP_SELL_DUST")
+
+    def test_sell_slippage_never_blocks_emergency_crash_to_zero(self) -> None:
+        # Normal non-emergency high slippage logs warning (allowed by default, blocked if strict)
+        allow_def, warn_def, _ = evaluate_sell_slippage(7.0, 0.45, 0.49, max_sell_slippage_pct=5.0, block_non_emergency=False)
+        self.assertTrue(allow_def)
+        self.assertTrue(warn_def)
+
+        allow_strict, warn_strict, _ = evaluate_sell_slippage(7.0, 0.45, 0.49, max_sell_slippage_pct=5.0, block_non_emergency=True)
+        self.assertFalse(allow_strict)
+        self.assertTrue(warn_strict)
+
+        # Emergency exit toward zero (vwap=0.06) MUST NOT be blocked even in strict mode!
+        allow_em, warn_em, note_em = evaluate_sell_slippage(40.0, 0.06, 0.10, max_sell_slippage_pct=5.0, block_non_emergency=True)
+        self.assertTrue(allow_em)
+        self.assertTrue(warn_em)
+        self.assertIn("emergency", note_em)
+
+
+class TestWeatherCityTotalExposureCap(unittest.TestCase):
+    def test_max_city_total_exposure_blocks_and_caps_cleanly(self) -> None:
+        WeatherBotConfig, WeatherDB, evaluate_side_entry = _load_weather_modules()
+        cfg = WeatherBotConfig(
+            initial_balance_usd=200.0,
+            kelly_fraction=0.10,
+            min_position_usd=5.0,
+            max_position_usd=10.0,
+            max_event_exposure_usd=10.0,
+            max_city_total_exposure_usd=20.0,
+            max_total_exposure_usd=120.0,
+            min_cash_reserve_usd=80.0,
+            min_vwap_price=0.25,
+            max_vwap_price=0.82,
+        )
+        book = {
+            "bids": [{"price": "0.48", "size": "200"}],
+            "asks": [{"price": "0.50", "size": "200"}],
+        }
+
+        # 1. Existing city exposure $20 -> BLOCKED with city_total_exposure_cap
+        blocked = evaluate_side_entry(
+            book=book,
+            p_side=0.70,
+            current_equity_usd=200.0,
+            cash_usd=180.0,
+            current_event_exposure_usd=0.0,
+            current_total_exposure_usd=20.0,
+            cfg=cfg,
+            horizon_days=2,
+            current_city_exposure_usd=20.0,
+        )
+        self.assertFalse(blocked.eligible)
+        self.assertEqual(blocked.action, "SKIP_FILTER")
+        self.assertIn("city_total_exposure_cap", blocked.reason)
+
+        # 2. Existing city exposure $14 -> caps new position at $6.00 (<= $20 total)
+        capped = evaluate_side_entry(
+            book=book,
+            p_side=0.70,
+            current_equity_usd=200.0,
+            cash_usd=186.0,
+            current_event_exposure_usd=0.0,
+            current_total_exposure_usd=14.0,
+            cfg=cfg,
+            horizon_days=1,
+            current_city_exposure_usd=14.0,
+        )
+        self.assertTrue(capped.eligible)
+        self.assertLessEqual(capped.size_usd, 6.0)
+        self.assertGreaterEqual(capped.size_usd, 5.0)
+
+        # 3. Different city with $0 exposure -> full $10 allowed
+        other_city = evaluate_side_entry(
+            book=book,
+            p_side=0.70,
+            current_equity_usd=200.0,
+            cash_usd=180.0,
+            current_event_exposure_usd=0.0,
+            current_total_exposure_usd=20.0,
+            cfg=cfg,
+            horizon_days=1,
+            current_city_exposure_usd=0.0,
+        )
+        self.assertTrue(other_city.eligible)
+        self.assertGreater(other_city.size_usd, 6.0)
+
+    def test_weather_db_city_exposure_summary_sums_open_dates(self) -> None:
+        _, WeatherDB, _ = _load_weather_modules()
+
+        async def _run() -> dict[str, float]:
+            with tempfile.TemporaryDirectory() as td:
+                db = WeatherDB(Path(td) / "live_weather.db")
+                await db.connect()
+                await db.init_bot_state("live_poly_weather", 200.0)
+                await db.open_position_and_log_buy(
+                    bot_id="live_poly_weather",
+                    event_slug="london-2026-12-14",
+                    condition_id="cid1",
+                    city="London",
+                    station_icao="EGLL",
+                    target_date="2026-12-14",
+                    horizon_days=0,
+                    bucket_label="10-11°C",
+                    side="NO",
+                    token_id="tok1",
+                    shares=20.0,
+                    entry_vwap=0.50,
+                    effective_price=0.50625,
+                    model_prob=0.70,
+                    edge_at_entry=0.19,
+                    cost_usd=10.0,
+                    fee_usd=0.125,
+                    ensemble_mean=9.0,
+                    ensemble_std=1.3,
+                    note="exec=dry_run",
+                    execution_status="dry_run",
+                )
+                await db.open_position_and_log_buy(
+                    bot_id="live_poly_weather",
+                    event_slug="london-2026-12-15",
+                    condition_id="cid2",
+                    city="London",
+                    station_icao="EGLL",
+                    target_date="2026-12-15",
+                    horizon_days=1,
+                    bucket_label="10-11°C",
+                    side="NO",
+                    token_id="tok2",
+                    shares=20.0,
+                    entry_vwap=0.50,
+                    effective_price=0.50625,
+                    model_prob=0.70,
+                    edge_at_entry=0.19,
+                    cost_usd=10.0,
+                    fee_usd=0.125,
+                    ensemble_mean=9.0,
+                    ensemble_std=1.2,
+                    note="exec=dry_run",
+                    execution_status="dry_run",
+                )
+                summary = await db.get_city_exposure_summary("live_poly_weather")
+                # Also verify execution_status='dry_run' persisted
+                async with db.conn.execute("SELECT execution_status FROM positions") as cur:
+                    statuses = [r[0] for r in await cur.fetchall()]
+                await db.close()
+                self.assertEqual(statuses, ["dry_run", "dry_run"])
+                return summary
+
+        city_map = asyncio.run(_run())
+        self.assertAlmostEqual(city_map.get("london", 0.0), 20.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

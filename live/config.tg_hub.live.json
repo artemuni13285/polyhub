@@ -1,0 +1,30 @@
+{
+  "hub_title": "PolyHub Control [Live]",
+  "env_badge": "[LIVE · DRY-RUN]",
+  "watcher_interval_seconds": 10,
+  "clob_cache_ttl_seconds": 15,
+  "daily_summary_hour": 22,
+  "daily_summary_minute": 0,
+  "timezone": "Asia/Tomsk",
+  "state_db_path": "data/state.db",
+  "http_timeout_seconds": 25.0,
+  "bots": [
+    {
+      "id": "live_poly_copy",
+      "name": "Копитрейдер [Live]",
+      "short_name": "Копи Live",
+      "emoji": "⚡",
+      "module_type": "poly_copy",
+      "db_path": "/ro_dbs/live_copy/live_copy.db"
+    },
+    {
+      "id": "live_poly_weather",
+      "name": "Погода v2 [Live]",
+      "short_name": "Погода Live",
+      "emoji": "🌦️",
+      "module_type": "poly_weather",
+      "db_path": "/ro_dbs/live_weather/live_weather.db",
+      "stations_path": "/ro_meta/stations.json"
+    }
+  ]
+}

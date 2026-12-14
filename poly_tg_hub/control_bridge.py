@@ -28,7 +28,7 @@ logger = logging.getLogger("poly_control_bridge")
 SOCKET_PATH = os.getenv("CONTROL_SOCKET_PATH", "/run/poly_control/control.sock")
 SECRET_FILE = os.getenv("CONTROL_SECRET_FILE", "/root/sim_bots/poly_tg_hub/.bridge_secret")
 COLLECTOR_PATH = os.getenv("HUB_COLLECTOR_PATH", "/root/sim_bots/hub_collector.py")
-ALLOWED_BOTS = frozenset({"poly_copy", "poly_weather", "poly_crypto", "poly_sport"})
+ALLOWED_BOTS = frozenset({"poly_copy", "poly_weather", "poly_crypto", "poly_sport", "live_poly_copy", "live_poly_weather"})
 ALLOWED_ACTIONS = frozenset({"pause", "resume"})
 
 

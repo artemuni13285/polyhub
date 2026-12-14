@@ -133,6 +133,42 @@ DEFAULT_BOTS: list[dict[str, Any]] = [
             "config_path": "/root/sim_bots/poly_news/config.json",
         },
     },
+    {
+        "id": "live_poly_copy",
+        "env": "live",
+        "name": "Копитрейдер [Live]",
+        "subtitle": "Изолированный Live-контур · Белый список 5 китов ($200)",
+        "strategy_type": "Copy Trading",
+        "module_type": "poly_copy",
+        "icon": "users",
+        "accent_color": "#0ea5e9",
+        "db_path": "/root/live_bots/poly_copy/data/live_copy.db",
+        "container_name": "live_poly_copy",
+        "enabled": True,
+        "archived": False,
+        "extra_files": {
+            "config_path": "/root/live_bots/poly_copy/config.json",
+        },
+    },
+    {
+        "id": "live_poly_weather",
+        "env": "live",
+        "name": "Погода v2 [Live]",
+        "subtitle": "Изолированный Live-контур · Откалиброванный ансамбль ($200)",
+        "strategy_type": "Weather Quant",
+        "module_type": "poly_weather",
+        "icon": "cloud-sun",
+        "accent_color": "#10b981",
+        "db_path": "/root/live_bots/poly_weather/data/live_weather.db",
+        "container_name": "live_poly_weather",
+        "enabled": True,
+        "archived": False,
+        "extra_files": {
+            "station_bias_path": "/root/live_bots/poly_weather/data/station_bias.json",
+            "stations_path": "/root/live_bots/src_repo/poly_weather/stations.json",
+            "config_path": "/root/live_bots/poly_weather/config.json",
+        },
+    },
 ]
 
 GEOBLOCK_CACHE_PATH = "/tmp/poly_hub_geoblock_cache.json"
@@ -2740,6 +2776,15 @@ def collect_snapshot(
                 b_payload, b_open, b_events = collect_poly_news(bcfg, containers_by_name, now_utc=now)
             else:
                 b_payload, b_open, b_events = collect_generic_bot(bcfg, containers_by_name, now_utc=now)
+            b_env = str(bcfg.get("env") or "paper").strip().lower()
+            cfg_p = (bcfg.get("extra_files") or {}).get("config_path")
+            raw_bcfg = read_json_file(cfg_p) if cfg_p else None
+            exec_mode = str(
+                (raw_bcfg.get("execution_mode") if isinstance(raw_bcfg, dict) else None)
+                or ("LIVE_DRY_RUN" if b_env == "live" else "PAPER")
+            ).strip().upper()
+            b_payload["env"] = b_env
+            b_payload["execution_mode"] = exec_mode
             bots_output.append(b_payload)
             all_open_positions.extend(b_open)
             all_events.extend(b_events)
@@ -3008,9 +3053,21 @@ def collect_snapshot(
     all_open_positions.sort(key=lambda p: str(p.get("opened_at") or ""), reverse=True)
 
     duration_ms = int((time.time() - t0) * 1000)
+    bot_envs = {str(b.get("env") or "paper").lower() for b in bots_output}
+    snap_env = "live" if (bot_envs == {"live"}) else "paper"
+    exec_modes = [str(b.get("execution_mode") or "").upper() for b in bots_output]
+    if snap_env == "live":
+        if any(m in ("MICRO_LIVE", "LIVE") for m in exec_modes):
+            live_exec_mode = "MICRO_LIVE"
+        else:
+            live_exec_mode = "LIVE_DRY_RUN"
+    else:
+        live_exec_mode = "PAPER"
 
     return {
         "schema_version": "1.0",
+        "env": snap_env,
+        "live_execution_mode": live_exec_mode,
         "collected_at": utc_now_iso(),
         "collect_duration_ms": duration_ms,
         "clob_midpoints_fetched": len(midpoints),
@@ -3132,6 +3189,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--registry-stdin", action="store_true", help="Read bots registry JSON from stdin")
     parser.add_argument("--registry-file", default=None, help="Path to bots registry JSON file")
     parser.add_argument("--proxy-stdin", action="store_true", help="Read optional proxy_url JSON from stdin for --action geoblock")
+    parser.add_argument("--env", choices=("paper", "live"), default=None, help="Optional env filter (paper|live)")
     parser.add_argument("--no-network", action="store_true", help="Skip outbound CLOB/geoblock HTTP requests")
     args = parser.parse_args(argv)
 
@@ -3154,7 +3212,13 @@ def main(argv: list[str] | None = None) -> int:
             result = execute_bot_toggle(bots_cfg, args.bot_id, args.action)
         else:
             bots_cfg = load_bots_from_args(args)
+            if args.env:
+                bots_cfg = [
+                    b for b in bots_cfg if str(b.get("env") or "paper").strip().lower() == args.env
+                ]
             result = collect_snapshot(bots_cfg, no_network=args.no_network)
+            if args.env:
+                result["env"] = args.env
         sys.stdout.write(json.dumps(result, ensure_ascii=False))
         sys.stdout.write("\n")
         return 0

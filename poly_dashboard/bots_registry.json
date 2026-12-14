@@ -6,6 +6,7 @@
   "bots": [
     {
       "id": "poly_copy",
+      "env": "paper",
       "name": "Копитрейдер",
       "subtitle": "Копирование сделок китов Polymarket",
       "strategy_type": "Copy Trading",
@@ -22,6 +23,7 @@
     },
     {
       "id": "poly_weather",
+      "env": "paper",
       "name": "Погода v2",
       "subtitle": "Ансамблевый прогноз температур (METAR + Open-Meteo)",
       "strategy_type": "Weather Quant",
@@ -40,6 +42,7 @@
     },
     {
       "id": "poly_crypto",
+      "env": "paper",
       "name": "Крипто-опционы",
       "subtitle": "Опционная поверхность IV Deribit vs Polymarket (BTC / ETH / SOL, 6ч–14д)",
       "strategy_type": "Crypto Options",
@@ -56,6 +59,7 @@
     },
     {
       "id": "poly_sport",
+      "env": "paper",
       "name": "Спорт-Value",
       "subtitle": "Перекосы спортивных рынков Polymarket против sharp-линии Pinnacle (Power Devig)",
       "strategy_type": "Sports Value",
@@ -72,6 +76,7 @@
     },
     {
       "id": "poly_news",
+      "env": "paper",
       "name": "Снайпер новостей",
       "subtitle": "RSS-триггеры + Vertex AI Stage 1 & Скептик с Grounding",
       "strategy_type": "News AI Sniper",
@@ -85,6 +90,42 @@
       "extra_files": {
         "feeds_path": "/root/sim_bots/poly_news/feeds.json",
         "config_path": "/root/sim_bots/poly_news/config.json"
+      }
+    },
+    {
+      "id": "live_poly_copy",
+      "env": "live",
+      "name": "Копитрейдер [Live]",
+      "subtitle": "Изолированный Live-контур · Белый список 5 китов ($200)",
+      "strategy_type": "Copy Trading",
+      "module_type": "poly_copy",
+      "icon": "users",
+      "accent_color": "#0ea5e9",
+      "db_path": "/root/live_bots/poly_copy/data/live_copy.db",
+      "container_name": "live_poly_copy",
+      "enabled": true,
+      "archived": false,
+      "extra_files": {
+        "config_path": "/root/live_bots/poly_copy/config.json"
+      }
+    },
+    {
+      "id": "live_poly_weather",
+      "env": "live",
+      "name": "Погода v2 [Live]",
+      "subtitle": "Изолированный Live-контур · Откалиброванный ансамбль ($200)",
+      "strategy_type": "Weather Quant",
+      "module_type": "poly_weather",
+      "icon": "cloud-sun",
+      "accent_color": "#10b981",
+      "db_path": "/root/live_bots/poly_weather/data/live_weather.db",
+      "container_name": "live_poly_weather",
+      "enabled": true,
+      "archived": false,
+      "extra_files": {
+        "station_bias_path": "/root/live_bots/poly_weather/data/station_bias.json",
+        "stations_path": "/root/live_bots/src_repo/poly_weather/stations.json",
+        "config_path": "/root/live_bots/poly_weather/config.json"
       }
     }
   ]

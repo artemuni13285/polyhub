@@ -48,6 +48,7 @@ from src.formatter import (
     format_strategies_menu,
     format_strategy_card,
     format_welcome_message,
+    with_env_badge,
 )
 from src.reader import PortfolioSnapshot, TelemetryReader
 from src.state_db import HubStateDB
@@ -108,7 +109,10 @@ class PolyTgHub:
         reply = await self.analyst.generate_daily_brief(facts, channel="telegram")
         if not reply.ok or not reply.answer:
             return None
-        return format_ai_reply_html(reply.answer, header="🧠 <b>Ежедневный AI-разбор (22:00 Томск)</b>")
+        hdr = "🧠 <b>Ежедневный AI-разбор (22:00 Томск)</b>"
+        if self.cfg.env_badge:
+            hdr = f"🧠 <b>Ежедневный AI-разбор {self.cfg.env_badge} (22:00 Томск)</b>"
+        return format_ai_reply_html(reply.answer, header=hdr)
 
     async def _answer_ai_question(self, chat_id: int, question: str) -> None:
         await self.api_call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
@@ -178,9 +182,10 @@ class PolyTgHub:
     ) -> None:
         if not self.cfg.is_chat_allowed(chat_id):
             return
+        final_text = with_env_badge(text, self.cfg.env_badge) if self.cfg.env_badge else text
         payload: dict[str, Any] = {
             "chat_id": chat_id,
-            "text": text[:4090],
+            "text": final_text[:4090],
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
         }
@@ -197,10 +202,11 @@ class PolyTgHub:
     ) -> None:
         if not self.cfg.is_chat_allowed(chat_id):
             return
+        final_text = with_env_badge(text, self.cfg.env_badge) if self.cfg.env_badge else text
         payload: dict[str, Any] = {
             "chat_id": chat_id,
             "message_id": message_id,
-            "text": text[:4090],
+            "text": final_text[:4090],
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
         }
@@ -261,7 +267,11 @@ class PolyTgHub:
             portfolio = await self.reader.collect_portfolio()
             await self.send_message(
                 chat_id,
-                format_welcome_message(portfolio),
+                format_welcome_message(
+                    portfolio,
+                    hub_title=self.cfg.hub_title,
+                    env_badge=self.cfg.env_badge,
+                ),
                 reply_markup=build_main_reply_keyboard(),
             )
             return
@@ -612,7 +622,11 @@ class PolyTgHub:
         # Send a single neat welcome message with the 2-column persistent keyboard on first launch
         if not self.state_db.get_meta("welcome_sent_v1"):
             portfolio = await self.reader.collect_portfolio()
-            welcome_txt = format_welcome_message(portfolio)
+            welcome_txt = format_welcome_message(
+                portfolio,
+                hub_title=self.cfg.hub_title,
+                env_badge=self.cfg.env_badge,
+            )
             for cid in sorted(self.cfg.allowed_chat_ids):
                 await self.send_message(cid, welcome_txt, reply_markup=build_main_reply_keyboard())
             self.state_db.set_meta("welcome_sent_v1", "1")

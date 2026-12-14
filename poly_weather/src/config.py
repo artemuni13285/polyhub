@@ -75,10 +75,18 @@ class BotConfig:
     max_position_usd: float = 60.0
     max_positions_per_event: int = 1
     max_event_exposure_usd: float = 60.0
+    max_city_total_exposure_usd: float = 0.0  # 0 = disabled (Paper); >0 caps total open USD across all dates for same city
     max_new_trades_per_cycle: int = 5
     max_total_exposure_usd: float = 1200.0
     min_cash_reserve_usd: float = 800.0
     skip_edge_log_threshold: float = 0.03
+
+    # Execution mode & Live proxy
+    execution_mode: str = "PAPER"  # PAPER | LIVE_DRY_RUN | MICRO_LIVE
+    proxy_url: str = ""
+    live_order_type: str = "FOK"
+    min_order_shares: float = 5.0
+    max_order_usd: float = 0.0
 
     kill_switch: KillSwitchConfig = field(default_factory=KillSwitchConfig)
 
@@ -154,8 +162,25 @@ def load_config(config_path: str | Path | None = None, env_path: str | Path | No
         "STATION_BIAS_PATH", str(raw.get("station_bias_path", "data/station_bias.json"))
     ).strip()
 
+    raw_exec_mode = os.getenv(
+        "EXECUTION_MODE",
+        str(raw.get("execution_mode", "PAPER")),
+    ).strip().upper()
+    if raw_exec_mode in ("LIVE", "MICRO-LIVE", "MICROLIVE"):
+        raw_exec_mode = "MICRO_LIVE"
+    elif raw_exec_mode in ("DRY_RUN", "DRY-RUN", "LIVE-DRY-RUN"):
+        raw_exec_mode = "LIVE_DRY_RUN"
+    if raw_exec_mode != "PAPER":
+        dry_raw = os.getenv("LIVE_DRY_RUN", "true").strip().lower()
+        if dry_raw not in ("0", "false", "no", "off"):
+            raw_exec_mode = "LIVE_DRY_RUN"
+    resolved_proxy_url = (
+        os.getenv("POLY_PROXY_URL")
+        or str(raw.get("proxy_url", ""))
+    ).strip()
+
     return BotConfig(
-        bot_id=str(raw.get("bot_id", "poly_weather")),
+        bot_id=os.getenv("BOT_ID", str(raw.get("bot_id", "poly_weather"))).strip(),
         initial_balance_usd=float(raw.get("initial_balance_usd", 2000.0)),
         db_path=db_path,
         stations_path=stations_path,
@@ -206,10 +231,16 @@ def load_config(config_path: str | Path | None = None, env_path: str | Path | No
         max_position_usd=float(raw.get("max_position_usd", 60.0)),
         max_positions_per_event=int(raw.get("max_positions_per_event", 1)),
         max_event_exposure_usd=float(raw.get("max_event_exposure_usd", 60.0)),
+        max_city_total_exposure_usd=float(raw.get("max_city_total_exposure_usd", 0.0)),
         max_new_trades_per_cycle=int(raw.get("max_new_trades_per_cycle", 5)),
         max_total_exposure_usd=float(raw.get("max_total_exposure_usd", 1200.0)),
         min_cash_reserve_usd=float(raw.get("min_cash_reserve_usd", 800.0)),
         skip_edge_log_threshold=float(raw.get("skip_edge_log_threshold", 0.03)),
+        execution_mode=raw_exec_mode,
+        proxy_url=resolved_proxy_url,
+        live_order_type=os.getenv("LIVE_ORDER_TYPE", str(raw.get("live_order_type", "FOK"))).strip().upper(),
+        min_order_shares=float(raw.get("min_order_shares", 5.0)),
+        max_order_usd=float(raw.get("max_order_usd", 0.0)),
         kill_switch=ks,
         daily_summary_hour=int(raw.get("daily_summary_hour", 22)),
         daily_summary_minute=int(raw.get("daily_summary_minute", 0)),

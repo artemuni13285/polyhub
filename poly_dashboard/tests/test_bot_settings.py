@@ -74,7 +74,7 @@ SAMPLE_NEWS_CFG = {
 
 def test_extract_ui_settings_all_three_bots() -> None:
     w_fields, w_vals = extract_ui_settings("poly_weather", SAMPLE_WEATHER_CFG)
-    assert len(w_fields) == 8
+    assert len(w_fields) == 9
     assert w_vals["max_position_usd"] == 60.0
     assert w_vals["min_net_edge_pct"] == 8.0
     assert w_vals["max_spread_pct"] == 5.0

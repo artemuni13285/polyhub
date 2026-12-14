@@ -237,9 +237,15 @@ def resolve_position_from_sources(
 class PolymarketClient:
     """Async read-only HTTP client for Polymarket Data API v2, CLOB, Gamma, and Geoblock."""
 
-    def __init__(self, timeout: float = 15.0, max_retries: int = 2) -> None:
+    def __init__(
+        self,
+        timeout: float = 15.0,
+        max_retries: int = 2,
+        proxy_url: str | None = None,
+    ) -> None:
         self._timeout = timeout
         self._max_retries = max_retries
+        self._proxy_url = (proxy_url or "").strip() or None
         self._client: httpx.AsyncClient | None = None
         self._end_date_cache: dict[str, tuple[float, str | None]] = {}
 
@@ -252,15 +258,18 @@ class PolymarketClient:
 
     async def start(self) -> None:
         if self._client is None:
-            self._client = httpx.AsyncClient(
-                timeout=httpx.Timeout(self._timeout, connect=10.0),
-                headers={
+            client_kwargs: dict[str, Any] = {
+                "timeout": httpx.Timeout(self._timeout, connect=10.0),
+                "headers": {
                     "User-Agent": "Mozilla/5.0 (compatible; PolySimPaperBot/1.0)",
                     "Accept": "application/json",
                 },
-                limits=httpx.Limits(max_connections=30, max_keepalive_connections=15),
-                follow_redirects=True,
-            )
+                "limits": httpx.Limits(max_connections=30, max_keepalive_connections=15),
+                "follow_redirects": True,
+            }
+            if self._proxy_url:
+                client_kwargs["proxy"] = self._proxy_url
+            self._client = httpx.AsyncClient(**client_kwargs)
 
     async def close(self) -> None:
         if self._client is not None:
@@ -304,7 +313,10 @@ class PolymarketClient:
                 if attempt < self._max_retries:
                     await asyncio.sleep(0.8 * (attempt + 1))
                     continue
-                raise PolymarketAPIError(f"Network error calling {url}: {exc}") from exc
+                err_txt = str(exc)
+                if self._proxy_url:
+                    err_txt = err_txt.replace(self._proxy_url, "***")
+                raise PolymarketAPIError(f"Network error calling {url}: {err_txt}") from exc
             except ValueError as exc:
                 raise PolymarketAPIError(f"Invalid JSON from {url}: {exc}") from exc
         raise PolymarketAPIError(f"Failed calling {url}: {last_err}")

@@ -45,6 +45,19 @@ from src.weather_api import (
     summarize_metar_for_station,
 )
 
+# Ensure shared/clob_executor is importable both in Docker (/app/shared) and repo root
+_HERE = Path(__file__).resolve().parent
+for _cand in (_HERE, _HERE.parent):
+    if (_cand / "shared").is_dir() and str(_cand) not in sys.path:
+        sys.path.insert(0, str(_cand))
+
+from shared.clob_executor import (  # noqa: E402
+    ClobExecutor,
+    ClobExecutorConfig,
+    load_live_credentials,
+    mask_proxy_url,
+)
+
 logger = logging.getLogger("poly_weather")
 
 
@@ -63,14 +76,43 @@ class CandidateOpportunity:
 class PolyWeatherBot:
     """Paper-mode Polymarket temperature trading bot with station bias calibration, high-res blend, and 0d nowcast."""
 
-    def __init__(self, cfg: BotConfig, stations: StationRegistry) -> None:
+    def __init__(
+        self,
+        cfg: BotConfig,
+        stations: StationRegistry,
+        executor: ClobExecutor | None = None,
+    ) -> None:
         self.cfg = cfg
         self.stations = stations
         self.db = WeatherDB(cfg.db_path)
         self.calibrator = StationBiasCalibrator(cfg, cache_path=cfg.station_bias_path)
+        if executor is not None:
+            self.executor: ClobExecutor | None = executor
+        elif cfg.execution_mode in ("LIVE_DRY_RUN", "MICRO_LIVE"):
+            creds = load_live_credentials()
+            eff_proxy = cfg.proxy_url or creds.proxy_url
+            if eff_proxy and not cfg.proxy_url:
+                cfg.proxy_url = eff_proxy
+            hard_cap = cfg.max_order_usd if cfg.max_order_usd > 0 else max(cfg.max_position_usd * 1.25, 10.0)
+            self.executor = ClobExecutor(
+                ClobExecutorConfig(
+                    execution_mode=cfg.execution_mode,
+                    proxy_url=eff_proxy,
+                    require_proxy=True,
+                    min_shares=max(5.0, cfg.min_order_shares),
+                    max_order_usd=hard_cap,
+                    fee_rate_bps=int(round(cfg.taker_fee_rate * 10_000)),
+                    max_consecutive_errors=cfg.kill_switch.max_consecutive_api_errors,
+                ),
+                credentials=creds,
+            )
+        else:
+            self.executor = None
+
         self.poly = PolymarketWeatherClient(
             timeout=cfg.http_timeout_seconds,
             clob_concurrency=cfg.clob_concurrency,
+            proxy_url=cfg.proxy_url or None,
         )
         self.weather = WeatherAPIClient(
             timeout=cfg.http_timeout_seconds,
@@ -87,6 +129,14 @@ class PolyWeatherBot:
         self._last_cities_count: int = 0
         self._last_buckets_count: int = 0
         self._geoblock: dict[str, Any] = {"blocked": True, "ip": "unknown", "country": "unknown", "region": ""}
+
+    @property
+    def _execution_status_label(self) -> str:
+        if self.cfg.execution_mode == "LIVE_DRY_RUN":
+            return "dry_run"
+        if self.cfg.execution_mode == "MICRO_LIVE":
+            return "live"
+        return "paper"
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -229,6 +279,7 @@ class PolyWeatherBot:
         open_token_ids: set[str],
         open_condition_ids: set[str],
         open_event_slugs: set[str],
+        city_exposure_map: dict[str, float] | None = None,
         force_forecast_refresh: bool = False,
         save_calibration_cache: bool = True,
     ) -> tuple[list[TemperatureEvent], list[CandidateOpportunity], dict[str, Any]]:
@@ -443,10 +494,12 @@ class PolyWeatherBot:
             await asyncio.gather(*(_fetch_book(tid) for tid in unique_tids))
 
         # 5. Evaluate every candidate against live book spread, 2¢ depth, and suspect-edge ceiling
+        city_exp_lookup = city_exposure_map or {}
         opportunities: list[CandidateOpportunity] = []
         for ev, bm, side, token_id, p_side, dist, has_fresh_metar, block_reason in book_targets:
             book = books.get(token_id)
             ev_exp = event_exposure_map.get(ev.event_slug, 0.0)
+            c_exp = city_exp_lookup.get(ev.city.strip().lower(), 0.0)
             evaluation = evaluate_side_entry(
                 book=book,
                 p_side=p_side,
@@ -457,6 +510,7 @@ class PolyWeatherBot:
                 cfg=self.cfg,
                 horizon_days=ev.horizon_days,
                 has_fresh_metar=has_fresh_metar,
+                current_city_exposure_usd=c_exp,
             )
             if block_reason is not None and evaluation.eligible:
                 evaluation = TradeEvaluation(
@@ -523,6 +577,7 @@ class PolyWeatherBot:
                 open_condition_ids = {str(p["condition_id"]) for p in open_positions}
                 open_event_slugs = {str(p["event_slug"]) for p in open_positions}
                 total_exp, event_exp = await self.db.get_exposure_summary(self.cfg.bot_id)
+                city_exp = await self.db.get_city_exposure_summary(self.cfg.bot_id)
                 is_active = bool(state["is_active"])
                 cash_usd = float(snap["cash_usd"])
                 realized_equity_usd = float(snap["realized_equity_usd"])
@@ -535,6 +590,7 @@ class PolyWeatherBot:
                 open_token_ids=open_token_ids,
                 open_condition_ids=open_condition_ids,
                 open_event_slugs=open_event_slugs,
+                city_exposure_map=city_exp,
                 force_forecast_refresh=False,
                 save_calibration_cache=True,
             )
@@ -574,6 +630,7 @@ class PolyWeatherBot:
                 cash_usd = float(snap["cash_usd"])
                 realized_equity_usd = float(snap["realized_equity_usd"])
                 total_exp, event_exp = await self.db.get_exposure_summary(self.cfg.bot_id)
+                city_exp = await self.db.get_city_exposure_summary(self.cfg.bot_id)
                 open_positions = await self.db.get_open_positions(self.cfg.bot_id)
                 open_token_ids = {str(p["token_id"]) for p in open_positions}
                 open_condition_ids = {str(p["condition_id"]) for p in open_positions}
@@ -650,6 +707,8 @@ class PolyWeatherBot:
                         continue
 
                     cur_ev_exp = event_exp.get(ev.event_slug, 0.0)
+                    city_key = ev.city.strip().lower()
+                    cur_city_exp = city_exp.get(city_key, 0.0)
                     fresh_book = await self.poly.get_orderbook(cand.token_id)
                     final_eval = evaluate_side_entry(
                         book=fresh_book,
@@ -661,6 +720,7 @@ class PolyWeatherBot:
                         cfg=self.cfg,
                         horizon_days=ev.horizon_days,
                         has_fresh_metar=cand.has_fresh_metar,
+                        current_city_exposure_usd=cur_city_exp,
                     )
                     if (
                         not final_eval.eligible
@@ -702,6 +762,61 @@ class PolyWeatherBot:
                     if dist.observed_max_today is not None:
                         note_parts.append(f"metar={dist.observed_max_today:.1f}")
 
+                    exec_shares = final_eval.shares
+                    exec_vwap = final_eval.vwap
+                    exec_eff_price = final_eval.effective_price
+                    exec_cost_usd = final_eval.size_usd
+                    exec_fee_usd = final_eval.fee_usd
+
+                    if self.executor is not None:
+                        order_res = await self.executor.place_order(
+                            token_id=cand.token_id,
+                            side="BUY",
+                            price=final_eval.vwap,
+                            size_usd=final_eval.size_usd,
+                            order_type=self.cfg.live_order_type,
+                            market_label=f"{ev.city} {ev.target_date} {bm.bucket.label} {cand.side}",
+                        )
+                        if order_res.kill_switch_triggered:
+                            await self.db.set_bot_active(
+                                self.cfg.bot_id,
+                                False,
+                                f"KILL-SWITCH: {order_res.kill_switch_reason}",
+                            )
+                            logger.error("KILL-SWITCH triggered by CLOB executor: %s", order_res.kill_switch_reason)
+                            break
+                        if not order_res.ok:
+                            if skipped_logged < 35:
+                                await self.db.log_skip(
+                                    bot_id=self.cfg.bot_id,
+                                    action=order_res.reason or "SKIP_LIVE_REJECTED",
+                                    city=ev.city,
+                                    target_date=ev.target_date.isoformat(),
+                                    horizon_days=ev.horizon_days,
+                                    bucket_label=bm.bucket.label,
+                                    side=cand.side,
+                                    token_id=cand.token_id,
+                                    model_prob=final_eval.p_side,
+                                    market_vwap=final_eval.vwap,
+                                    net_edge=final_eval.net_edge,
+                                    ensemble_mean=dist.ensemble_mean,
+                                    ensemble_std=dist.sigma_eff,
+                                    size_usd=final_eval.size_usd,
+                                    note=f"clob_{order_res.reason}: {order_res.error}",
+                                )
+                                skipped_logged += 1
+                            continue
+                        if not order_res.dry_run and order_res.shares > 0:
+                            exec_shares = order_res.shares
+                            exec_vwap = order_res.fill_price
+                            exec_cost_usd = order_res.filled_usd
+                            exec_fee_usd = order_res.fee_usd
+                            exec_eff_price = min(0.999, exec_vwap * (1.0 + self.cfg.taker_fee_rate))
+                        note_parts.insert(
+                            0,
+                            f"exec={self._execution_status_label};oid={order_res.order_id};signed={int(order_res.signed)}",
+                        )
+
                     pos_id, cash_after = await self.db.open_position_and_log_buy(
                         bot_id=self.cfg.bot_id,
                         event_slug=ev.event_slug,
@@ -713,21 +828,23 @@ class PolyWeatherBot:
                         bucket_label=bm.bucket.label,
                         side=cand.side,
                         token_id=cand.token_id,
-                        shares=final_eval.shares,
-                        entry_vwap=final_eval.vwap,
-                        effective_price=final_eval.effective_price,
+                        shares=exec_shares,
+                        entry_vwap=exec_vwap,
+                        effective_price=exec_eff_price,
                         model_prob=final_eval.p_side,
                         edge_at_entry=final_eval.net_edge,
-                        cost_usd=final_eval.size_usd,
-                        fee_usd=final_eval.fee_usd,
+                        cost_usd=exec_cost_usd,
+                        fee_usd=exec_fee_usd,
                         ensemble_mean=dist.ensemble_mean,
                         ensemble_std=dist.sigma_eff,
                         note=";".join(note_parts),
+                        execution_status=self._execution_status_label,
                     )
 
                     cash_usd = cash_after
-                    total_exp += final_eval.size_usd
-                    event_exp[ev.event_slug] = cur_ev_exp + final_eval.size_usd
+                    total_exp += exec_cost_usd
+                    event_exp[ev.event_slug] = cur_ev_exp + exec_cost_usd
+                    city_exp[city_key] = cur_city_exp + exec_cost_usd
                     open_token_ids.add(cand.token_id)
                     open_condition_ids.add(bm.condition_id)
                     open_event_slugs.add(ev.event_slug)
@@ -1246,9 +1363,11 @@ class PolyWeatherBot:
             cal_ok, cal_tot = self.calibrator.calibrated_count([s.icao for s in active_stations])
             cities_list = sorted({e.city for e in events})
             logger.info(
-                "Старт %s v2 (Paper Mode) | Geoblock=%s (%s/%s) | Калибровка: %d/%d | "
+                "Старт %s v2 [%s | proxy=%s] | Geoblock=%s (%s/%s) | Калибровка: %d/%d | "
                 "Активных событий (0d-2d): %d (%d бакетов) в %d городах: %s",
                 self.cfg.bot_id,
+                self.cfg.execution_mode,
+                mask_proxy_url(self.cfg.proxy_url) or "direct",
                 "BLOCKED" if self._geoblock.get("blocked") else "ALLOWED",
                 self._geoblock.get("country"),
                 self._geoblock.get("ip"),

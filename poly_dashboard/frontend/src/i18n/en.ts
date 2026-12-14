@@ -776,6 +776,10 @@ export const en: TranslationDict = {
         label: 'Max New Trades per Cycle',
         tip: 'Cap on how many positions can open in a single scan cycle.',
       },
+      max_city_total_exposure_usd: {
+        label: 'Max Exposure per City across Dates ($)',
+        tip: 'Maximum cumulative open USD on the same city across all horizons (+0d/+1d/+2d). 0 disables cap.',
+      },
       min_net_edge_pct: {
         label: 'Minimum Net Edge (%)',
         tip: 'Minimum net model advantage over market price required to enter.',

@@ -1,0 +1,20 @@
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    EXECUTION_MODE=LIVE_DRY_RUN \
+    LIVE_DRY_RUN=true
+
+WORKDIR /app
+
+COPY requirements.txt requirements-live.txt ./
+RUN pip install --no-cache-dir -r requirements-live.txt
+
+COPY shared ./shared
+COPY src ./src
+COPY bot_poly_copy.py scanner.py ./
+
+RUN mkdir -p /app/data /app/secrets
+
+CMD ["python", "bot_poly_copy.py"]

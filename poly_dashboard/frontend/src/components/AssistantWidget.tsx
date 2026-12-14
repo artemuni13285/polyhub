@@ -112,7 +112,7 @@ const AssistantMessageBody: React.FC<{ text: string }> = ({ text }) => {
   return <div className="space-y-1.5 break-words">{blocks}</div>;
 };
 
-export const AssistantWidget: React.FC = () => {
+export const AssistantWidget: React.FC<{ env?: 'paper' | 'live' }> = ({ env = 'paper' }) => {
   const [open, setOpen] = useState(false);
   const [messages, setMessages] = useState<AssistantMessage[]>([]);
   const [status, setStatus] = useState<AssistantStatus | null>(null);
@@ -127,7 +127,7 @@ export const AssistantWidget: React.FC = () => {
   const loadHistory = useCallback(async () => {
     setLoadingHistory(true);
     try {
-      const res = await fetchAssistantHistory();
+      const res = await fetchAssistantHistory(env);
       setMessages(res.messages || []);
       setStatus(res.status || null);
       setErrorMsg(null);
@@ -136,7 +136,7 @@ export const AssistantWidget: React.FC = () => {
     } finally {
       setLoadingHistory(false);
     }
-  }, []);
+  }, [env]);
 
   useEffect(() => {
     loadHistory();
@@ -183,7 +183,7 @@ export const AssistantWidget: React.FC = () => {
     setMessages((prev) => [...prev, optimistic]);
 
     try {
-      const res = await sendAssistantMessage(text);
+      const res = await sendAssistantMessage(text, env);
       setStatus(res.status || null);
       setMessages(res.messages || []);
     } catch (err) {
@@ -202,7 +202,7 @@ export const AssistantWidget: React.FC = () => {
   const handleClear = async () => {
     if (sending) return;
     try {
-      const res = await clearAssistantHistory();
+      const res = await clearAssistantHistory(env);
       setMessages(res.messages || []);
       setStatus(res.status || null);
       setErrorMsg(null);
@@ -236,8 +236,17 @@ export const AssistantWidget: React.FC = () => {
                 <Bot size={18} />
               </div>
               <div className="min-w-0">
-                <div className="text-sm font-bold text-slate-900 dark:text-white leading-tight truncate">
-                  Ассистент PolyHub
+                <div className="text-sm font-bold text-slate-900 dark:text-white leading-tight truncate flex items-center gap-1.5">
+                  <span>Ассистент PolyHub</span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wide ${
+                      env === 'live'
+                        ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-400/35'
+                        : 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-400/30'
+                    }`}
+                  >
+                    {env === 'live' ? 'Live' : 'Paper'}
+                  </span>
                 </div>
                 <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-300/80 mt-0.5 truncate">
                   <span
@@ -249,7 +258,9 @@ export const AssistantWidget: React.FC = () => {
                   />
                   <span className="truncate">
                     {isOnline
-                      ? 'Онлайн • Vertex AI · 4 стратегии'
+                      ? env === 'live'
+                        ? 'Онлайн • Vertex AI · Live-контур (2 стратегии)'
+                        : 'Онлайн • Vertex AI · Paper (4 стратегии)'
                       : 'Ожидает vertex_sa.json'}
                   </span>
                 </div>
@@ -295,8 +306,9 @@ export const AssistantWidget: React.FC = () => {
                     <span>Read-Only аналитик портфеля</span>
                   </div>
                   <p>
-                    Вижу живые цифры по всем 4 стратегиям, городам Погоды v2, китам Копитрейдера и
-                    фильтрам Крипто/Спорта. Задайте вопрос или выберите готовый разбор:
+                    {env === 'live'
+                      ? 'Контекст изолирован под Live-контур ($400): вижу live_poly_copy, live_poly_weather, белый список 5 китов и статус прокси poly-riga.'
+                      : 'Вижу живые цифры по всем 4 Paper-стратегиям ($8,000), городам Погоды v2, китам Копитрейдера и фильтрам Крипто/Спорта. Задайте вопрос или выберите готовый разбор:'}
                   </p>
                 </div>
 

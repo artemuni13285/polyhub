@@ -9,7 +9,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from .registry import BOT_ID_RE, BotRegistry
+from .registry import BOT_ID_RE, BotRegistry, normalize_env
 from .settlement import GammaSettlementCache
 
 logger = logging.getLogger("poly_dashboard.ssh")
@@ -97,9 +97,9 @@ class TelemetryManager:
         self._exec_mode = "local" if self._ssh_runner is _run_local_sync else "ssh"
         self._settlement_cache = settlement_cache or GammaSettlementCache()
         self._lock = asyncio.Lock()
-        self._snapshot: dict[str, Any] | None = None
-        self._last_success_ts: float = 0.0
-        self._last_success_at: str | None = None
+        self._snapshots: dict[str, dict[str, Any]] = {}
+        self._last_success_ts_by_env: dict[str, float] = {}
+        self._last_success_at_by_env: dict[str, str | None] = {}
         self._last_attempt_at: str | None = None
         self._last_error: str | None = None
         self._last_latency_ms: int | None = None
@@ -124,25 +124,30 @@ class TelemetryManager:
 
     async def _background_loop(self) -> None:
         while not self._stop_event.is_set():
-            try:
-                await self.refresh(force=True)
-            except Exception as exc:
-                logger.warning("Background telemetry refresh error: %s", exc)
+            for env_name in ("paper", "live"):
+                if self._stop_event.is_set():
+                    break
+                try:
+                    await self.refresh(force=True, env=env_name)
+                except Exception as exc:
+                    logger.warning("Background telemetry refresh (%s) error: %s", env_name, exc)
             interval = self.registry.get_refresh_interval()
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
             except asyncio.TimeoutError:
                 continue
 
-    def get_ssh_meta(self) -> dict[str, Any]:
+    def get_ssh_meta(self, env: str = "paper") -> dict[str, Any]:
+        env_key = normalize_env(env)
         interval = self.registry.get_refresh_interval()
-        age_sec = int(max(0.0, time.time() - self._last_success_ts)) if self._last_success_ts > 0 else None
+        last_ts = self._last_success_ts_by_env.get(env_key, 0.0)
+        age_sec = int(max(0.0, time.time() - last_ts)) if last_ts > 0 else None
         next_in = max(0, interval - age_sec) if age_sec is not None else 0
         return {
             "host": self.registry.get_ssh_host(),
             "mode": getattr(self, "_exec_mode", "ssh"),
             "status": self._status,
-            "last_success_at": self._last_success_at,
+            "last_success_at": self._last_success_at_by_env.get(env_key),
             "last_attempt_at": self._last_attempt_at,
             "last_latency_ms": self._last_latency_ms,
             "last_error": self._last_error,
@@ -151,12 +156,16 @@ class TelemetryManager:
             "next_refresh_in_seconds": next_in,
         }
 
-    async def get_snapshot(self) -> dict[str, Any]:
-        if self._snapshot is None:
-            await self.refresh(force=True)
-        if self._snapshot is None:
+    async def get_snapshot(self, env: str = "paper") -> dict[str, Any]:
+        env_key = normalize_env(env)
+        if env_key not in self._snapshots:
+            await self.refresh(force=True, env=env_key)
+        snap = self._snapshots.get(env_key)
+        if snap is None:
             return {
                 "schema_version": "1.0",
+                "env": env_key,
+                "live_execution_mode": "LIVE_DRY_RUN" if env_key == "live" else "PAPER",
                 "collected_at": utc_now_iso(),
                 "errors": [{"bot_id": "ssh", "error": self._last_error or "No data collected yet"}],
                 "summary": {
@@ -184,25 +193,30 @@ class TelemetryManager:
                 "open_positions": [],
                 "events": [],
                 "system": {"containers": [], "geoblock": {}, "cpu": {}, "ram": {}, "disk": {}, "swap": {}},
-                "ssh": self.get_ssh_meta(),
+                "ssh": self.get_ssh_meta(env_key),
             }
 
-        result = dict(self._snapshot)
+        result = dict(snap)
         await self._settlement_cache.enrich_snapshot(result)
-        result["ssh"] = self.get_ssh_meta()
+        result["env"] = env_key
+        result["ssh"] = self.get_ssh_meta(env_key)
         return result
 
-    async def refresh(self, force: bool = False) -> dict[str, Any]:
+    async def refresh(self, force: bool = False, env: str = "paper") -> dict[str, Any]:
+        env_key = normalize_env(env)
         async with self._lock:
             now = time.time()
             interval = self.registry.get_refresh_interval()
-            if not force and self._snapshot is not None and (now - self._last_success_ts) < max(5, interval - 2):
-                res = dict(self._snapshot)
-                res["ssh"] = self.get_ssh_meta()
+            existing = self._snapshots.get(env_key)
+            last_ts = self._last_success_ts_by_env.get(env_key, 0.0)
+            if not force and existing is not None and (now - last_ts) < max(5, interval - 2):
+                res = dict(existing)
+                res["env"] = env_key
+                res["ssh"] = self.get_ssh_meta(env_key)
                 return res
 
             self._last_attempt_at = utc_now_iso()
-            reg_data = self.registry.load()
+            reg_data = self.registry.get_registry_for_env(env_key)
             ssh_host = str(reg_data.get("ssh_host") or "equicore-server")
             collector_path = str(reg_data.get("collector_remote_path") or "~/sim_bots/hub_collector.py")
             remote_cmd = f"python3 {collector_path} --registry-stdin"
@@ -217,7 +231,7 @@ class TelemetryManager:
                     err_msg = (stderr or stdout or f"SSH exit code {rc}").strip()[:400]
                     self._status = "error"
                     self._last_error = err_msg
-                    logger.warning("Collector failed (rc=%s): %s", rc, err_msg)
+                    logger.warning("Collector failed (%s, rc=%s): %s", env_key, rc, err_msg)
                 else:
                     parsed = json.loads(stdout)
                     if not isinstance(parsed, dict) or parsed.get("ok") is False:
@@ -225,10 +239,11 @@ class TelemetryManager:
                         self._status = "error"
                         self._last_error = err_msg
                     else:
+                        parsed["env"] = env_key
                         await self._settlement_cache.enrich_snapshot(parsed)
-                        self._snapshot = parsed
-                        self._last_success_ts = time.time()
-                        self._last_success_at = utc_now_iso()
+                        self._snapshots[env_key] = parsed
+                        self._last_success_ts_by_env[env_key] = time.time()
+                        self._last_success_at_by_env[env_key] = utc_now_iso()
                         self._status = "connected"
                         self._last_error = None
             except subprocess.TimeoutExpired:
@@ -238,11 +253,12 @@ class TelemetryManager:
                 self._status = "error"
                 self._last_error = str(exc)
 
-            if self._snapshot is not None:
-                res = dict(self._snapshot)
-                res["ssh"] = self.get_ssh_meta()
+            if env_key in self._snapshots:
+                res = dict(self._snapshots[env_key])
+                res["env"] = env_key
+                res["ssh"] = self.get_ssh_meta(env_key)
                 return res
-            return await self.get_snapshot()
+            return await self.get_snapshot(env=env_key)
 
     async def toggle_bot(self, bot_id: str, action: str) -> dict[str, Any]:
         if action not in ("pause", "resume"):
@@ -253,7 +269,8 @@ class TelemetryManager:
         if bot_cfg is None:
             raise LookupError(f"Bot '{bot_id}' not found in bots_registry.json")
 
-        reg_data = self.registry.load()
+        bot_env = normalize_env(bot_cfg.get("env"))
+        reg_data = self.registry.get_registry_for_env(bot_env)
         ssh_host = str(reg_data.get("ssh_host") or "equicore-server")
         collector_path = str(reg_data.get("collector_remote_path") or "~/sim_bots/hub_collector.py")
         remote_cmd = f"python3 {collector_path} --action {action} --bot {bot_id} --registry-stdin"
@@ -271,8 +288,8 @@ class TelemetryManager:
             if not isinstance(parsed, dict) or not parsed.get("ok"):
                 raise RuntimeError(str(parsed.get("error") if isinstance(parsed, dict) else "Unexpected response"))
 
-        # Refresh snapshot immediately so UI gets fresh state
-        snapshot = await self.refresh(force=True)
+        # Refresh snapshot immediately for that exact env so UI gets fresh isolated state
+        snapshot = await self.refresh(force=True, env=bot_env)
         return {
             "toggle": parsed,
             "snapshot": snapshot,

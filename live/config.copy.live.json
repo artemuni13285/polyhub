@@ -1,0 +1,113 @@
+{
+  "bot_id": "live_poly_copy",
+  "execution_mode": "LIVE_DRY_RUN",
+  "live_order_type": "FOK",
+  "db_path": "data/live_copy.db",
+  "sibling_sport_db_path": "",
+  "initial_balance_usd": 200.0,
+  "trade_size_usd": 5.0,
+  "max_market_exposure_usd": 10.0,
+  "max_buys_per_market": 2,
+  "max_usd_per_market": 10.0,
+  "market_dedup_cooldown_sec": 90,
+  "max_total_open_usd": 120.0,
+  "min_cash_reserve_usd": 80.0,
+  "max_open_positions_per_whale": 5,
+  "min_whale_trade_usd": 200.0,
+  "min_whale_price": 0.10,
+  "max_whale_price": 0.88,
+  "max_days_to_resolution": 30,
+  "reaction_delay_sec": 0.5,
+  "max_slippage_pct": 4.0,
+  "max_slippage_abs": 0.03,
+  "min_sell_shares": 5.0,
+  "max_sell_slippage_pct": 5.0,
+  "block_sell_on_high_slippage": false,
+  "max_order_usd": 10.0,
+  "fee_rate": 0.0125,
+  "poll_interval_sec": 18.0,
+  "wallet_poll_delay_sec": 0.4,
+  "resolution_check_interval_sec": 180.0,
+  "kill_switch_check_interval_sec": 60.0,
+  "daily_loss_limit_pct": 10.0,
+  "max_drawdown_pct": 20.0,
+  "max_consecutive_api_errors": 5,
+  "max_catchup_sec": 120,
+  "daily_report_hour": 22,
+  "daily_report_minute": 0,
+  "timezone": "Asia/Tomsk",
+  "tracked_wallets": [
+    {
+      "address": "0x934a375567da25fb5b8989b870d62087fd4ca684",
+      "label": "Richidd · Спорт/Кибер",
+      "category": "Спорт/Кибер",
+      "is_active": true
+    },
+    {
+      "address": "0x79ae097215202b5d01f98e4479fb219102469a4a",
+      "label": "CORGII · Киберспорт",
+      "category": "Киберспорт",
+      "is_active": true
+    },
+    {
+      "address": "0xa1637e689a20a163ff07daab425c610c5ea44dd3",
+      "label": "cornboy · Крипта-короткая",
+      "category": "Крипта-короткая",
+      "is_active": true
+    },
+    {
+      "address": "0x018d6c652ca2f1d428a1186faafcf03b537eac8a",
+      "label": "GetsOnBase · Спорт",
+      "category": "Спорт",
+      "is_active": true
+    },
+    {
+      "address": "0x52d93dcf81444f793dda7fedc370f7a35101fb1a",
+      "label": "LuckyLoo · Спорт",
+      "category": "Спорт",
+      "is_active": true
+    },
+    {
+      "address": "0x32bb3f0f842da76d3c3bba7d6d76376334733c1a",
+      "label": "Limousin · Спорт",
+      "category": "Спорт",
+      "is_active": false
+    },
+    {
+      "address": "0xde6ac29d109206b9cec30e930115e912028b80dc",
+      "label": "sange772 · Киберспорт",
+      "category": "Киберспорт",
+      "is_active": false
+    },
+    {
+      "address": "0x853c37a959a5791b849e3f3225c7f5963746bd03",
+      "label": "WarriorPooh · События",
+      "category": "События",
+      "is_active": false
+    },
+    {
+      "address": "0x3cc379741b2ab96d61aab5942a1a711a89f1fb0b",
+      "label": "Samael-of-Rome · События",
+      "category": "События",
+      "is_active": false
+    },
+    {
+      "address": "0x16c11e81ae63ae5e8f90c0008fe692e3c4fd2cb5",
+      "label": "Ticklepickles4444 · Киберспорт",
+      "category": "Киберспорт",
+      "is_active": false
+    },
+    {
+      "address": "0x054964a95e2cb3fc2105a62a1edf3da44979c052",
+      "label": "COMEONDUDE · Спорт",
+      "category": "Спорт",
+      "is_active": false
+    },
+    {
+      "address": "0x48185887c8dc95de60ee89722f1d0ee7894cbf0b",
+      "label": "Liquidifier · Микс",
+      "category": "Микс",
+      "is_active": false
+    }
+  ]
+}

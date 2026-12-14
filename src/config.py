@@ -47,7 +47,14 @@ class BotConfig:
     max_whale_price: float = 0.88
     max_days_to_resolution: float = DEFAULT_MAX_DAYS_TO_RESOLUTION
 
-    # Execution simulation
+    # Execution simulation & Live contour
+    execution_mode: str = "PAPER"  # PAPER | LIVE_DRY_RUN | MICRO_LIVE
+    proxy_url: str = ""
+    live_order_type: str = "FOK"
+    min_sell_shares: float = 5.0
+    max_sell_slippage_pct: float = 5.0
+    block_sell_on_high_slippage: bool = False
+    max_order_usd: float = 0.0
     reaction_delay_sec: float = 8.0
     max_slippage_pct: float = 4.0
     max_slippage_abs: float = 0.03
@@ -168,6 +175,23 @@ def load_config(config_path: str | None = None) -> BotConfig:
         else round(2.0 * resolved_trade_size, 2)
     )
 
+    raw_exec_mode = os.getenv(
+        "EXECUTION_MODE",
+        str(raw_cfg.get("execution_mode", "PAPER")),
+    ).strip().upper()
+    if raw_exec_mode in ("LIVE", "MICRO-LIVE", "MICROLIVE"):
+        raw_exec_mode = "MICRO_LIVE"
+    elif raw_exec_mode in ("DRY_RUN", "DRY-RUN", "LIVE-DRY-RUN"):
+        raw_exec_mode = "LIVE_DRY_RUN"
+    if raw_exec_mode != "PAPER":
+        dry_raw = os.getenv("LIVE_DRY_RUN", "true").strip().lower()
+        if dry_raw not in ("0", "false", "no", "off"):
+            raw_exec_mode = "LIVE_DRY_RUN"
+    resolved_proxy_url = (
+        os.getenv("POLY_PROXY_URL")
+        or str(raw_cfg.get("proxy_url", ""))
+    ).strip()
+
     return BotConfig(
         bot_id=os.getenv("BOT_ID", str(raw_cfg.get("bot_id", "poly_copy"))).strip(),
         config_path=str(resolved_path),
@@ -177,6 +201,23 @@ def load_config(config_path: str | None = None) -> BotConfig:
             str(raw_cfg.get("sibling_sport_db_path", "/sibling_sport_data/sim_sport.db")),
         ).strip(),
         log_level=os.getenv("LOG_LEVEL", str(raw_cfg.get("log_level", "INFO"))).strip().upper(),
+        execution_mode=raw_exec_mode,
+        proxy_url=resolved_proxy_url,
+        live_order_type=os.getenv(
+            "LIVE_ORDER_TYPE", str(raw_cfg.get("live_order_type", "FOK"))
+        ).strip().upper(),
+        min_sell_shares=_env_float(
+            "MIN_SELL_SHARES", float(raw_cfg.get("min_sell_shares", 5.0))
+        ),
+        max_sell_slippage_pct=_env_float(
+            "MAX_SELL_SLIPPAGE_PCT", float(raw_cfg.get("max_sell_slippage_pct", 5.0))
+        ),
+        block_sell_on_high_slippage=bool(
+            raw_cfg.get("block_sell_on_high_slippage", False)
+        ),
+        max_order_usd=_env_float(
+            "MAX_ORDER_USD", float(raw_cfg.get("max_order_usd", 0.0))
+        ),
         initial_balance_usd=_env_float(
             "INITIAL_BALANCE_USD", float(raw_cfg.get("initial_balance_usd", 2000.0))
         ),

@@ -61,6 +61,7 @@ def evaluate_side_entry(
     cfg: BotConfig,
     horizon_days: int = 1,
     has_fresh_metar: bool = False,
+    current_city_exposure_usd: float = 0.0,
 ) -> TradeEvaluation:
     """Evaluate a YES or NO side with strict execution discipline and suspect-edge guard.
 
@@ -228,7 +229,31 @@ def evaluate_side_entry(
     event_headroom = max(0.0, cfg.max_event_exposure_usd - current_event_exposure_usd)
     total_headroom = max(0.0, cfg.max_total_exposure_usd - current_total_exposure_usd)
     cash_headroom = max(0.0, cash_usd - cfg.min_cash_reserve_usd)
-    portfolio_headroom = min(event_headroom, total_headroom, cash_headroom)
+    city_cap = float(getattr(cfg, "max_city_total_exposure_usd", 0.0) or 0.0)
+    if city_cap > 0.0:
+        city_headroom = max(0.0, city_cap - current_city_exposure_usd)
+        if city_headroom < cfg.min_position_usd - 1e-9:
+            return TradeEvaluation(
+                eligible=False,
+                action="SKIP_FILTER",
+                reason=(
+                    f"city_total_exposure_cap (city_exp=${current_city_exposure_usd:.2f}, "
+                    f"city_left=${city_headroom:.2f} < ${cfg.min_position_usd:.2f}, cap=${city_cap:.2f})"
+                ),
+                p_side=p_side,
+                vwap=probe.vwap,
+                effective_price=probe.effective_price,
+                net_edge=probe_edge,
+                spread=depth.spread,
+                depth_within_2c_usd=depth.depth_within_cap_usd,
+                size_usd=0.0,
+                shares=0.0,
+                fee_usd=0.0,
+                available_usd=depth.depth_within_cap_usd,
+            )
+        portfolio_headroom = min(event_headroom, city_headroom, total_headroom, cash_headroom)
+    else:
+        portfolio_headroom = min(event_headroom, total_headroom, cash_headroom)
 
     if portfolio_headroom < cfg.min_position_usd - 1e-9:
         return TradeEvaluation(
