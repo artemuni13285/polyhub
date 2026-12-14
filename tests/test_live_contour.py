@@ -347,9 +347,9 @@ class TestWeatherCityTotalExposureCap(unittest.TestCase):
             initial_balance_usd=200.0,
             kelly_fraction=0.10,
             min_position_usd=5.0,
-            max_position_usd=10.0,
-            max_event_exposure_usd=10.0,
-            max_city_total_exposure_usd=20.0,
+            max_position_usd=6.0,
+            max_event_exposure_usd=6.0,
+            max_city_total_exposure_usd=12.0,
             max_total_exposure_usd=120.0,
             min_cash_reserve_usd=80.0,
             min_vwap_price=0.25,
@@ -360,52 +360,103 @@ class TestWeatherCityTotalExposureCap(unittest.TestCase):
             "asks": [{"price": "0.50", "size": "200"}],
         }
 
-        # 1. Existing city exposure $20 -> BLOCKED with city_total_exposure_cap
+        # 1. Existing city exposure $12 (2x $6 across +0d/+1d) -> BLOCKED on +2d with city_total_exposure_cap
         blocked = evaluate_side_entry(
             book=book,
             p_side=0.70,
             current_equity_usd=200.0,
-            cash_usd=180.0,
+            cash_usd=188.0,
             current_event_exposure_usd=0.0,
-            current_total_exposure_usd=20.0,
+            current_total_exposure_usd=12.0,
             cfg=cfg,
             horizon_days=2,
-            current_city_exposure_usd=20.0,
+            current_city_exposure_usd=12.0,
         )
         self.assertFalse(blocked.eligible)
         self.assertEqual(blocked.action, "SKIP_FILTER")
         self.assertIn("city_total_exposure_cap", blocked.reason)
 
-        # 2. Existing city exposure $14 -> caps new position at $6.00 (<= $20 total)
+        # 2. Existing city exposure $6.50 -> caps new position at $5.50 (<= $12 total, >= $5 min)
         capped = evaluate_side_entry(
             book=book,
             p_side=0.70,
             current_equity_usd=200.0,
-            cash_usd=186.0,
+            cash_usd=193.5,
             current_event_exposure_usd=0.0,
-            current_total_exposure_usd=14.0,
+            current_total_exposure_usd=6.5,
             cfg=cfg,
             horizon_days=1,
-            current_city_exposure_usd=14.0,
+            current_city_exposure_usd=6.5,
         )
         self.assertTrue(capped.eligible)
-        self.assertLessEqual(capped.size_usd, 6.0)
+        self.assertLessEqual(capped.size_usd, 5.5)
         self.assertGreaterEqual(capped.size_usd, 5.0)
+        self.assertGreaterEqual(capped.shares, 5.0)
 
-        # 3. Different city with $0 exposure -> full $10 allowed
+        # 3. Different city with $0 exposure -> capped cleanly in [$5.00, $6.00]
         other_city = evaluate_side_entry(
             book=book,
             p_side=0.70,
             current_equity_usd=200.0,
-            cash_usd=180.0,
+            cash_usd=188.0,
             current_event_exposure_usd=0.0,
-            current_total_exposure_usd=20.0,
+            current_total_exposure_usd=12.0,
             cfg=cfg,
             horizon_days=1,
             current_city_exposure_usd=0.0,
         )
         self.assertTrue(other_city.eligible)
-        self.assertGreater(other_city.size_usd, 6.0)
+        self.assertGreaterEqual(other_city.size_usd, 5.0)
+        self.assertLessEqual(other_city.size_usd, 6.0)
+
+    def test_live_weather_config_5_to_6_corridor_and_clob_min_shares(self) -> None:
+        WeatherBotConfig, _, evaluate_side_entry = _load_weather_modules()
+        cfg_path = REPO_ROOT / "live" / "config.weather.live.json"
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(raw["execution_mode"], "LIVE_DRY_RUN")
+        self.assertEqual(raw["initial_balance_usd"], 200.0)
+        self.assertEqual(raw["min_position_usd"], 5.0)
+        self.assertEqual(raw["max_position_usd"], 6.0)
+        self.assertEqual(raw["max_event_exposure_usd"], 6.0)
+        self.assertEqual(raw["max_city_total_exposure_usd"], 12.0)
+        self.assertEqual(raw["horizons_days"], [0, 1, 2])
+        self.assertEqual(raw["min_vwap_price"], 0.25)
+        self.assertEqual(raw["max_vwap_price"], 0.82)
+
+        # Worst-case upper bound price 0.82 with $5-$6 stake MUST still satisfy Polymarket CLOB >= 5 shares
+        cfg = WeatherBotConfig(
+            initial_balance_usd=raw["initial_balance_usd"],
+            kelly_fraction=raw["kelly_fraction"],
+            min_position_usd=raw["min_position_usd"],
+            max_position_usd=raw["max_position_usd"],
+            max_event_exposure_usd=raw["max_event_exposure_usd"],
+            max_city_total_exposure_usd=raw["max_city_total_exposure_usd"],
+            max_total_exposure_usd=raw["max_total_exposure_usd"],
+            min_cash_reserve_usd=raw["min_cash_reserve_usd"],
+            min_vwap_price=raw["min_vwap_price"],
+            max_vwap_price=raw["max_vwap_price"],
+            taker_fee_rate=raw["taker_fee_rate"],
+        )
+        high_price_book = {
+            "bids": [{"price": "0.78", "size": "200"}],
+            "asks": [{"price": "0.82", "size": "200"}],
+        }
+        ev = evaluate_side_entry(
+            book=high_price_book,
+            p_side=0.95,
+            current_equity_usd=200.0,
+            cash_usd=200.0,
+            current_event_exposure_usd=0.0,
+            current_total_exposure_usd=0.0,
+            cfg=cfg,
+            horizon_days=1,
+            current_city_exposure_usd=0.0,
+        )
+        self.assertTrue(ev.eligible)
+        self.assertGreaterEqual(ev.size_usd, 5.0)
+        self.assertLessEqual(ev.size_usd, 6.0)
+        # Even at vwap=0.82 (eff=0.83025), $5/$6 yields >= 6.02 shares >= 5 CLOB minimum
+        self.assertGreaterEqual(ev.shares, 5.0)
 
     def test_weather_db_city_exposure_summary_sums_open_dates(self) -> None:
         _, WeatherDB, _ = _load_weather_modules()
@@ -426,13 +477,13 @@ class TestWeatherCityTotalExposureCap(unittest.TestCase):
                     bucket_label="10-11°C",
                     side="NO",
                     token_id="tok1",
-                    shares=20.0,
+                    shares=11.85,
                     entry_vwap=0.50,
                     effective_price=0.50625,
                     model_prob=0.70,
                     edge_at_entry=0.19,
-                    cost_usd=10.0,
-                    fee_usd=0.125,
+                    cost_usd=6.0,
+                    fee_usd=0.075,
                     ensemble_mean=9.0,
                     ensemble_std=1.3,
                     note="exec=dry_run",
@@ -449,13 +500,13 @@ class TestWeatherCityTotalExposureCap(unittest.TestCase):
                     bucket_label="10-11°C",
                     side="NO",
                     token_id="tok2",
-                    shares=20.0,
+                    shares=11.85,
                     entry_vwap=0.50,
                     effective_price=0.50625,
                     model_prob=0.70,
                     edge_at_entry=0.19,
-                    cost_usd=10.0,
-                    fee_usd=0.125,
+                    cost_usd=6.0,
+                    fee_usd=0.075,
                     ensemble_mean=9.0,
                     ensemble_std=1.2,
                     note="exec=dry_run",
@@ -470,7 +521,7 @@ class TestWeatherCityTotalExposureCap(unittest.TestCase):
                 return summary
 
         city_map = asyncio.run(_run())
-        self.assertAlmostEqual(city_map.get("london", 0.0), 20.0)
+        self.assertAlmostEqual(city_map.get("london", 0.0), 12.0)
 
 
 if __name__ == "__main__":
