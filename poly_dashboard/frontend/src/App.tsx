@@ -1,5 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, RefreshCw } from 'lucide-react';
+import { AlertTriangle, RefreshCw, Smartphone } from 'lucide-react';
+import { MobileApp } from './mobile/MobileApp';
+import { getMobileStrings } from './mobile/mobileI18n';
+import {
+  isMobilePath,
+  readStoredViewOverride,
+  resolveAppMode,
+  shouldShowReturnToMobileLink,
+  writeStoredViewOverride,
+  type StoredViewOverride,
+} from './mobile/viewportMode';
 import {
   fetchMe,
   fetchSnapshot,
@@ -33,7 +43,7 @@ import type {
   WalletStatusData,
 } from './types';
 
-export const App: React.FC = () => {
+const DesktopApp: React.FC = () => {
   const { t, setLang, setTimezone, botName } = useI18n();
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     const saved = localStorage.getItem('polyhub-theme');
@@ -370,6 +380,76 @@ export const App: React.FC = () => {
       {/* Floating Read-Only Vertex AI Assistant Widget (authenticated owner only) */}
       {user && <AssistantWidget env={activeEnv} />}
     </div>
+  );
+};
+
+export const App: React.FC = () => {
+  const { lang } = useI18n();
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1280
+  );
+  const [pathname, setPathname] = useState<string>(() =>
+    typeof window !== 'undefined' ? window.location.pathname : '/'
+  );
+  const [viewOverride, setViewOverride] = useState<StoredViewOverride>(() =>
+    readStoredViewOverride()
+  );
+
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    const onPopState = () => setPathname(window.location.pathname);
+    window.addEventListener('resize', onResize);
+    window.addEventListener('popstate', onPopState);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('popstate', onPopState);
+    };
+  }, []);
+
+  const mode = resolveAppMode({
+    pathname,
+    viewportWidth,
+    storedOverride: viewOverride,
+  });
+
+  const handleSwitchToDesktop = useCallback(() => {
+    writeStoredViewOverride('desktop');
+    setViewOverride('desktop');
+    if (typeof window !== 'undefined' && isMobilePath(window.location.pathname)) {
+      window.history.replaceState(null, '', '/');
+      setPathname('/');
+    }
+  }, []);
+
+  const handleSwitchToMobile = useCallback(() => {
+    writeStoredViewOverride(null);
+    setViewOverride(null);
+  }, []);
+
+  if (mode === 'mobile') {
+    return <MobileApp onSwitchToDesktop={handleSwitchToDesktop} />;
+  }
+
+  const showMobileReturn = shouldShowReturnToMobileLink({ mode, viewportWidth });
+  const ms = getMobileStrings(lang);
+
+  if (!showMobileReturn) {
+    return <DesktopApp />;
+  }
+
+  return (
+    <>
+      <DesktopApp />
+      <button
+        type="button"
+        data-testid="return-to-mobile-btn"
+        onClick={handleSwitchToMobile}
+        className="fixed bottom-3 left-3 z-50 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11px] font-semibold bg-slate-900/85 dark:bg-white/15 text-white border border-white/20 backdrop-blur-md shadow-lg"
+      >
+        <Smartphone size={12} />
+        <span>{ms.more.returnToMobile}</span>
+      </button>
+    </>
   );
 };
 

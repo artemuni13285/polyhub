@@ -1,0 +1,348 @@
+/* ============================================================================
+   POLYHUB MOBILE APP — STRICTLY SCOPED UNDER `.mobile-app`
+   Zero rules leak outside `.mobile-app`, leaving Desktop 100% untouched.
+   Modern investment app aesthetic (clean surfaces, generous radius, air, tabular-nums).
+   ============================================================================ */
+
+.mobile-app {
+  --m-bg: #f3f5f8;
+  --m-surface: #ffffff;
+  --m-surface-muted: #edf1f6;
+  --m-surface-hover: #f7f9fc;
+  --m-border: rgba(15, 23, 42, 0.06);
+  --m-border-strong: rgba(15, 23, 42, 0.12);
+  --m-text: #0f172a;
+  --m-text-secondary: #475569;
+  --m-text-muted: #7c8aa0;
+  --m-shadow: 0 2px 14px rgba(15, 23, 42, 0.045);
+  --m-header-bg: rgba(243, 245, 248, 0.9);
+  --m-tabbar-bg: rgba(255, 255, 255, 0.94);
+  --m-divider: rgba(15, 23, 42, 0.06);
+  --m-accent: #2563eb;
+  --m-accent-soft: rgba(37, 99, 235, 0.1);
+  --m-positive: #16a34a;
+  --m-positive-bg: rgba(22, 163, 74, 0.12);
+  --m-negative: #e11d48;
+  --m-negative-bg: rgba(225, 29, 72, 0.11);
+  --m-amber: #d97706;
+  --m-amber-bg: rgba(245, 158, 11, 0.14);
+
+  position: relative;
+  min-height: 100dvh;
+  width: 100%;
+  max-width: 100vw;
+  overflow-x: clip;
+  background-color: var(--m-bg);
+  color: var(--m-text);
+  font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.dark .mobile-app {
+  --m-bg: #0b0e14;
+  --m-surface: #141923;
+  --m-surface-muted: #1b2230;
+  --m-surface-hover: #1f2737;
+  --m-border: rgba(255, 255, 255, 0.07);
+  --m-border-strong: rgba(255, 255, 255, 0.14);
+  --m-text: #f8fafc;
+  --m-text-secondary: #cbd5e1;
+  --m-text-muted: #7f8ea6;
+  --m-shadow: 0 4px 20px rgba(0, 0, 0, 0.28);
+  --m-header-bg: rgba(11, 14, 20, 0.9);
+  --m-tabbar-bg: rgba(18, 23, 33, 0.94);
+  --m-divider: rgba(255, 255, 255, 0.065);
+  --m-accent: #3b82f6;
+  --m-accent-soft: rgba(59, 130, 246, 0.16);
+  --m-positive: #34d399;
+  --m-positive-bg: rgba(16, 185, 129, 0.16);
+  --m-negative: #fb7185;
+  --m-negative-bg: rgba(244, 63, 94, 0.16);
+  --m-amber: #fbbf24;
+  --m-amber-bg: rgba(245, 158, 11, 0.18);
+}
+
+.mobile-app *,
+.mobile-app *::before,
+.mobile-app *::after {
+  box-sizing: border-box;
+}
+
+.mobile-app .m-header {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  background-color: var(--m-header-bg);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border-bottom: 1px solid var(--m-border);
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.mobile-app .m-header-inner {
+  height: 54px;
+  padding: 0 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  max-width: 600px;
+  margin: 0 auto;
+}
+
+.mobile-app .m-main {
+  width: 100%;
+  max-width: 600px;
+  margin: 0 auto;
+  padding: 12px 14px calc(84px + env(safe-area-inset-bottom, 0px));
+}
+
+.mobile-app .m-main-chat {
+  width: 100%;
+  max-width: 600px;
+  margin: 0 auto;
+  height: calc(100dvh - 55px - env(safe-area-inset-top, 0px) - 64px - env(safe-area-inset-bottom, 0px));
+  display: flex;
+  flex-direction: column;
+}
+
+.mobile-app .m-card {
+  background-color: var(--m-surface);
+  border: 1px solid var(--m-border);
+  border-radius: 20px;
+  box-shadow: var(--m-shadow);
+}
+
+.mobile-app .m-card-sm {
+  background-color: var(--m-surface);
+  border: 1px solid var(--m-border);
+  border-radius: 16px;
+  box-shadow: var(--m-shadow);
+}
+
+.mobile-app .m-tile {
+  background-color: var(--m-surface-muted);
+  border-radius: 14px;
+}
+
+.mobile-app .m-divider {
+  height: 1px;
+  background-color: var(--m-divider);
+}
+
+.mobile-app .m-segment {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  border-radius: 12px;
+  background-color: var(--m-surface-muted);
+  border: 1px solid var(--m-border);
+}
+
+.mobile-app .m-segment-pill {
+  border-radius: 999px;
+  padding: 3px;
+  background-color: var(--m-surface-muted);
+  border: 1px solid var(--m-border);
+}
+
+.mobile-app .m-segment-btn {
+  border-radius: 9px;
+  font-weight: 600;
+  color: var(--m-text-secondary);
+  transition: background-color 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.mobile-app .m-segment-btn-active {
+  background-color: var(--m-surface);
+  color: var(--m-text);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
+}
+
+.dark .mobile-app .m-segment-btn-active {
+  background-color: #263144;
+  color: #ffffff;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.35);
+}
+
+.mobile-app .m-pill-pos {
+  background-color: var(--m-positive-bg);
+  color: var(--m-positive);
+}
+
+.mobile-app .m-pill-neg {
+  background-color: var(--m-negative-bg);
+  color: var(--m-negative);
+}
+
+.mobile-app .m-pill-neutral {
+  background-color: var(--m-surface-muted);
+  color: var(--m-text-secondary);
+}
+
+.mobile-app .m-pill-amber {
+  background-color: var(--m-amber-bg);
+  color: var(--m-amber);
+}
+
+.mobile-app .m-pill-accent {
+  background-color: var(--m-accent-soft);
+  color: var(--m-accent);
+}
+
+.mobile-app .m-text-pos {
+  color: var(--m-positive);
+}
+
+.mobile-app .m-text-neg {
+  color: var(--m-negative);
+}
+
+.mobile-app .m-text-muted {
+  color: var(--m-text-muted);
+}
+
+.mobile-app .m-text-sec {
+  color: var(--m-text-secondary);
+}
+
+.mobile-app .m-tabbar {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 45;
+  background-color: var(--m-tabbar-bg);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border-top: 1px solid var(--m-border);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.mobile-app .m-tabbar-inner {
+  height: 62px;
+  max-width: 600px;
+  margin: 0 auto;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  align-items: center;
+  padding: 0 4px;
+}
+
+.mobile-app .m-tab-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 52px;
+  border-radius: 12px;
+  color: var(--m-text-muted);
+  transition: color 0.15s ease, transform 0.12s ease;
+  user-select: none;
+}
+
+.mobile-app .m-tab-btn:active {
+  transform: scale(0.94);
+}
+
+.mobile-app .m-tab-btn-active {
+  color: var(--m-accent);
+}
+
+.mobile-app .m-row-tap {
+  transition: background-color 0.14s ease, transform 0.12s ease;
+}
+
+.mobile-app .m-row-tap:active {
+  background-color: var(--m-surface-hover);
+  transform: scale(0.992);
+}
+
+.mobile-app .m-input {
+  width: 100%;
+  border-radius: 14px;
+  background-color: var(--m-surface-muted);
+  border: 1px solid var(--m-border-strong);
+  color: var(--m-text);
+  font-size: 16px;
+  line-height: 1.35;
+  padding: 10px 14px;
+  outline: none;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.mobile-app .m-input::placeholder {
+  color: var(--m-text-muted);
+}
+
+.mobile-app .m-input:focus {
+  border-color: var(--m-accent);
+  box-shadow: 0 0 0 3px var(--m-accent-soft);
+}
+
+.mobile-app .m-no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.mobile-app .m-no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.mobile-app .m-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  background-color: rgba(5, 8, 16, 0.56);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.mobile-app .m-sheet-panel {
+  width: 100%;
+  max-width: 560px;
+  background-color: var(--m-surface);
+  border-top-left-radius: 24px;
+  border-top-right-radius: 24px;
+  border-top: 1px solid var(--m-border-strong);
+  padding: 12px 18px calc(20px + env(safe-area-inset-bottom, 0px));
+  box-shadow: 0 -12px 40px rgba(0, 0, 0, 0.25);
+  animation: m-sheet-in 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes m-sheet-in {
+  from {
+    transform: translateY(24px);
+    opacity: 0;
+  }
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+.mobile-app .m-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 46px;
+  height: 28px;
+  border-radius: 999px;
+  padding: 2px;
+  transition: background-color 0.18s ease;
+  flex-shrink: 0;
+}
+
+.mobile-app .m-switch-thumb {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background-color: #ffffff;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.25);
+  transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+}

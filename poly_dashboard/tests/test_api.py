@@ -340,6 +340,7 @@ def test_public_brand_icons_and_manifest_served_without_auth(tmp_path: Path, mon
         ("/icon-192.png", "image/png"),
         ("/icon-512.png", "image/png"),
         ("/manifest.webmanifest", "application/manifest+json"),
+        ("/manifest.json", "application/manifest+json"),
     ]
     with TestClient(app) as client:
         # Protected API still requires auth
@@ -350,6 +351,14 @@ def test_public_brand_icons_and_manifest_served_without_auth(tmp_path: Path, mon
             ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
             assert ctype == mime, f"{path} had content-type {ctype}, expected {mime}"
             assert len(resp.content) > 100
+        # Verify manifest.json PWA structure
+        m_json = client.get("/manifest.json").json()
+        assert m_json["display"] == "standalone"
+        assert m_json["start_url"] == "/"
+        # Direct /m route serves SPA index.html
+        m_route = client.get("/m")
+        assert m_route.status_code == 200
+        assert "text/html" in (m_route.headers.get("content-type") or "").lower()
         # HEAD must also succeed for curl -I checks
         head_ico = client.head("/favicon.ico")
         assert head_ico.status_code == 200

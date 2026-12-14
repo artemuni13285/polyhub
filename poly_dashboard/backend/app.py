@@ -868,6 +868,7 @@ def create_app(
         "icon-192.png",
         "icon-512.png",
         "manifest.webmanifest",
+        "manifest.json",
     }
 
     @app.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
@@ -881,7 +882,11 @@ def create_app(
             candidate = (FRONTEND_DIST / clean_path).resolve()
             is_inside_dist = candidate == dist_root or dist_root in candidate.parents
             if is_inside_dist and candidate.is_file():
-                media_type = public_media_types.get(candidate.suffix.lower())
+                media_type = (
+                    "application/manifest+json"
+                    if clean_path == "manifest.json"
+                    else public_media_types.get(candidate.suffix.lower())
+                )
                 headers = {"Cache-Control": "public, max-age=86400"} if clean_path in public_brand_files else None
                 return FileResponse(str(candidate), media_type=media_type, headers=headers)
             if clean_path in public_brand_files or candidate.suffix.lower() in public_media_types:
