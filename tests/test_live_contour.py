@@ -422,6 +422,19 @@ class TestWeatherCityTotalExposureCap(unittest.TestCase):
         self.assertEqual(raw["horizons_days"], [0, 1, 2])
         self.assertEqual(raw["min_vwap_price"], 0.25)
         self.assertEqual(raw["max_vwap_price"], 0.82)
+        self.assertEqual(raw["kill_switch"]["max_daily_loss_pct"], 0.15)
+        self.assertEqual(raw["kill_switch"]["max_drawdown_pct"], 0.20)
+
+        # Verify live_poly_copy config guardrails ($200 bank, max 2d horizon, max price 0.82, daily loss 15%)
+        copy_cfg_path = REPO_ROOT / "live" / "config.copy.live.json"
+        copy_raw = json.loads(copy_cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(copy_raw["execution_mode"], "LIVE_DRY_RUN")
+        self.assertEqual(copy_raw["initial_balance_usd"], 200.0)
+        self.assertEqual(copy_raw["trade_size_usd"], 5.0)
+        self.assertEqual(copy_raw["max_days_to_resolution"], 2)
+        self.assertEqual(copy_raw["max_whale_price"], 0.82)
+        self.assertEqual(copy_raw["daily_loss_limit_pct"], 15.0)
+        self.assertEqual(copy_raw["max_drawdown_pct"], 20.0)
 
         # Worst-case upper bound price 0.82 with $5-$6 stake MUST still satisfy Polymarket CLOB >= 5 shares
         cfg = WeatherBotConfig(

@@ -25,6 +25,7 @@ import {
   humanSkipDescription,
   humanizeEventNote,
 } from '../src/utils/humanLabels.ts';
+import { fmtCompactSignedUsd } from '../src/utils/format.ts';
 import { ru } from '../src/i18n/ru.ts';
 import { en } from '../src/i18n/en.ts';
 import { fr } from '../src/i18n/fr.ts';
@@ -1018,4 +1019,14 @@ test('Sports Value 4-language names and SKIP_CROSS_BOT_OPPOSITE / sports skip la
   );
   assert.equal(hCross.summary, humanSkipDescription('SKIP_CROSS_BOT_OPPOSITE', ru));
   assert.ok(hCross.techDetails?.includes('cross_bot_opposite'));
+});
+
+test('fmtCompactSignedUsd shows 2 decimals below $10 (never +$0 on small Live stakes) and integer at >= $10', () => {
+  assert.equal(fmtCompactSignedUsd(0.48), '+$0.48');
+  assert.equal(fmtCompactSignedUsd(1.65), '+$1.65');
+  assert.equal(fmtCompactSignedUsd(9.99), '+$9.99');
+  assert.equal(fmtCompactSignedUsd(10.0), '+$10');
+  assert.equal(fmtCompactSignedUsd(37.4), '+$37');
+  assert.equal(fmtCompactSignedUsd(-0.45), '-$0.45');
+  assert.equal(fmtCompactSignedUsd(0), '+$0.00');
 });

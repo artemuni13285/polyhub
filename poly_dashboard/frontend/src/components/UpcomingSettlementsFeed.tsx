@@ -3,6 +3,7 @@ import { AlertTriangle, CalendarClock, Clock } from 'lucide-react';
 import { useI18n } from '../i18n';
 import type { PositionItem } from '../types';
 import {
+  fmtCompactSignedUsd,
   fmtSignedUsd,
   outcomeBadgeClass,
   pnlColorClass,
@@ -142,7 +143,7 @@ export const UpcomingSettlementsFeed: React.FC<UpcomingSettlementsFeedProps> = (
                 data-testid="feed-summary-win"
                 className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 mt-0.5"
               >
-                {fmtSignedUsd(summarySettling.winProfitUsd, 0)}
+                {fmtCompactSignedUsd(summarySettling.winProfitUsd)}
               </div>
             </div>
           </div>
@@ -285,11 +286,14 @@ export const UpcomingSettlementsFeed: React.FC<UpcomingSettlementsFeedProps> = (
                   )}
                 </div>
 
-                {/* Line 4: Subtle Secondary Ceiling Potential ("при победе +$37") */}
+                {/* Line 4: Subtle Secondary Ceiling Potential ("при победе +$37" or "+$0.48" below $10) */}
                 <div className="text-[10.5px] text-slate-500 dark:text-slate-400 tabular-nums">
                   {t.feed.ifWonPrefix}{' '}
-                  <span className="font-medium text-slate-600 dark:text-slate-300">
-                    {fmtSignedUsd(winNetProfit, 0)}
+                  <span
+                    data-testid="feed-card-win"
+                    className="font-medium text-slate-600 dark:text-slate-300"
+                  >
+                    {fmtCompactSignedUsd(winNetProfit)}
                   </span>
                 </div>
               </button>

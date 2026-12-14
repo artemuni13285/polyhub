@@ -19,6 +19,13 @@ export function fmtSignedUsd(value: number | null | undefined, digits = 2): stri
   return num < 0 ? `-$${formatted}` : `+$${formatted}`;
 }
 
+/** Compact signed USD for win-potential captions: 2 decimals below $10 (never "+$0"), rounded integer at >= $10. */
+export function fmtCompactSignedUsd(value: number | null | undefined): string {
+  const num = Number(value ?? 0);
+  if (!Number.isFinite(num)) return '+$0.00';
+  return fmtSignedUsd(num, Math.abs(num) < 10 ? 2 : 0);
+}
+
 export function fmtSignedPct(value: number | null | undefined, digits = 1): string {
   const num = Number(value ?? 0);
   if (!Number.isFinite(num)) return '+0.0%';
