@@ -1161,6 +1161,97 @@ def extract_date(ts: str | None) -> str:
     return str(ts)[:10]
 
 
+def fetch_bot_daily_stats(
+    conn: sqlite3.Connection,
+    bot_id: str,
+    log_table: str = "trades_log",
+    include_llm_cost: bool = False,
+) -> list[dict[str, Any]]:
+    """Aggregate per-day execution, win/loss, turnover, payout, and realized PnL from full log table."""
+    llm_col = ", COALESCE(SUM(est_cost_usd), 0.0) AS llm_cost_usd" if include_llm_cost else ""
+    rows = conn.execute(
+        f"""
+        SELECT SUBSTR(timestamp, 1, 10) AS day,
+               SUM(CASE WHEN action = 'BUY' THEN 1 ELSE 0 END) AS buys,
+               SUM(CASE WHEN action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT') THEN 1 ELSE 0 END) AS closes,
+               SUM(CASE WHEN action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT') AND pnl_usd > 0.004 THEN 1 ELSE 0 END) AS wins,
+               SUM(CASE WHEN action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT') AND pnl_usd < -0.004 THEN 1 ELSE 0 END) AS losses,
+               SUM(CASE WHEN action LIKE 'SKIP_%' THEN 1 ELSE 0 END) AS skips,
+               COALESCE(SUM(CASE WHEN action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT') THEN pnl_usd ELSE 0.0 END), 0.0) AS realized_pnl_usd,
+               COALESCE(SUM(CASE WHEN action = 'BUY' THEN size_usd ELSE 0.0 END), 0.0) AS buy_volume_usd,
+               COALESCE(
+                   SUM(
+                       CASE
+                           WHEN action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT') THEN
+                               CASE
+                                   WHEN COALESCE(size_usd, 0.0) > COALESCE(fee_usd, 0.0)
+                                   THEN COALESCE(size_usd, 0.0) - COALESCE(fee_usd, 0.0)
+                                   ELSE 0.0
+                               END
+                           ELSE 0.0
+                       END
+                   ),
+                   0.0
+               ) AS payout_usd{llm_col}
+          FROM "{log_table}"
+         WHERE bot_id = ?
+         GROUP BY SUBSTR(timestamp, 1, 10)
+         ORDER BY day ASC
+        """,
+        (bot_id,),
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        item: dict[str, Any] = {
+            "date": str(r["day"]),
+            "buys": safe_int(r["buys"]),
+            "closes": safe_int(r["closes"]),
+            "wins": safe_int(r["wins"]),
+            "losses": safe_int(r["losses"]),
+            "skips": safe_int(r["skips"]),
+            "realized_pnl_usd": round(safe_float(r["realized_pnl_usd"]), 2),
+            "buy_volume_usd": round(safe_float(r["buy_volume_usd"]), 2),
+            "payout_usd": round(safe_float(r["payout_usd"]), 2),
+        }
+        if include_llm_cost:
+            item["llm_cost_usd"] = round(safe_float(r["llm_cost_usd"]), 5)
+        out.append(item)
+    return out
+
+
+def build_bot_pnl_series(
+    daily_stats: list[dict[str, Any]],
+    initial_balance: float,
+    current_unrealized_pnl: float,
+) -> list[dict[str, Any]]:
+    """Build per-bot cumulative daily PnL series strictly from that bot's own daily_stats."""
+    if not daily_stats:
+        return []
+    series: list[dict[str, Any]] = []
+    cum_realized = 0.0
+    for idx, day in enumerate(daily_stats):
+        cum_realized = round(cum_realized + safe_float(day.get("realized_pnl_usd")), 2)
+        is_last = idx == len(daily_stats) - 1
+        mtm_delta = round(current_unrealized_pnl, 2) if is_last else 0.0
+        series.append(
+            {
+                "date": day["date"],
+                "realized_pnl_usd": cum_realized,
+                "mtm_pnl_usd": round(cum_realized + mtm_delta, 2),
+                "portfolio_mtm_usd": round(initial_balance + cum_realized + mtm_delta, 2),
+                "daily_realized_pnl_usd": round(safe_float(day.get("realized_pnl_usd")), 2),
+                "buys": safe_int(day.get("buys")),
+                "closes": safe_int(day.get("closes")),
+                "wins": safe_int(day.get("wins")),
+                "losses": safe_int(day.get("losses")),
+                "skips": safe_int(day.get("skips")),
+                "buy_volume_usd": round(safe_float(day.get("buy_volume_usd")), 2),
+                "payout_usd": round(safe_float(day.get("payout_usd")), 2),
+            }
+        )
+    return series
+
+
 # ---------------------------------------------------------------------------
 # Bot-specific collectors (strictly matching verified VPS schemas)
 # ---------------------------------------------------------------------------
@@ -1427,37 +1518,12 @@ def collect_poly_copy(
             if act.startswith("SKIP_")
         ]
 
-        daily_rows = conn.execute(
-            """
-            SELECT SUBSTR(timestamp, 1, 10) AS day,
-                   SUM(CASE WHEN action = 'BUY' THEN 1 ELSE 0 END) AS buys,
-                   SUM(CASE WHEN action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT') THEN 1 ELSE 0 END) AS closes,
-                   SUM(CASE WHEN action LIKE 'SKIP_%' THEN 1 ELSE 0 END) AS skips,
-                   COALESCE(SUM(CASE WHEN action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT') THEN pnl_usd ELSE 0.0 END), 0.0) AS realized_pnl_usd,
-                   COALESCE(SUM(CASE WHEN action = 'BUY' THEN size_usd ELSE 0.0 END), 0.0) AS buy_volume_usd
-              FROM trades_log
-             WHERE bot_id = ?
-             GROUP BY SUBSTR(timestamp, 1, 10)
-             ORDER BY day ASC
-            """,
-            (bot_id,),
-        ).fetchall()
-        daily_stats = [
-            {
-                "date": str(r["day"]),
-                "buys": safe_int(r["buys"]),
-                "closes": safe_int(r["closes"]),
-                "skips": safe_int(r["skips"]),
-                "realized_pnl_usd": round(safe_float(r["realized_pnl_usd"]), 2),
-                "buy_volume_usd": round(safe_float(r["buy_volume_usd"]), 2),
-            }
-            for r in daily_rows
-        ]
+        daily_stats = fetch_bot_daily_stats(conn, bot_id, log_table="trades_log")
 
         realized_ev_rows = conn.execute(
             """
             SELECT timestamp, pnl_usd FROM trades_log
-             WHERE bot_id = ? AND action IN ('SELL', 'RESOLVE') AND pnl_usd IS NOT NULL
+             WHERE bot_id = ? AND action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT') AND pnl_usd IS NOT NULL
              ORDER BY timestamp ASC, id ASC
             """,
             (bot_id,),
@@ -1630,37 +1696,12 @@ def collect_poly_weather(
             if act.startswith("SKIP_")
         ]
 
-        daily_rows = conn.execute(
-            """
-            SELECT SUBSTR(timestamp, 1, 10) AS day,
-                   SUM(CASE WHEN action = 'BUY' THEN 1 ELSE 0 END) AS buys,
-                   SUM(CASE WHEN action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT') THEN 1 ELSE 0 END) AS closes,
-                   SUM(CASE WHEN action LIKE 'SKIP_%' THEN 1 ELSE 0 END) AS skips,
-                   COALESCE(SUM(CASE WHEN action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT') THEN pnl_usd ELSE 0.0 END), 0.0) AS realized_pnl_usd,
-                   COALESCE(SUM(CASE WHEN action = 'BUY' THEN size_usd ELSE 0.0 END), 0.0) AS buy_volume_usd
-              FROM trades_log
-             WHERE bot_id = ?
-             GROUP BY SUBSTR(timestamp, 1, 10)
-             ORDER BY day ASC
-            """,
-            (bot_id,),
-        ).fetchall()
-        daily_stats = [
-            {
-                "date": str(r["day"]),
-                "buys": safe_int(r["buys"]),
-                "closes": safe_int(r["closes"]),
-                "skips": safe_int(r["skips"]),
-                "realized_pnl_usd": round(safe_float(r["realized_pnl_usd"]), 2),
-                "buy_volume_usd": round(safe_float(r["buy_volume_usd"]), 2),
-            }
-            for r in daily_rows
-        ]
+        daily_stats = fetch_bot_daily_stats(conn, bot_id, log_table="trades_log")
 
         realized_ev_rows = conn.execute(
             """
             SELECT timestamp, pnl_usd FROM trades_log
-             WHERE bot_id = ? AND action IN ('SELL', 'RESOLVE') AND pnl_usd IS NOT NULL
+             WHERE bot_id = ? AND action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT') AND pnl_usd IS NOT NULL
              ORDER BY timestamp ASC, id ASC
             """,
             (bot_id,),
@@ -1889,34 +1930,7 @@ def collect_poly_news(
             for r in seen_src_rows
         }
 
-        daily_rows = conn.execute(
-            """
-            SELECT SUBSTR(timestamp, 1, 10) AS day,
-                   SUM(CASE WHEN action = 'BUY' THEN 1 ELSE 0 END) AS buys,
-                   SUM(CASE WHEN action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT') THEN 1 ELSE 0 END) AS closes,
-                   SUM(CASE WHEN action LIKE 'SKIP_%' THEN 1 ELSE 0 END) AS skips,
-                   COALESCE(SUM(CASE WHEN action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT') THEN pnl_usd ELSE 0.0 END), 0.0) AS realized_pnl_usd,
-                   COALESCE(SUM(CASE WHEN action = 'BUY' THEN size_usd ELSE 0.0 END), 0.0) AS buy_volume_usd,
-                   COALESCE(SUM(est_cost_usd), 0.0) AS llm_cost_usd
-              FROM signals_log
-             WHERE bot_id = ?
-             GROUP BY SUBSTR(timestamp, 1, 10)
-             ORDER BY day ASC
-            """,
-            (bot_id,),
-        ).fetchall()
-        daily_stats = [
-            {
-                "date": str(r["day"]),
-                "buys": safe_int(r["buys"]),
-                "closes": safe_int(r["closes"]),
-                "skips": safe_int(r["skips"]),
-                "realized_pnl_usd": round(safe_float(r["realized_pnl_usd"]), 2),
-                "buy_volume_usd": round(safe_float(r["buy_volume_usd"]), 2),
-                "llm_cost_usd": round(safe_float(r["llm_cost_usd"]), 5),
-            }
-            for r in daily_rows
-        ]
+        daily_stats = fetch_bot_daily_stats(conn, bot_id, log_table="signals_log", include_llm_cost=True)
 
         realized_ev_rows = conn.execute(
             """
@@ -2204,37 +2218,12 @@ def collect_poly_crypto(
             if act.startswith("SKIP_")
         ]
 
-        daily_rows = conn.execute(
-            """
-            SELECT SUBSTR(timestamp, 1, 10) AS day,
-                   SUM(CASE WHEN action = 'BUY' THEN 1 ELSE 0 END) AS buys,
-                   SUM(CASE WHEN action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT') THEN 1 ELSE 0 END) AS closes,
-                   SUM(CASE WHEN action LIKE 'SKIP_%' THEN 1 ELSE 0 END) AS skips,
-                   COALESCE(SUM(CASE WHEN action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT') THEN pnl_usd ELSE 0.0 END), 0.0) AS realized_pnl_usd,
-                   COALESCE(SUM(CASE WHEN action = 'BUY' THEN size_usd ELSE 0.0 END), 0.0) AS buy_volume_usd
-              FROM trades_log
-             WHERE bot_id = ?
-             GROUP BY SUBSTR(timestamp, 1, 10)
-             ORDER BY day ASC
-            """,
-            (bot_id,),
-        ).fetchall()
-        daily_stats = [
-            {
-                "date": str(r["day"]),
-                "buys": safe_int(r["buys"]),
-                "closes": safe_int(r["closes"]),
-                "skips": safe_int(r["skips"]),
-                "realized_pnl_usd": round(safe_float(r["realized_pnl_usd"]), 2),
-                "buy_volume_usd": round(safe_float(r["buy_volume_usd"]), 2),
-            }
-            for r in daily_rows
-        ]
+        daily_stats = fetch_bot_daily_stats(conn, bot_id, log_table="trades_log")
 
         realized_ev_rows = conn.execute(
             """
             SELECT timestamp, pnl_usd FROM trades_log
-             WHERE bot_id = ? AND action IN ('SELL', 'RESOLVE') AND pnl_usd IS NOT NULL
+             WHERE bot_id = ? AND action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT') AND pnl_usd IS NOT NULL
              ORDER BY timestamp ASC, id ASC
             """,
             (bot_id,),
@@ -2464,37 +2453,12 @@ def collect_poly_sport(
             if act.startswith("SKIP_")
         ]
 
-        daily_rows = conn.execute(
-            """
-            SELECT SUBSTR(timestamp, 1, 10) AS day,
-                   SUM(CASE WHEN action = 'BUY' THEN 1 ELSE 0 END) AS buys,
-                   SUM(CASE WHEN action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT') THEN 1 ELSE 0 END) AS closes,
-                   SUM(CASE WHEN action LIKE 'SKIP_%' THEN 1 ELSE 0 END) AS skips,
-                   COALESCE(SUM(CASE WHEN action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT') THEN pnl_usd ELSE 0.0 END), 0.0) AS realized_pnl_usd,
-                   COALESCE(SUM(CASE WHEN action = 'BUY' THEN size_usd ELSE 0.0 END), 0.0) AS buy_volume_usd
-              FROM trades_log
-             WHERE bot_id = ?
-             GROUP BY SUBSTR(timestamp, 1, 10)
-             ORDER BY day ASC
-            """,
-            (bot_id,),
-        ).fetchall()
-        daily_stats = [
-            {
-                "date": str(r["day"]),
-                "buys": safe_int(r["buys"]),
-                "closes": safe_int(r["closes"]),
-                "skips": safe_int(r["skips"]),
-                "realized_pnl_usd": round(safe_float(r["realized_pnl_usd"]), 2),
-                "buy_volume_usd": round(safe_float(r["buy_volume_usd"]), 2),
-            }
-            for r in daily_rows
-        ]
+        daily_stats = fetch_bot_daily_stats(conn, bot_id, log_table="trades_log")
 
         realized_ev_rows = conn.execute(
             """
             SELECT timestamp, pnl_usd FROM trades_log
-             WHERE bot_id = ? AND action IN ('SELL', 'RESOLVE') AND pnl_usd IS NOT NULL
+             WHERE bot_id = ? AND action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT') AND pnl_usd IS NOT NULL
              ORDER BY timestamp ASC, id ASC
             """,
             (bot_id,),
@@ -2830,6 +2794,7 @@ def collect_snapshot(
                     "sparkline": [],
                     "action_counts": {},
                     "daily_stats": [],
+                    "analytics": {"pnl_series": [], "daily_activity": []},
                     "open_positions": [],
                     "closed_positions": [],
                     "details": {},
@@ -2953,6 +2918,14 @@ def collect_snapshot(
             current_mtm_equity=mtm_eq,
             open_positions_count=len(open_pos),
         )
+        bot["analytics"] = {
+            "pnl_series": build_bot_pnl_series(
+                daily_stats=bot.get("daily_stats", []),
+                initial_balance=init_bal,
+                current_unrealized_pnl=unrealized_pnl,
+            ),
+            "daily_activity": list(bot.get("daily_stats", [])),
+        }
         bot["next_settlement"] = pick_next_settlement(open_pos)
 
         total_initial += init_bal
@@ -2972,18 +2945,24 @@ def collect_snapshot(
                     "date": dkey,
                     "buys": 0,
                     "closes": 0,
+                    "wins": 0,
+                    "losses": 0,
                     "skips": 0,
                     "realized_pnl_usd": 0.0,
                     "buy_volume_usd": 0.0,
+                    "payout_usd": 0.0,
                     "by_bot_buys": {},
                 },
             )
-            bucket["buys"] += ds["buys"]
-            bucket["closes"] += ds["closes"]
-            bucket["skips"] += ds["skips"]
-            bucket["realized_pnl_usd"] = round(bucket["realized_pnl_usd"] + ds["realized_pnl_usd"], 2)
-            bucket["buy_volume_usd"] = round(bucket["buy_volume_usd"] + ds["buy_volume_usd"], 2)
-            bucket["by_bot_buys"][bot["id"]] = ds["buys"]
+            bucket["buys"] += safe_int(ds.get("buys"))
+            bucket["closes"] += safe_int(ds.get("closes"))
+            bucket["wins"] += safe_int(ds.get("wins"))
+            bucket["losses"] += safe_int(ds.get("losses"))
+            bucket["skips"] += safe_int(ds.get("skips"))
+            bucket["realized_pnl_usd"] = round(bucket["realized_pnl_usd"] + safe_float(ds.get("realized_pnl_usd")), 2)
+            bucket["buy_volume_usd"] = round(bucket["buy_volume_usd"] + safe_float(ds.get("buy_volume_usd")), 2)
+            bucket["payout_usd"] = round(bucket["payout_usd"] + safe_float(ds.get("payout_usd")), 2)
+            bucket["by_bot_buys"][bot["id"]] = safe_int(ds.get("buys"))
 
     total_realized_equity = total_cash + total_open_cost
     total_mtm_equity = total_cash + total_open_mtm
@@ -3017,9 +2996,12 @@ def collect_snapshot(
                 "date": today,
                 "buys": 0,
                 "closes": 0,
+                "wins": 0,
+                "losses": 0,
                 "skips": 0,
                 "realized_pnl_usd": 0.0,
                 "buy_volume_usd": 0.0,
+                "payout_usd": 0.0,
                 "by_bot_buys": {},
             }
         ]
@@ -3039,8 +3021,11 @@ def collect_snapshot(
                 "daily_realized_pnl_usd": day["realized_pnl_usd"],
                 "buys": day["buys"],
                 "closes": day["closes"],
+                "wins": day.get("wins", 0),
+                "losses": day.get("losses", 0),
                 "skips": day["skips"],
                 "buy_volume_usd": day["buy_volume_usd"],
+                "payout_usd": day.get("payout_usd", 0.0),
             }
         )
 
@@ -3048,7 +3033,7 @@ def collect_snapshot(
     skip_events = [e for e in all_events if str(e.get("action") or "").upper().startswith("SKIP_")]
     exec_events.sort(key=lambda e: str(e.get("timestamp") or ""), reverse=True)
     skip_events.sort(key=lambda e: str(e.get("timestamp") or ""), reverse=True)
-    combined_events = exec_events[:250] + skip_events[:150]
+    combined_events = exec_events[:600] + skip_events[:150]
     combined_events.sort(key=lambda e: str(e.get("timestamp") or ""), reverse=True)
     all_open_positions.sort(key=lambda p: str(p.get("opened_at") or ""), reverse=True)
 

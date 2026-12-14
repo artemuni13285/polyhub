@@ -316,6 +316,10 @@ export const App: React.FC = () => {
                   {route.view === 'bot' && selectedBot && (
                     <BotDetailScreen
                       bot={selectedBot}
+                      theme={theme}
+                      activeEnv={activeEnv}
+                      collectedAt={snapshot.collected_at}
+                      snapshotEvents={snapshot.env === activeEnv ? snapshot.events : undefined}
                       countdownNowMs={countdownNowMs}
                       initialTab={route.tab || 'overview'}
                       onBack={() => setRoute({ view: 'overview' })}

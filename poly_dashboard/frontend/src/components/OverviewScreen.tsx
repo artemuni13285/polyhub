@@ -1,7 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
   Activity,
-  ArrowDownRight,
   ArrowUpRight,
   Clock,
   Globe,
@@ -36,8 +35,7 @@ import { BotIcon } from './BotIcon';
 import { GlassTooltip } from './GlassTooltip';
 import { OpenPositionsTable } from './OpenPositionsTable';
 import {
-  DailyDealsBarChart,
-  PortfolioProfitChart,
+  DynamicsChartCard,
   StrategySparkline,
 } from './PortfolioCharts';
 import { UpcomingSettlementsFeed } from './UpcomingSettlementsFeed';
@@ -64,10 +62,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
   onOpenWallet,
 }) => {
   const { t, locale, timezone, formatDeals, botName, botTag } = useI18n();
-  const [chartTab, setChartTab] = useState<'pnl' | 'trades'>('pnl');
   const [chartPeriod, setChartPeriod] = useState<ChartPeriod>('24h');
-  const [showActualLine, setShowActualLine] = useState<boolean>(true);
-  const [showForecastLine, setShowForecastLine] = useState<boolean>(true);
   const { summary, bots, open_positions } = snapshot;
   const winPot = summary.win_potential;
 
@@ -112,16 +107,6 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
       ? (totalProfitUsd / summary.initial_balance_usd) * 100
       : 0;
 
-  const toggleActualSeries = () => {
-    if (showActualLine && !showForecastLine) return;
-    setShowActualLine((v) => !v);
-  };
-
-  const toggleForecastSeries = () => {
-    if (showForecastLine && !showActualLine) return;
-    setShowForecastLine((v) => !v);
-  };
-
   const profitWindow = useMemo(
     () =>
       buildPortfolioProfitWindow(
@@ -133,41 +118,11 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
       ),
     [snapshot, t.overview.chartStart, t.overview.chartNow, locale, timezone, chartPeriod]
   );
-  const profitSeries = profitWindow.points;
-  const lastProfitPoint = profitSeries[profitSeries.length - 1];
-  const legendActualVal = lastProfitPoint ? lastProfitPoint.realizedPnl : summary.realized_pnl_usd;
-  const legendForecastVal = lastProfitPoint ? lastProfitPoint.mtmPnl : totalProfitUsd;
-
-  const periodCaptionMap: Record<ChartPeriod, string> = {
-    '24h': t.overview.forPeriod24h,
-    '7d': t.overview.forPeriod7d,
-    '30d': t.overview.forPeriod30d,
-    all: t.overview.forPeriodAll,
-  };
-  const activePeriodCaption = periodCaptionMap[chartPeriod];
-  const periodLower = activePeriodCaption.toLowerCase();
-  const chartRealizedLegendLabel = `${t.overview.chartClosedPrefix} ${periodLower}`;
-  const chartTotalLegendLabel =
-    chartPeriod === 'all'
-      ? `${t.overview.chartTotalPrefix} ${periodLower}`
-      : `${t.overview.chartTotalPrefix} ${periodLower} ${t.overview.chartInclOpenSuffix}`;
 
   const periodActivity = useMemo(
     () => buildPeriodActivitySeries(snapshot, locale, timezone, chartPeriod),
     [snapshot, locale, timezone, chartPeriod]
   );
-
-  const periodDealsTotal = useMemo(
-    () => periodActivity.reduce((sum, pt) => sum + pt.totalDeals, 0),
-    [periodActivity]
-  );
-
-  const periodOptions: Array<{ key: ChartPeriod; label: string }> = [
-    { key: '24h', label: t.overview.period24h },
-    { key: '7d', label: t.overview.period7d },
-    { key: '30d', label: t.overview.period30d },
-    { key: 'all', label: t.overview.periodAll },
-  ];
 
   const freeCashPct =
     summary.realized_equity_usd > 0
@@ -625,169 +580,16 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
             </div>
           </section>
 
-          {/* 3. PORTFOLIO ANALYTICS CHART */}
-          <section className="glass-card glass-card-hover p-6">
-            <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4 mb-4">
-              {/* Left: Title + Large Hero Metric + Inline Trend % */}
-              <div>
-                <h2 className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                  {t.overview.portfolioDynamics}
-                </h2>
-                <div className="mt-1.5 flex items-baseline gap-2.5 flex-wrap tabular-nums">
-                  {chartTab === 'pnl' ? (
-                    <>
-                      <span className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white leading-none">
-                        {fmtSignedUsd(profitWindow.periodMtmDeltaUsd)}
-                      </span>
-                      <span
-                        className={`inline-flex items-center gap-0.5 text-xs font-semibold ${
-                          profitWindow.periodMtmDeltaUsd >= 0
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : 'text-rose-600 dark:text-rose-400'
-                        }`}
-                      >
-                        {profitWindow.periodMtmDeltaUsd >= 0 ? (
-                          <ArrowUpRight size={14} strokeWidth={2.4} />
-                        ) : (
-                          <ArrowDownRight size={14} strokeWidth={2.4} />
-                        )}
-                        {fmtSignedPct(profitWindow.periodMtmDeltaPct)}
-                      </span>
-                      <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                        · {activePeriodCaption} · {t.overview.totalWithFact}
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      <span className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white leading-none">
-                        {formatDeals(periodDealsTotal)}
-                      </span>
-                      <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                        {activePeriodCaption}
-                      </span>
-                    </>
-                  )}
-                </div>
-              </div>
-
-              {/* Right: Dual Compact Segmented Switchers (Mode + Period) */}
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="inline-flex items-center p-0.5 rounded-xl bg-slate-200/70 dark:bg-white/[0.05] border border-slate-300/60 dark:border-white/10 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => setChartTab('pnl')}
-                    className={`px-3 py-1.5 rounded-[10px] font-medium transition-all focus:outline-none ${
-                      chartTab === 'pnl'
-                        ? 'bg-white dark:bg-white/[0.12] text-slate-900 dark:text-white shadow-sm'
-                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                    }`}
-                  >
-                    {t.overview.tabProfit}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setChartTab('trades')}
-                    className={`px-3 py-1.5 rounded-[10px] font-medium transition-all focus:outline-none ${
-                      chartTab === 'trades'
-                        ? 'bg-white dark:bg-white/[0.12] text-slate-900 dark:text-white shadow-sm'
-                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                    }`}
-                  >
-                    {t.overview.tabDealsShort}
-                  </button>
-                </div>
-
-                <div className="inline-flex items-center p-0.5 rounded-xl bg-slate-200/70 dark:bg-white/[0.05] border border-slate-300/60 dark:border-white/10 text-xs tabular-nums">
-                  {periodOptions.map((opt) => (
-                    <button
-                      key={opt.key}
-                      type="button"
-                      onClick={() => setChartPeriod(opt.key)}
-                      className={`px-2.5 py-1.5 rounded-[10px] font-medium transition-all focus:outline-none ${
-                        chartPeriod === opt.key
-                          ? 'bg-white dark:bg-white/[0.12] text-slate-900 dark:text-white shadow-sm'
-                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
-
-            {/* Interactive Clickable Legend Capsules (show/hide either series) */}
-            {chartTab === 'pnl' && (
-              <div className="flex flex-wrap items-center gap-2.5 mb-4 tabular-nums">
-                <button
-                  type="button"
-                  onClick={toggleActualSeries}
-                  title={t.overview.clickToToggleSeries}
-                  aria-pressed={showActualLine}
-                  className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full border text-xs transition-all focus:outline-none ${
-                    showActualLine
-                      ? 'bg-emerald-500/10 dark:bg-emerald-500/[0.10] border-emerald-500/30 opacity-100'
-                      : 'bg-slate-200/40 dark:bg-white/[0.03] border-slate-300/50 dark:border-white/10 opacity-45 hover:opacity-75'
-                  }`}
-                >
-                  <span className="h-2 w-2 rounded-full bg-[#10b981] shadow-[0_0_8px_rgba(16,185,129,0.85)] shrink-0" />
-                  <span className="text-slate-600 dark:text-slate-300 font-medium">
-                    {chartRealizedLegendLabel}:
-                  </span>
-                  <span className={`font-bold ${pnlColorClass(legendActualVal)}`}>
-                    {fmtSignedUsd(legendActualVal)}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={toggleForecastSeries}
-                  title={t.overview.clickToToggleSeries}
-                  aria-pressed={showForecastLine}
-                  className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full border text-xs transition-all focus:outline-none ${
-                    showForecastLine
-                      ? 'bg-blue-500/10 dark:bg-blue-500/[0.10] border-blue-500/30 opacity-100'
-                      : 'bg-slate-200/40 dark:bg-white/[0.03] border-slate-300/50 dark:border-white/10 opacity-45 hover:opacity-75'
-                  }`}
-                >
-                  <span className="h-2 w-2 rounded-full bg-[#3b82f6] shadow-[0_0_8px_rgba(59,130,246,0.85)] shrink-0" />
-                  <span className="text-slate-600 dark:text-slate-300 font-medium">
-                    {chartTotalLegendLabel}:
-                  </span>
-                  <span
-                    className={`font-bold ${
-                      legendForecastVal >= 0
-                        ? 'text-blue-600 dark:text-sky-300'
-                        : 'text-rose-600 dark:text-rose-400'
-                    }`}
-                  >
-                    {fmtSignedUsd(legendForecastVal)}
-                  </span>
-                </button>
-              </div>
-            )}
-
-            <div className="h-[268px] w-full">
-              {chartTab === 'pnl' ? (
-                <PortfolioProfitChart
-                  data={profitSeries}
-                  theme={theme}
-                  totalProfitLabel={chartTotalLegendLabel}
-                  realizedLabel={chartRealizedLegendLabel}
-                  showActual={showActualLine}
-                  showForecast={showForecastLine}
-                />
-              ) : (
-                <DailyDealsBarChart
-                  data={periodActivity}
-                  theme={theme}
-                  newDealsLabel={t.overview.newDealsSeries}
-                  closedDealsLabel={t.overview.closedDealsSeries}
-                  totalDealsLabel={t.overview.totalDealsLabel}
-                />
-              )}
-            </div>
-          </section>
+          {/* 3. PORTFOLIO ANALYTICS CHART (reusable full-size card with 5 periods incl. Today) */}
+          <DynamicsChartCard
+            title={t.overview.portfolioDynamics}
+            theme={theme}
+            period={chartPeriod}
+            onPeriodChange={setChartPeriod}
+            profitWindow={profitWindow}
+            activitySeries={periodActivity}
+            testId="portfolio-dynamics-chart"
+          />
         </div>
 
         {/* RIGHT STICKY SIDEBAR FEED */}

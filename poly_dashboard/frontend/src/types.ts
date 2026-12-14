@@ -400,6 +400,10 @@ export interface BotData {
   next_settlement?: NextSettlementSummary | null;
   action_counts: Record<string, number>;
   daily_stats: DailyActivityPoint[];
+  analytics?: {
+    pnl_series: PnlSeriesPoint[];
+    daily_activity: DailyActivityPoint[];
+  };
   open_positions: PositionItem[];
   closed_positions: PositionItem[];
   details: Record<string, any>;
@@ -430,17 +434,23 @@ export interface PnlSeriesPoint {
   daily_realized_pnl_usd: number;
   buys: number;
   closes: number;
+  wins?: number;
+  losses?: number;
   skips: number;
   buy_volume_usd: number;
+  payout_usd?: number;
 }
 
 export interface DailyActivityPoint {
   date: string;
   buys: number;
   closes: number;
+  wins?: number;
+  losses?: number;
   skips: number;
   realized_pnl_usd: number;
   buy_volume_usd: number;
+  payout_usd?: number;
   by_bot_buys?: Record<string, number>;
 }
 

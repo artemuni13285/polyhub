@@ -16,6 +16,7 @@ from pydantic import BaseModel
 
 from .assistant import AssistantService
 from .auth import AuthStore, LoginRateLimiter, SESSION_COOKIE_NAME, SESSION_TTL_DAYS, env_flag
+from .bot_history import build_bot_history, build_portfolio_history
 from .bot_settings import BotSettingsManager
 from .registry import BASE_DIR, BotRegistry, normalize_env
 from .ssh_client import TelemetryManager
@@ -572,6 +573,8 @@ def create_app(
         bot_id: str,
         request: Request,
         env: str | None = Query(default=None),
+        period: str = Query(default="24h"),
+        tz: str = Query(default="Asia/Tomsk"),
     ) -> dict[str, Any]:
         if auth_required_all:
             _require_auth(request)
@@ -580,11 +583,82 @@ def create_app(
         bot = next((b for b in snap.get("bots", []) if b.get("id") == bot_id), None)
         if bot is None:
             raise HTTPException(status_code=404, detail=f"Bot '{bot_id}' not found in env '{target_env}'")
+        try:
+            history = build_bot_history(
+                bot,
+                snap.get("collected_at"),
+                period=period,
+                tz_name=tz,
+                env=target_env,
+                events=snap.get("events"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {
             "env": target_env,
             "collected_at": snap.get("collected_at"),
             "ssh": snap.get("ssh"),
             "bot": bot,
+            "history": history,
+        }
+
+    @app.get("/api/bots/{bot_id}/history")
+    async def api_bot_history(
+        bot_id: str,
+        request: Request,
+        env: str | None = Query(default=None),
+        period: str = Query(default="24h"),
+        tz: str = Query(default="Asia/Tomsk"),
+    ) -> dict[str, Any]:
+        if auth_required_all:
+            _require_auth(request)
+        target_env = normalize_env(env) if env is not None else reg.get_bot_env(bot_id)
+        snap = await mgr.get_snapshot(env=target_env)
+        bot = next((b for b in snap.get("bots", []) if b.get("id") == bot_id), None)
+        if bot is None:
+            raise HTTPException(status_code=404, detail=f"Bot '{bot_id}' not found in env '{target_env}'")
+        try:
+            history = build_bot_history(
+                bot,
+                snap.get("collected_at"),
+                period=period,
+                tz_name=tz,
+                env=target_env,
+                events=snap.get("events"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "ok": True,
+            "env": target_env,
+            "collected_at": snap.get("collected_at"),
+            "history": history,
+        }
+
+    @app.get("/api/portfolio/history")
+    async def api_portfolio_history(
+        request: Request,
+        env: str = Query(default="paper"),
+        period: str = Query(default="24h"),
+        tz: str = Query(default="Asia/Tomsk"),
+    ) -> dict[str, Any]:
+        if auth_required_all:
+            _require_auth(request)
+        target_env = normalize_env(env)
+        snap = await mgr.get_snapshot(env=target_env)
+        try:
+            history = build_portfolio_history(
+                snap,
+                period=period,
+                tz_name=tz,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "ok": True,
+            "env": target_env,
+            "collected_at": snap.get("collected_at"),
+            "history": history,
         }
 
     @app.get("/api/bots/{bot_id}/settings")

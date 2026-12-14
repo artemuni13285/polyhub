@@ -2,9 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  buildBotActivitySeries,
+  buildBotProfitWindow,
+  buildPeriodActivitySeries,
   buildPortfolioProfitSeries,
   buildPortfolioProfitWindow,
   computeNiceYTicks,
+  formatChartBadgeUsd,
+  formatChartYAxisTick,
+  getTzDayStartMs,
+  summarizeActivitySeries,
 } from '../src/utils/charts.ts';
 import {
   comparePositionsBySettlement,
@@ -1029,4 +1036,456 @@ test('fmtCompactSignedUsd shows 2 decimals below $10 (never +$0 on small Live st
   assert.equal(fmtCompactSignedUsd(37.4), '+$37');
   assert.equal(fmtCompactSignedUsd(-0.45), '-$0.45');
   assert.equal(fmtCompactSignedUsd(0), '+$0.00');
+});
+
+test('Today window aligns strictly to 00:00 Asia/Tomsk (UTC+7) boundary for both portfolio and single bot', () => {
+  // 2026-12-14 13:30:00Z == 2026-12-14 20:30:00+07:00 Tomsk
+  // 00:00:00 Tomsk today == 2026-12-13 17:00:00Z
+  assert.equal(
+    new Date(getTzDayStartMs('2026-12-14', 'Asia/Tomsk')).toISOString(),
+    '2026-12-13T17:00:00.000Z'
+  );
+
+  const collectedAt = '2026-12-14T13:30:00Z';
+  const bot: BotData = {
+    id: 'poly_copy',
+    env: 'paper',
+    name: 'Копитрейдер',
+    subtitle: '',
+    strategy_type: 'Copy Trading',
+    module_type: 'poly_copy',
+    icon: 'users',
+    accent_color: '#38bdf8',
+    db_path: '',
+    db_size_bytes: 0,
+    container_name: 'sim_poly_copy',
+    container: {},
+    state: {
+      initial_balance_usd: 2000,
+      cash_usd: 2024.25,
+      peak_equity_usd: 2051.7,
+      daily_start_equity_usd: 2040,
+      is_active: true,
+      pause_reason: null,
+      updated_at: collectedAt,
+    },
+    metrics: {
+      initial_balance_usd: 2000,
+      cash_usd: 2024.25,
+      open_positions_count: 1,
+      open_cost_usd: 25,
+      open_mtm_value_usd: 27.45,
+      realized_equity_usd: 2049.25,
+      mtm_equity_usd: 2051.7,
+      realized_pnl_usd: 49.25,
+      realized_pnl_pct: 2.46,
+      unrealized_pnl_usd: 2.45,
+      unrealized_pnl_pct: 9.8,
+      win_potential: { payout_usd: 50, net_profit_usd: 25, roi_pct: 100 },
+    },
+    sparkline: [],
+    action_counts: {},
+    daily_stats: [],
+    open_positions: [
+      {
+        id: 201,
+        bot_id: 'poly_copy',
+        bot_name: 'Копитрейдер',
+        bot_color: '#38bdf8',
+        market_label: 'Open Market',
+        outcome: 'YES',
+        token_id: 'tok_open',
+        shares: 50,
+        entry_vwap: 0.5,
+        cost_usd: 25,
+        unrealized_pnl_usd: 2.45,
+        status: 'OPEN',
+        opened_at: '2026-12-14T10:00:00Z',
+        closed_at: null,
+        win_potential: { payout_usd: 50, net_profit_usd: 25, roi_pct: 100 },
+      },
+    ],
+    closed_positions: [
+      {
+        id: 101,
+        bot_id: 'poly_copy',
+        bot_name: 'Копитрейдер',
+        bot_color: '#38bdf8',
+        market_label: 'Yesterday 23:55 Tomsk',
+        outcome: 'YES',
+        token_id: 'tok_y',
+        shares: 100,
+        entry_vwap: 0.6,
+        cost_usd: 60,
+        entry_cost_usd: 60,
+        payout_usd: 100,
+        realized_pnl_usd: 40,
+        status: 'CLOSED',
+        opened_at: '2026-12-13T15:00:00Z',
+        closed_at: '2026-12-13T16:55:00Z', // 23:55 Tomsk yesterday -> BEFORE today, INSIDE 24h!
+        win_potential: { payout_usd: 100, net_profit_usd: 40, roi_pct: 66.7 },
+      },
+      {
+        id: 102,
+        bot_id: 'poly_copy',
+        bot_name: 'Копитрейдер',
+        bot_color: '#38bdf8',
+        market_label: 'Today 00:05 Tomsk',
+        outcome: 'YES',
+        token_id: 'tok_t1',
+        shares: 32.5,
+        entry_vwap: 0.615,
+        cost_usd: 20,
+        entry_cost_usd: 20,
+        payout_usd: 32.5,
+        realized_pnl_usd: 12.5,
+        status: 'CLOSED',
+        opened_at: '2026-12-13T17:01:00Z',
+        closed_at: '2026-12-13T17:05:00Z', // 00:05 Tomsk today -> INSIDE today & 24h!
+        win_potential: { payout_usd: 32.5, net_profit_usd: 12.5, roi_pct: 62.5 },
+      },
+      {
+        id: 103,
+        bot_id: 'poly_copy',
+        bot_name: 'Копитрейдер',
+        bot_color: '#38bdf8',
+        market_label: 'Today 15:00 Tomsk',
+        outcome: 'NO',
+        token_id: 'tok_t2',
+        shares: 25,
+        entry_vwap: 0.6,
+        cost_usd: 15,
+        entry_cost_usd: 15,
+        payout_usd: 11.75,
+        realized_pnl_usd: -3.25,
+        status: 'CLOSED',
+        opened_at: '2026-12-14T06:00:00Z',
+        closed_at: '2026-12-14T08:00:00Z', // 15:00 Tomsk today -> INSIDE today & 24h!
+        win_potential: { payout_usd: 25, net_profit_usd: 10, roi_pct: 66.7 },
+      },
+    ],
+    details: {
+      trades_log: [
+        { id: 1, timestamp: '2026-12-13T15:00:00Z', action: 'BUY', market_question: 'Yesterday', size_usd: 60, fee_usd: 0, pnl_usd: 0 },
+        { id: 2, timestamp: '2026-12-13T16:55:00Z', action: 'RESOLVE', market_question: 'Yesterday', size_usd: 100, fee_usd: 0, pnl_usd: 40 },
+        { id: 3, timestamp: '2026-12-13T17:01:00Z', action: 'BUY', market_question: 'Today Win', size_usd: 20, fee_usd: 0, pnl_usd: 0 },
+        { id: 4, timestamp: '2026-12-13T17:05:00Z', action: 'RESOLVE', market_question: 'Today Win', size_usd: 32.5, fee_usd: 0, pnl_usd: 12.5 },
+        { id: 5, timestamp: '2026-12-14T06:00:00Z', action: 'BUY', market_question: 'Today Loss', size_usd: 15, fee_usd: 0, pnl_usd: 0 },
+        { id: 6, timestamp: '2026-12-14T08:00:00Z', action: 'SELL', market_question: 'Today Loss', size_usd: 11.75, fee_usd: 0, pnl_usd: -3.25 },
+        { id: 7, timestamp: '2026-12-14T10:00:00Z', action: 'BUY', market_question: 'Open', size_usd: 25, fee_usd: 0, pnl_usd: 0 },
+      ],
+    },
+  };
+
+  // Foreign bot event in fallbackEvents must NEVER leak into poly_copy
+  const foreignEvents = [
+    {
+      id: 'foreign:99',
+      bot_id: 'live_poly_copy',
+      bot_name: 'Копитрейдер [Live]',
+      bot_color: '#0ea5e9',
+      timestamp: '2026-12-14T11:00:00Z',
+      action: 'RESOLVE',
+      title: 'Live Leak',
+      subtitle: '',
+      side: 'YES',
+      price: 1,
+      size_usd: 999,
+      pnl_usd: 500,
+      note: '',
+    },
+  ];
+
+  const labels = { start: 'Старт', now: 'Сейчас' };
+  const wToday = buildBotProfitWindow(bot, collectedAt, labels, 'ru-RU', 'Asia/Tomsk', 'today', foreignEvents);
+  const w24h = buildBotProfitWindow(bot, collectedAt, labels, 'ru-RU', 'Asia/Tomsk', '24h', foreignEvents);
+  const w7d = buildBotProfitWindow(bot, collectedAt, labels, 'ru-RU', 'Asia/Tomsk', '7d', foreignEvents);
+  const w30d = buildBotProfitWindow(bot, collectedAt, labels, 'ru-RU', 'Asia/Tomsk', '30d', foreignEvents);
+  const wAll = buildBotProfitWindow(bot, collectedAt, labels, 'ru-RU', 'Asia/Tomsk', 'all', foreignEvents);
+
+  // Strict 00:00 Asia/Tomsk boundary: excludes +$40 from 23:55 yesterday, includes +$12.50 - $3.25 = +$9.25
+  assert.equal(wToday.hasActivity, true);
+  assert.equal(wToday.baselineRealizedPnl, 40);
+  assert.equal(wToday.periodRealizedDeltaUsd, 9.25);
+  assert.equal(wToday.periodMtmDeltaUsd, 11.7);
+  assert.equal(wToday.points[0].label, '00:00');
+  assert.equal(wToday.points[0].realizedPnl, 0);
+  assert.equal(wToday.points[wToday.points.length - 1].label, 'Сейчас');
+  assert.equal(wToday.points[wToday.points.length - 1].mtmPnl, 11.7);
+
+  // 24h includes yesterday's 23:55 Tomsk trade (20h35m ago)
+  assert.equal(w24h.baselineRealizedPnl, 0);
+  assert.equal(w24h.periodRealizedDeltaUsd, 49.25);
+  assert.equal(w24h.periodMtmDeltaUsd, 51.7);
+
+  // 7d & 30d lengths and 'all' start/end
+  assert.equal(w7d.points.length, 7);
+  assert.equal(w30d.points.length, 30);
+  assert.equal(wAll.points[0].label, 'Старт');
+  assert.equal(wAll.points[wAll.points.length - 1].label, 'Сейчас');
+  assert.equal(wAll.periodRealizedDeltaUsd, 49.25);
+
+  // Deals mode activity + turnover / payouts / W-L summary strictly per period
+  const actToday = summarizeActivitySeries(
+    buildBotActivitySeries(bot, collectedAt, 'ru-RU', 'Asia/Tomsk', 'today', foreignEvents)
+  );
+  assert.equal(actToday.buys, 3);
+  assert.equal(actToday.closes, 2);
+  assert.equal(actToday.wins, 1);
+  assert.equal(actToday.losses, 1);
+  assert.equal(actToday.turnoverUsd, 60);
+  assert.equal(actToday.payoutUsd, 44.25);
+
+  const act24h = summarizeActivitySeries(
+    buildBotActivitySeries(bot, collectedAt, 'ru-RU', 'Asia/Tomsk', '24h', foreignEvents)
+  );
+  assert.equal(act24h.buys, 4);
+  assert.equal(act24h.closes, 3);
+  assert.equal(act24h.wins, 2);
+  assert.equal(act24h.losses, 1);
+  assert.equal(act24h.turnoverUsd, 120);
+  assert.equal(act24h.payoutUsd, 144.25);
+
+  // Portfolio-level 'today' uses the exact same midnight Tomsk logic
+  const portSnap = makeSnapshot({
+    collected_at: collectedAt,
+    summary: {
+      ...makeSnapshot().summary,
+      initial_balance_usd: 2000,
+      realized_pnl_usd: 49.25,
+      mtm_equity_usd: 2051.7,
+      unrealized_pnl_usd: 2.45,
+    },
+    bots: [bot],
+    events: [],
+  });
+  const portToday = buildPortfolioProfitWindow(portSnap, labels, 'ru-RU', 'Asia/Tomsk', 'today');
+  assert.equal(portToday.periodRealizedDeltaUsd, 9.25);
+  assert.equal(portToday.periodMtmDeltaUsd, 11.7);
+  assert.equal(portToday.points[0].label, '00:00');
+  const portTodayAct = summarizeActivitySeries(
+    buildPeriodActivitySeries(portSnap, 'ru-RU', 'Asia/Tomsk', 'today')
+  );
+  assert.equal(portTodayAct.buys, 3);
+  assert.equal(portTodayAct.closes, 2);
+});
+
+test('Live ($200) cent-precision Y-ticks & badges never round small deltas to +$0, and 0-trade bot renders clean flat $0', () => {
+  // Small Live $200 range (+$2.45 / -$1.20)
+  const scaleLive = computeNiceYTicks(-1.2, 2.45);
+  assert.equal(scaleLive.decimals, 2);
+  assert.ok(scaleLive.ticks.includes(0));
+  assert.ok(scaleLive.step <= 1);
+  assert.equal(formatChartYAxisTick(-1, scaleLive.decimals), '-$1.00');
+  assert.equal(formatChartYAxisTick(0, scaleLive.decimals), '$0');
+  assert.equal(formatChartYAxisTick(2, scaleLive.decimals), '$2.00');
+
+  // Strictly negative Live MTM (e.g. -$0.75) gets cent ticks AND headroom above $0
+  const scaleNegLive = computeNiceYTicks(-0.75, 0);
+  assert.equal(scaleNegLive.decimals, 2);
+  assert.ok(scaleNegLive.ticks.includes(0));
+  assert.ok(scaleNegLive.domain[1] > 0);
+  assert.ok(scaleNegLive.domain[0] < -0.75);
+
+  // Right-edge badge formatting: exact cents for small Live amounts, compact for large Paper
+  assert.equal(formatChartBadgeUsd(2.45, 5), '+$2.45');
+  assert.equal(formatChartBadgeUsd(-1.2, 5), '-$1.20');
+  assert.equal(formatChartBadgeUsd(-0.75, 2), '-$0.75');
+  assert.equal(formatChartBadgeUsd(0.08, 2), '+$0.08');
+  assert.equal(formatChartBadgeUsd(0, 10), '$0');
+  assert.equal(formatChartBadgeUsd(875.56, 1000), '+$876');
+
+  // Empty 0-trade strategy (Sports Value with skip-only daily_stats)
+  const sportBot: BotData = {
+    id: 'poly_sport',
+    env: 'paper',
+    name: 'Спорт-Value',
+    subtitle: '',
+    strategy_type: 'Sports Value',
+    module_type: 'poly_sport',
+    icon: 'trophy',
+    accent_color: '#f59e0b',
+    db_path: '',
+    db_size_bytes: 0,
+    container_name: 'sim_poly_sport',
+    container: {},
+    state: {
+      initial_balance_usd: 2000,
+      cash_usd: 2000,
+      peak_equity_usd: 2000,
+      daily_start_equity_usd: 2000,
+      is_active: true,
+      pause_reason: null,
+      updated_at: '2026-12-14T13:30:00Z',
+    },
+    metrics: {
+      initial_balance_usd: 2000,
+      cash_usd: 2000,
+      open_positions_count: 0,
+      open_cost_usd: 0,
+      open_mtm_value_usd: 0,
+      realized_equity_usd: 2000,
+      mtm_equity_usd: 2000,
+      realized_pnl_usd: 0,
+      realized_pnl_pct: 0,
+      unrealized_pnl_usd: 0,
+      unrealized_pnl_pct: 0,
+      win_potential: { payout_usd: 0, net_profit_usd: 0, roi_pct: 0 },
+    },
+    sparkline: [],
+    action_counts: { SKIP_HIGH_VIG: 180 },
+    daily_stats: [
+      { date: '2026-12-13', buys: 0, closes: 0, skips: 80, realized_pnl_usd: 0, buy_volume_usd: 0 },
+      { date: '2026-12-14', buys: 0, closes: 0, skips: 100, realized_pnl_usd: 0, buy_volume_usd: 0 },
+    ],
+    open_positions: [],
+    closed_positions: [],
+    details: { trades_log: [] },
+  };
+
+  const flatScale = computeNiceYTicks(0, 0);
+  assert.deepEqual(flatScale.domain, [-10, 10]);
+  assert.deepEqual(flatScale.ticks, [-10, -5, 0, 5, 10]);
+
+  for (const period of ['today', '24h', '7d', '30d', 'all'] as const) {
+    const res = buildBotProfitWindow(
+      sportBot,
+      '2026-12-14T13:30:00Z',
+      { start: 'Старт', now: 'Сейчас' },
+      'ru-RU',
+      'Asia/Tomsk',
+      period
+    );
+    assert.equal(res.hasActivity, false);
+    assert.equal(res.periodMtmDeltaUsd, 0);
+    assert.equal(res.periodRealizedDeltaUsd, 0);
+    assert.ok(res.points.length >= 2);
+    assert.ok(res.points.every((pt) => pt.mtmPnl === 0 && pt.realizedPnl === 0));
+  }
+
+  // 4-language new keys exist
+  for (const dict of [ru, en, fr, vi]) {
+    assert.ok(dict.overview.periodToday.length > 0);
+    assert.ok(dict.overview.forPeriodToday.length > 0);
+    assert.ok(dict.overview.strategyDynamics.length > 0);
+    assert.ok(dict.overview.awaitingFirstDeals.length > 0);
+  }
+});
+
+test('Same-day launched Live bot stays strictly $0 before first trade (never projects today daily_stats backward)', () => {
+  const collectedAt = '2026-12-14T13:45:00Z'; // 20:45 Tomsk
+  const liveBot: BotData = {
+    id: 'live_poly_copy',
+    env: 'live',
+    name: 'Копитрейдер [Live]',
+    subtitle: '',
+    strategy_type: 'Copy Trading',
+    module_type: 'poly_copy',
+    icon: 'users',
+    accent_color: '#0ea5e9',
+    db_path: '',
+    db_size_bytes: 0,
+    container_name: 'live_poly_copy',
+    container: {},
+    state: {
+      initial_balance_usd: 200,
+      cash_usd: 190,
+      peak_equity_usd: 200,
+      daily_start_equity_usd: 200,
+      is_active: true,
+      pause_reason: null,
+      updated_at: collectedAt,
+    },
+    metrics: {
+      initial_balance_usd: 200,
+      cash_usd: 190,
+      open_positions_count: 1,
+      open_cost_usd: 10,
+      open_mtm_value_usd: 8.48,
+      realized_equity_usd: 200,
+      mtm_equity_usd: 198.48,
+      realized_pnl_usd: 0,
+      realized_pnl_pct: 0,
+      unrealized_pnl_usd: -1.52,
+      unrealized_pnl_pct: -15.2,
+      win_potential: { payout_usd: 20, net_profit_usd: 10, roi_pct: 100 },
+    },
+    sparkline: [],
+    action_counts: { BUY: 1 },
+    daily_stats: [
+      { date: '2026-12-14', buys: 1, closes: 0, skips: 5, realized_pnl_usd: 0, buy_volume_usd: 10 },
+    ],
+    analytics: {
+      pnl_series: [
+        {
+          date: '2026-12-14',
+          realized_pnl_usd: 0,
+          mtm_pnl_usd: -1.52,
+          portfolio_mtm_usd: 198.48,
+          daily_realized_pnl_usd: 0,
+          buys: 1,
+          closes: 0,
+          skips: 5,
+          buy_volume_usd: 10,
+        },
+      ],
+      daily_activity: [
+        { date: '2026-12-14', buys: 1, closes: 0, skips: 5, realized_pnl_usd: 0, buy_volume_usd: 10 },
+      ],
+    },
+    open_positions: [
+      {
+        id: 1,
+        bot_id: 'live_poly_copy',
+        bot_name: 'Копитрейдер [Live]',
+        bot_color: '#0ea5e9',
+        market_label: 'Live Trade 1',
+        outcome: 'YES',
+        token_id: 'tok1',
+        shares: 20,
+        entry_vwap: 0.5,
+        cost_usd: 10,
+        unrealized_pnl_usd: -1.52,
+        status: 'OPEN',
+        opened_at: '2026-12-14T10:21:17Z', // 17:21 Tomsk!
+        closed_at: null,
+        win_potential: { payout_usd: 20, net_profit_usd: 10, roi_pct: 100 },
+      },
+    ],
+    closed_positions: [],
+    details: {
+      trades_log: [
+        { id: 1, timestamp: '2026-12-14T10:21:17Z', action: 'BUY', market_question: 'Live Trade 1', size_usd: 10, fee_usd: 0.1, pnl_usd: 0 },
+      ],
+    },
+  };
+
+  const wToday = buildBotProfitWindow(
+    liveBot,
+    collectedAt,
+    { start: 'Старт', now: 'Сейчас' },
+    'ru-RU',
+    'Asia/Tomsk',
+    'today'
+  );
+  const w24h = buildBotProfitWindow(
+    liveBot,
+    collectedAt,
+    { start: 'Старт', now: 'Сейчас' },
+    'ru-RU',
+    'Asia/Tomsk',
+    '24h'
+  );
+
+  // Morning ticks before 17:21 Tomsk (00:00, 03:00, 06:00, 09:00, 12:00, 15:00) MUST all be strictly $0
+  const morningPts = wToday.points.filter((p) => /^(00|03|06|09|12|15):00$/.test(p.label));
+  assert.ok(morningPts.length >= 5);
+  assert.ok(morningPts.every((p) => p.mtmPnl === 0 && p.realizedPnl === 0));
+  assert.equal(wToday.points[wToday.points.length - 1].mtmPnl, -1.52);
+
+  // In 24h, ticks before 17:21 Tomsk (e.g. 08:45, 11:45, 14:45) MUST all be strictly $0
+  const preLaunch24h = w24h.points.filter((p) => /^(08|11|14):/.test(p.label));
+  assert.ok(preLaunch24h.length >= 2);
+  assert.ok(preLaunch24h.every((p) => p.mtmPnl === 0 && p.realizedPnl === 0));
+  assert.equal(w24h.points[w24h.points.length - 1].mtmPnl, -1.52);
 });

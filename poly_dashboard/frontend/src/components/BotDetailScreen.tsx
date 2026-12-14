@@ -23,6 +23,7 @@ import {
 import { useI18n } from '../i18n';
 import type {
   BotData,
+  ContourEnv,
   CryptoAssetExposure,
   DashboardSnapshot,
   NewsSignalItem,
@@ -30,9 +31,15 @@ import type {
   RssFeedItem,
   SkipSummaryItem,
   StationBiasPayload,
+  UnifiedEvent,
   VertexAISummary,
   WalletStat,
 } from '../types';
+import {
+  buildBotActivitySeries,
+  buildBotProfitWindow,
+  type ChartPeriod,
+} from '../utils/charts';
 import {
   actionBadgeClass,
   fmtBytes,
@@ -62,6 +69,7 @@ import { BotIcon } from './BotIcon';
 import { BotSettingsPanel } from './BotSettingsPanel';
 import { GlassTooltip } from './GlassTooltip';
 import { OpenPositionsTable, SettlementCell } from './OpenPositionsTable';
+import { DynamicsChartCard } from './PortfolioCharts';
 import { TopWhalesPreviewCard, WhaleRatingSection } from './WhaleRatingSection';
 
 const ClosedStatusBadge: React.FC<{ kind: ClosedOutcomeKind }> = ({ kind }) => {
@@ -245,6 +253,10 @@ const StrategyFinancialsCard: React.FC<{ bot: BotData }> = ({ bot }) => {
 
 interface BotDetailScreenProps {
   bot: BotData;
+  theme: 'dark' | 'light';
+  activeEnv?: ContourEnv;
+  collectedAt?: string;
+  snapshotEvents?: UnifiedEvent[];
   countdownNowMs: number;
   initialTab?: 'overview' | 'whales' | 'settings';
   onBack: () => void;
@@ -255,6 +267,10 @@ interface BotDetailScreenProps {
 
 export const BotDetailScreen: React.FC<BotDetailScreenProps> = ({
   bot,
+  theme,
+  activeEnv = 'paper',
+  collectedAt,
+  snapshotEvents,
   countdownNowMs,
   initialTab = 'overview',
   onBack,
@@ -262,14 +278,58 @@ export const BotDetailScreen: React.FC<BotDetailScreenProps> = ({
   onSnapshotRefresh,
   onSnapshotUpdated,
 }) => {
-  const { t, botName, botSubtitle } = useI18n();
+  const { t, locale, timezone, botName, botSubtitle } = useI18n();
   const m = bot.metrics;
   const isActive = bot.state?.is_active;
   const [activeTab, setActiveTab] = useState<'overview' | 'whales' | 'settings'>(initialTab);
+  const [chartPeriod, setChartPeriod] = useState<ChartPeriod>('24h');
 
   useEffect(() => {
     setActiveTab(initialTab);
   }, [bot.id, initialTab]);
+
+  // Strict env isolation: only pass fallback events belonging to this bot and matching env
+  const isolatedFallbackEvents = useMemo(() => {
+    if (!snapshotEvents) return undefined;
+    if (bot.env && bot.env !== activeEnv) return undefined;
+    return snapshotEvents.filter((ev) => ev.bot_id === bot.id);
+  }, [snapshotEvents, bot.id, bot.env, activeEnv]);
+
+  const strategyProfitWindow = useMemo(
+    () =>
+      buildBotProfitWindow(
+        bot,
+        collectedAt,
+        { start: t.overview.chartStart, now: t.overview.chartNow },
+        locale,
+        timezone,
+        chartPeriod,
+        isolatedFallbackEvents
+      ),
+    [
+      bot,
+      collectedAt,
+      t.overview.chartStart,
+      t.overview.chartNow,
+      locale,
+      timezone,
+      chartPeriod,
+      isolatedFallbackEvents,
+    ]
+  );
+
+  const strategyActivitySeries = useMemo(
+    () =>
+      buildBotActivitySeries(
+        bot,
+        collectedAt,
+        locale,
+        timezone,
+        chartPeriod,
+        isolatedFallbackEvents
+      ),
+    [bot, collectedAt, locale, timezone, chartPeriod, isolatedFallbackEvents]
+  );
 
   const supportsSettings = ['poly_weather', 'poly_copy', 'poly_crypto', 'poly_sport', 'poly_news'].includes(
     bot.module_type
@@ -475,6 +535,17 @@ export const BotDetailScreen: React.FC<BotDetailScreenProps> = ({
         />
       ) : (
         <>
+          <DynamicsChartCard
+            key={bot.id}
+            title={t.overview.strategyDynamics}
+            theme={theme}
+            period={chartPeriod}
+            onPeriodChange={setChartPeriod}
+            profitWindow={strategyProfitWindow}
+            activitySeries={strategyActivitySeries}
+            showTradeSummaryPill={true}
+            testId="strategy-dynamics-chart"
+          />
           <StrategyFinancialsCard bot={bot} />
           {bot.module_type === 'poly_copy' && (
             <PolyCopyModule
