@@ -99,7 +99,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             type="button"
             onClick={onOpenOverview}
             aria-label="PolyHub"
-            className="lg:hidden h-8 w-8 shrink-0 rounded-[22%] overflow-hidden ring-1 ring-slate-900/10 dark:ring-white/15 shadow-[0_6px_16px_-4px_rgba(37,99,235,0.45)] bg-[#070B14] focus:outline-none active:scale-95 transition-transform"
+            className="hidden sm:block lg:hidden h-8 w-8 shrink-0 rounded-[22%] overflow-hidden ring-1 ring-slate-900/10 dark:ring-white/15 shadow-[0_6px_16px_-4px_rgba(37,99,235,0.45)] bg-[#070B14] focus:outline-none active:scale-95 transition-transform"
           >
             <img
               src="/logo-rounded-128.png?v=2"
