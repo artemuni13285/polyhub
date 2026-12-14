@@ -1,15 +1,22 @@
-"""Sharp bookmaker odds client supporting Pinnacle Guest API and The Odds API.
+"""Sharp bookmaker odds client supporting Pinnacle Guest API, PS3838 mirror, Matchbook exchange, and The Odds API.
 
-STRICT POLICY: NEVER fabricate or synthesize fake/mock odds. When Pinnacle Guest API is
-geoblocked/Cloudflare-gated (HTTP 403) and ODDS_API_KEY is not configured, report the block
-cleanly so sim_poly_sport enters safe standby mode.
+STRICT POLICY: NEVER fabricate or synthesize fake/mock odds.
+Primary feed: Pinnacle Arcadia Guest API (via configured proxy, with polite pacing and
+maintenance/backoff detection). When Pinnacle Arcadia returns HTTP 503 MAINTENANCE or
+403/http_error, automatically fail over to real live sharp feeds:
+  1) Pinnacle's official PS3838 mirror (identical Pinnacle lines & sport IDs)
+  2) Matchbook sharp betting exchange (strict two-sided liquid back/lay filter, covering NBA/NHL/etc.)
+  3) The Odds API (only if ODDS_API_KEY is configured)
+If all real sharp feeds are unavailable, report cleanly so sim_poly_sport enters safe standby mode.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import statistics
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -18,11 +25,20 @@ import httpx
 
 from .config import mask_proxy_url
 from .devig import american_to_decimal
-from .matcher import SharpEvent, _parse_iso_utc
+from .matcher import SharpEvent, _parse_iso_utc, entities_match
 
 logger = logging.getLogger("poly_sport.odds_client")
 
+BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
 PINNACLE_GUEST_BASE = "https://guest.api.arcadia.pinnacle.com/0.1"
+PINNACLE_APP_CONFIG_URL = "https://www.pinnacle.com/config/app.json"
+PINNACLE_PS3838_EVENTS_URL = "https://www.ps3838.com/sports-service/sv/compact/events"
+MATCHBOOK_EVENTS_URL = "https://api.matchbook.com/edge/rest/events"
+
 PINNACLE_SPORT_IDS: dict[str, int] = {
     "nba": 4,
     "nhl": 19,
@@ -31,6 +47,18 @@ PINNACLE_SPORT_IDS: dict[str, int] = {
     "ufc": 22,
     "cs2": 12,
 }
+
+MATCHBOOK_SPORT_IDS: dict[str, int] = {
+    "nba": 4,
+    "nhl": 6,
+    "soccer": 15,
+    "tennis": 9,
+    "ufc": 126,
+    "cs2": 123,
+}
+
+ARCADIA_MAINTENANCE_COOLDOWN_SEC = 900.0  # 15 min cooldown when Arcadia reports 503 MAINTENANCE
+ARCADIA_KEY_TTL_SEC = 21600.0  # 6 hours
 
 THE_ODDS_API_BASE = "https://api.the-odds-api.com/v4"
 THE_ODDS_API_SPORT_KEYS: dict[str, tuple[str, ...]] = {
@@ -69,18 +97,25 @@ class SharpOddsClient:
         cache_ttl_seconds: int = 180,
         timeout_seconds: float = 20.0,
         proxy_url: str = "",
+        request_delay_seconds: float = 0.25,
     ) -> None:
         self.provider = provider
         self.odds_api_key = odds_api_key.strip()
         self.bookmakers = the_odds_api_bookmakers or ["pinnacle", "betfair_ex_eu", "lowvig"]
         self.cache_ttl_seconds = max(30, int(cache_ttl_seconds))
         self.proxy_url = proxy_url.strip()
+        self.request_delay_seconds = max(0.0, float(request_delay_seconds))
         self._proxy_masked = mask_proxy_url(self.proxy_url)
+        self._device_uuid = str(uuid.uuid4())
+        self._arcadia_api_key = ""
+        self._arcadia_key_fetched_at = 0.0
+        self._arcadia_maintenance_until = 0.0
         client_kwargs: dict[str, Any] = {
             "timeout": httpx.Timeout(timeout_seconds),
             "headers": {
-                "User-Agent": "Mozilla/5.0 (compatible; PolySportValueBot/1.0)",
-                "Accept": "application/json",
+                "User-Agent": BROWSER_USER_AGENT,
+                "Accept": "application/json, text/plain, */*",
+                "Accept-Language": "en-US,en;q=0.9",
             },
         }
         if self.proxy_url:
@@ -96,6 +131,47 @@ class SharpOddsClient:
 
     async def aclose(self) -> None:
         await self.client.aclose()
+
+    async def _ensure_arcadia_api_key(self) -> str:
+        """Lazily load Pinnacle's public frontend guest API key from /config/app.json."""
+        now = time.monotonic()
+        if self._arcadia_api_key and (now - self._arcadia_key_fetched_at) < ARCADIA_KEY_TTL_SEC:
+            return self._arcadia_api_key
+        try:
+            resp = await self.client.get(PINNACLE_APP_CONFIG_URL)
+            if resp.status_code == 200:
+                cfg = resp.json()
+                key = str(((cfg.get("api") or {}).get("haywire") or {}).get("apiKey") or "").strip()
+                if key:
+                    self._arcadia_api_key = key
+                    self._arcadia_key_fetched_at = now
+        except Exception as exc:
+            logger.debug("Could not refresh Pinnacle public app.json key: %s", self._sanitize_err(str(exc)))
+        return self._arcadia_api_key
+
+    async def _get_with_retry(
+        self,
+        url: str,
+        *,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        max_retries: int = 1,
+    ) -> httpx.Response:
+        """GET with polite single retry on transient 429/500/502/504 (never hammers 403 or 503 MAINTENANCE)."""
+        attempt = 0
+        while True:
+            resp = await self.client.get(url, params=params, headers=headers)
+            if resp.status_code == 503 and "MAINTENANCE" in resp.text.upper():
+                return resp
+            if resp.status_code in (429, 500, 502, 504) and attempt < max_retries:
+                attempt += 1
+                retry_after = resp.headers.get("retry-after", "")
+                delay = 1.5 * attempt
+                if retry_after.isdigit():
+                    delay = min(5.0, max(1.0, float(retry_after)))
+                await asyncio.sleep(delay)
+                continue
+            return resp
 
     async def fetch_sharp_events(
         self,
@@ -123,11 +199,44 @@ class SharpOddsClient:
         if self.provider == "the_odds_api":
             report = await self._fetch_from_the_odds_api(sports)
         else:
-            report = await self._fetch_from_pinnacle_guest(sports)
-            # Clean optional fallback to The Odds API ONLY if user provided a real ODDS_API_KEY
-            if not report.ok and report.status == "pinnacle_blocked_403_awaiting_key" and self.odds_api_key:
-                logger.info("Pinnacle Guest API returned 403; falling back to The Odds API with configured key.")
-                report = await self._fetch_from_the_odds_api(sports)
+            if not force_refresh and now < self._arcadia_maintenance_until:
+                remaining_m = max(1, int((self._arcadia_maintenance_until - now) / 60))
+                logger.info(
+                    "Pinnacle Arcadia in maintenance cooldown (%dm left); using PS3838+Matchbook sharp failover.",
+                    remaining_m,
+                )
+                arcadia_report = OddsFetchReport(
+                    ok=False,
+                    provider_used="pinnacle_guest",
+                    status="http_error",
+                    events=[],
+                    error_detail="Pinnacle Arcadia 503 MAINTENANCE (cooldown active)",
+                    fetched_at_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                )
+            else:
+                arcadia_report = await self._fetch_from_pinnacle_guest(sports)
+
+            if arcadia_report.ok:
+                report = arcadia_report
+            else:
+                # Tier 2 real live sharp failover: Pinnacle PS3838 official mirror + Matchbook sharp exchange
+                failover = await self._fetch_from_pinnacle_mirror_and_exchange(sports)
+                if failover.ok:
+                    logger.info(
+                        "Pinnacle Arcadia unavailable (%s); failover to %s succeeded with %d sharp events.",
+                        arcadia_report.error_detail or arcadia_report.status,
+                        failover.provider_used,
+                        len(failover.events),
+                    )
+                    report = failover
+                elif self.odds_api_key:
+                    logger.info(
+                        "Pinnacle Arcadia and mirror failover unavailable (%s); falling back to The Odds API.",
+                        arcadia_report.status,
+                    )
+                    report = await self._fetch_from_the_odds_api(sports)
+                else:
+                    report = arcadia_report
 
         self._cache_ts = time.monotonic()
         self._cached_report = report
@@ -137,25 +246,59 @@ class SharpOddsClient:
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         events: list[SharpEvent] = []
         blocked_403 = False
+        maintenance_503 = False
         last_err = ""
 
-        for sport in sports:
+        api_key = await self._ensure_arcadia_api_key()
+        arcadia_headers: dict[str, str] = {
+            "Accept": "application/json",
+            "Origin": "https://www.pinnacle.com",
+            "Referer": "https://www.pinnacle.com/",
+            "X-Device-UUID": self._device_uuid,
+        }
+        if api_key:
+            arcadia_headers["X-API-Key"] = api_key
+
+        for idx, sport in enumerate(sports):
             sport_id = PINNACLE_SPORT_IDS.get(sport)
             if sport_id is None:
                 continue
+            if idx > 0 and self.request_delay_seconds > 0:
+                await asyncio.sleep(self.request_delay_seconds)
             try:
-                r_m = await self.client.get(f"{PINNACLE_GUEST_BASE}/sports/{sport_id}/matchups")
+                r_m = await self._get_with_retry(
+                    f"{PINNACLE_GUEST_BASE}/sports/{sport_id}/matchups",
+                    headers=arcadia_headers,
+                )
                 if r_m.status_code == 403:
                     blocked_403 = True
                     last_err = f"Pinnacle Guest API HTTP 403 (Cloudflare / geoblock on sport={sport})"
                     break
+                if r_m.status_code == 503 and "MAINTENANCE" in r_m.text.upper():
+                    maintenance_503 = True
+                    self._arcadia_maintenance_until = time.monotonic() + ARCADIA_MAINTENANCE_COOLDOWN_SEC
+                    last_err = f"Pinnacle Arcadia HTTP 503 MAINTENANCE (sport={sport})"
+                    logger.warning("%s — aborting Arcadia loop and entering 15m cooldown.", last_err)
+                    break
                 r_m.raise_for_status()
                 matchups = r_m.json()
 
-                r_s = await self.client.get(f"{PINNACLE_GUEST_BASE}/sports/{sport_id}/markets/straight")
+                if self.request_delay_seconds > 0:
+                    await asyncio.sleep(self.request_delay_seconds)
+
+                r_s = await self._get_with_retry(
+                    f"{PINNACLE_GUEST_BASE}/sports/{sport_id}/markets/straight",
+                    headers=arcadia_headers,
+                )
                 if r_s.status_code == 403:
                     blocked_403 = True
                     last_err = f"Pinnacle Guest API HTTP 403 on markets/straight (sport={sport})"
+                    break
+                if r_s.status_code == 503 and "MAINTENANCE" in r_s.text.upper():
+                    maintenance_503 = True
+                    self._arcadia_maintenance_until = time.monotonic() + ARCADIA_MAINTENANCE_COOLDOWN_SEC
+                    last_err = f"Pinnacle Arcadia HTTP 503 MAINTENANCE on markets/straight (sport={sport})"
+                    logger.warning("%s — aborting Arcadia loop and entering 15m cooldown.", last_err)
                     break
                 r_s.raise_for_status()
                 markets = r_s.json()
@@ -177,6 +320,16 @@ class SharpOddsClient:
                 fetched_at_utc=now_iso,
             )
 
+        if maintenance_503 and not events:
+            return OddsFetchReport(
+                ok=False,
+                provider_used="pinnacle_guest",
+                status="http_error",
+                events=[],
+                error_detail=last_err,
+                fetched_at_utc=now_iso,
+            )
+
         if not events and last_err:
             return OddsFetchReport(
                 ok=False,
@@ -187,11 +340,130 @@ class SharpOddsClient:
                 fetched_at_utc=now_iso,
             )
 
+        self._arcadia_maintenance_until = 0.0
         return OddsFetchReport(
             ok=True,
             provider_used="pinnacle_guest",
             status="ok",
             events=events,
+            fetched_at_utc=now_iso,
+        )
+
+    async def _fetch_from_pinnacle_mirror_and_exchange(self, sports: list[str]) -> OddsFetchReport:
+        """Fetch live sharp pre-match odds from Pinnacle's PS3838 mirror + Matchbook exchange."""
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ps_events: list[SharpEvent] = []
+        mb_events: list[SharpEvent] = []
+        errors: list[str] = []
+
+        # 1. Pinnacle official mirror (PS3838 compact/events: btg=1, mk=3 = Today+Early pre-match)
+        ps_headers = {
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Referer": "https://www.ps3838.com/en/compact/sports",
+        }
+        for idx, sport in enumerate(sports):
+            sp_id = PINNACLE_SPORT_IDS.get(sport)
+            if sp_id is None:
+                continue
+            if idx > 0 and self.request_delay_seconds > 0:
+                await asyncio.sleep(self.request_delay_seconds)
+            try:
+                resp = await self._get_with_retry(
+                    PINNACLE_PS3838_EVENTS_URL,
+                    params={
+                        "sp": sp_id,
+                        "mk": 3,
+                        "btg": 1,
+                        "ot": 1,
+                        "o": 1,
+                        "l": 3,
+                        "c": "EUR",
+                        "cl": 3,
+                        "g": "QQ==",
+                        "more": "false",
+                        "me": 0,
+                        "tm": 0,
+                        "pa": 0,
+                    },
+                    headers=ps_headers,
+                )
+                if resp.status_code in (403, 406, 503):
+                    errors.append(f"ps3838_http_{resp.status_code}({sport})")
+                    continue
+                resp.raise_for_status()
+                ps_events.extend(parse_ps3838_compact_payload(sport, resp.json()))
+            except Exception as exc:
+                msg = self._sanitize_err(f"ps3838_error({sport}): {exc}")
+                errors.append(msg)
+                logger.warning(msg)
+
+        # 2. Matchbook sharp betting exchange (fills NBA, NHL, and supplements other pre-match lines)
+        mb_headers = {
+            "Accept": "application/json",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        for idx, sport in enumerate(sports):
+            mb_id = MATCHBOOK_SPORT_IDS.get(sport)
+            if mb_id is None:
+                continue
+            if idx > 0 and self.request_delay_seconds > 0:
+                await asyncio.sleep(self.request_delay_seconds)
+            try:
+                max_pages = 2 if sport == "soccer" else 1
+                for page in range(max_pages):
+                    resp = await self._get_with_retry(
+                        MATCHBOOK_EVENTS_URL,
+                        params={
+                            "sport-ids": mb_id,
+                            "states": "open",
+                            "offset": page * 100,
+                            "per-page": 100,
+                            "include-prices": "true",
+                            "exchange-type": "back-lay",
+                            "odds-type": "DECIMAL",
+                        },
+                        headers=mb_headers,
+                    )
+                    if resp.status_code in (403, 429, 503):
+                        errors.append(f"matchbook_http_{resp.status_code}({sport})")
+                        break
+                    resp.raise_for_status()
+                    payload = resp.json()
+                    mb_events.extend(parse_matchbook_payload(sport, payload))
+                    total = int(payload.get("total") or 0) if isinstance(payload, dict) else 0
+                    if (page + 1) * 100 >= total:
+                        break
+            except Exception as exc:
+                msg = self._sanitize_err(f"matchbook_error({sport}): {exc}")
+                errors.append(msg)
+                logger.warning(msg)
+
+        combined = deduplicate_sharp_events(ps_events, mb_events)
+        if not combined:
+            return OddsFetchReport(
+                ok=False,
+                provider_used="pinnacle_ps3838",
+                status="http_error",
+                events=[],
+                error_detail="; ".join(errors[:3]) or "no sharp events returned by PS3838/Matchbook",
+                fetched_at_utc=now_iso,
+            )
+
+        has_ps = any(e.bookmaker == "pinnacle_ps3838" for e in combined)
+        has_mb = any(e.bookmaker == "matchbook" for e in combined)
+        if has_ps and has_mb:
+            prov = "pinnacle_ps3838+matchbook"
+        elif has_ps:
+            prov = "pinnacle_ps3838"
+        else:
+            prov = "matchbook"
+
+        return OddsFetchReport(
+            ok=True,
+            provider_used=prov,
+            status="ok",
+            events=combined,
             fetched_at_utc=now_iso,
         )
 
@@ -432,3 +704,293 @@ def parse_the_odds_api_payload(
         )
 
     return out
+
+
+def _safe_decimal_odd(raw: Any) -> float | None:
+    if raw is None or raw == "":
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if val <= 1.0001 or val != val or val > 1000.0:
+        return None
+    return val
+
+
+def parse_ps3838_compact_payload(
+    sport: str,
+    payload: Any,
+) -> list[SharpEvent]:
+    """Parse Pinnacle's official PS3838 /sports-service/sv/compact/events (btg=1, mk=3) payload.
+
+    Strictly uses section 'n' (pre-match non-live) and ignores 'l' (in-play live).
+    Per PS3838 frontend enum `et = {awayTeam: 0, homeTeam: 1, draw: 2}`:
+      - ev[0] = event_id, ev[1] = home_team, ev[2] = away_team, ev[4] = start_time_ms
+      - ev[8]['0'][2] = [away_decimal, home_decimal, draw_decimal_or_null, ...]
+    """
+    if not isinstance(payload, dict):
+        return []
+    non_live = payload.get("n")
+    if not isinstance(non_live, list):
+        return []
+
+    out: list[SharpEvent] = []
+    seen_ids: set[int] = set()
+
+    for sport_entry in non_live:
+        if not isinstance(sport_entry, list) or len(sport_entry) < 3:
+            continue
+        leagues = sport_entry[2]
+        if not isinstance(leagues, list):
+            continue
+        for lg in leagues:
+            if not isinstance(lg, list) or len(lg) < 3:
+                continue
+            league_name = str(lg[1] or sport.upper()).strip()
+            evs = lg[2]
+            if not isinstance(evs, list):
+                continue
+            for ev in evs:
+                if not isinstance(ev, list) or len(ev) < 9:
+                    continue
+                try:
+                    ev_id = int(ev[0])
+                except (TypeError, ValueError):
+                    continue
+                if ev_id in seen_ids:
+                    continue
+                home_name = str(ev[1] or "").strip()
+                away_name = str(ev[2] or "").strip()
+                if not home_name or not away_name:
+                    continue
+                try:
+                    start_ms = float(ev[4])
+                    if start_ms < 1e11:
+                        continue
+                    start_dt = datetime.fromtimestamp(start_ms / 1000.0, tz=timezone.utc)
+                except (TypeError, ValueError, OSError):
+                    continue
+
+                periods = ev[8]
+                if not isinstance(periods, dict):
+                    continue
+                p0 = periods.get("0")
+                if not isinstance(p0, list) or len(p0) < 3:
+                    continue
+                ml = p0[2]
+                if not isinstance(ml, list) or len(ml) < 2:
+                    continue
+
+                # Verified against PS3838 JS enum et={awayTeam:0, homeTeam:1, draw:2}
+                odd_away = _safe_decimal_odd(ml[0])
+                odd_home = _safe_decimal_odd(ml[1])
+                odd_draw = _safe_decimal_odd(ml[2]) if len(ml) >= 3 else None
+                if odd_home is None or odd_away is None:
+                    continue
+
+                out.append(
+                    SharpEvent(
+                        event_id=f"ps3838:{ev_id}",
+                        sport=sport,
+                        league=league_name,
+                        home_team=home_name,
+                        away_team=away_name,
+                        start_time_utc=start_dt,
+                        bookmaker="pinnacle_ps3838",
+                        odds_home=odd_home,
+                        odds_away=odd_away,
+                        odds_draw=odd_draw,
+                        is_three_way=(odd_draw is not None),
+                    )
+                )
+                seen_ids.add(ev_id)
+
+    return out
+
+
+def parse_matchbook_payload(
+    sport: str,
+    payload: Any,
+    *,
+    min_avail_eur: float = 5.0,
+    max_prob_spread: float = 0.06,
+) -> list[SharpEvent]:
+    """Parse Matchbook Exchange /edge/rest/events into liquid pre-match SharpEvent objects.
+
+    Requires strict two-sided orderbook liquidity (both back and lay >= min_avail_eur,
+    implied prob spread <= max_prob_spread) so thin/stale exchange quotes are never used.
+    Uses best back odds (overround >= 1.00, cleanly handled by devig_power).
+    """
+    raw_events = payload.get("events") if isinstance(payload, dict) else payload
+    if not isinstance(raw_events, list):
+        return []
+
+    target_mkt_type = "one_x_two" if sport == "soccer" else "money_line"
+    out: list[SharpEvent] = []
+    seen_ids: set[str] = set()
+
+    for ev in raw_events:
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("status") != "open" or ev.get("in-running-flag") is True:
+            continue
+        ev_id = str(ev.get("id") or "").strip()
+        if not ev_id or ev_id in seen_ids:
+            continue
+        start_dt = _parse_iso_utc(ev.get("start"))
+        if start_dt is None:
+            continue
+
+        ev_name = str(ev.get("name") or "").strip()
+        league_name = sport.upper()
+        for tag in ev.get("meta-tags") or []:
+            if isinstance(tag, dict) and str(tag.get("type") or "").upper() == "COMPETITION":
+                cname = str(tag.get("name") or "").strip()
+                if cname:
+                    league_name = cname
+                    break
+
+        markets = ev.get("markets") or []
+        mkt = next(
+            (
+                m
+                for m in markets
+                if isinstance(m, dict)
+                and m.get("market-type") == target_mkt_type
+                and m.get("status") == "open"
+            ),
+            None,
+        )
+        if mkt is None:
+            continue
+
+        open_runners = [
+            r
+            for r in (mkt.get("runners") or [])
+            if isinstance(r, dict) and r.get("status") == "open"
+        ]
+        expected_runners = 3 if target_mkt_type == "one_x_two" else 2
+        if len(open_runners) != expected_runners:
+            continue
+
+        parsed_runners: list[tuple[str, float]] = []
+        valid_book = True
+        for ru in open_runners:
+            rname = str(ru.get("name") or "").strip()
+            if not rname:
+                valid_book = False
+                break
+            backs: list[float] = []
+            lays: list[float] = []
+            for pr in ru.get("prices") or []:
+                if not isinstance(pr, dict):
+                    continue
+                side = str(pr.get("side") or "").lower()
+                avail = float(pr.get("available-amount") or 0.0)
+                if avail < min_avail_eur:
+                    continue
+                dec = _safe_decimal_odd(pr.get("decimal-odds") or pr.get("odds"))
+                if dec is None:
+                    continue
+                if side == "back":
+                    backs.append(dec)
+                elif side == "lay":
+                    lays.append(dec)
+            if not backs or not lays:
+                valid_book = False
+                break
+            best_back = max(backs)
+            best_lay = min(lays)
+            if best_lay < best_back - 1e-6:
+                valid_book = False
+                break
+            prob_spread = (1.0 / best_back) - (1.0 / best_lay)
+            if prob_spread > max_prob_spread + 1e-9:
+                valid_book = False
+                break
+            parsed_runners.append((rname, best_back))
+
+        if not valid_book or len(parsed_runners) != expected_runners:
+            continue
+
+        odd_draw: float | None = None
+        team_runners: list[tuple[str, float]] = []
+        for rname, rodd in parsed_runners:
+            if target_mkt_type == "one_x_two" and rname.lower() in ("draw", "tie"):
+                odd_draw = rodd
+            else:
+                team_runners.append((rname, rodd))
+
+        if len(team_runners) != 2:
+            continue
+        if target_mkt_type == "one_x_two" and odd_draw is None:
+            continue
+
+        # US naming "Away at Home" -> runner 1 is Home, runner 0 is Away
+        if " at " in ev_name.lower():
+            away_name, odd_away = team_runners[0]
+            home_name, odd_home = team_runners[1]
+        else:
+            home_name, odd_home = team_runners[0]
+            away_name, odd_away = team_runners[1]
+
+        out.append(
+            SharpEvent(
+                event_id=f"mb:{ev_id}",
+                sport=sport,
+                league=league_name,
+                home_team=home_name,
+                away_team=away_name,
+                start_time_utc=start_dt,
+                bookmaker="matchbook",
+                odds_home=odd_home,
+                odds_away=odd_away,
+                odds_draw=odd_draw,
+                is_three_way=(odd_draw is not None),
+            )
+        )
+        seen_ids.add(ev_id)
+
+    return out
+
+
+def deduplicate_sharp_events(
+    primary: list[SharpEvent],
+    secondary: list[SharpEvent],
+    *,
+    time_tolerance_hours: float = 6.0,
+) -> list[SharpEvent]:
+    """Merge primary (Pinnacle/PS3838) and secondary (Matchbook) events without duplicates.
+
+    Prevents duplicate SharpEvent entries for the same match (which would otherwise cause
+    SKIP_MATCH_AMBIGUOUS in match_poly_event_to_sharp). Primary always wins on overlap.
+    """
+    merged: list[SharpEvent] = []
+
+    def _is_dup(cand: SharpEvent, existing: list[SharpEvent]) -> bool:
+        for ex in existing:
+            if ex.sport != cand.sport or ex.is_three_way != cand.is_three_way:
+                continue
+            diff_h = abs((ex.start_time_utc - cand.start_time_utc).total_seconds()) / 3600.0
+            if diff_h > time_tolerance_hours + 1e-9:
+                continue
+            direct = (
+                entities_match(cand.home_team, ex.home_team, sport=cand.sport)
+                and entities_match(cand.away_team, ex.away_team, sport=cand.sport)
+            )
+            swapped = (
+                entities_match(cand.home_team, ex.away_team, sport=cand.sport)
+                and entities_match(cand.away_team, ex.home_team, sport=cand.sport)
+            )
+            if direct or swapped:
+                return True
+        return False
+
+    for ev in primary:
+        if not _is_dup(ev, merged):
+            merged.append(ev)
+    for ev in secondary:
+        if not _is_dup(ev, merged):
+            merged.append(ev)
+    return merged

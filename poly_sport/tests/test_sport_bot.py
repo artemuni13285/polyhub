@@ -19,7 +19,14 @@ from src.matcher import (
     normalize_entity_name,
     parse_polymarket_sports_event,
 )
-from src.odds_client import parse_pinnacle_guest_payload, parse_the_odds_api_payload
+from src.odds_client import (
+    SharpOddsClient,
+    deduplicate_sharp_events,
+    parse_matchbook_payload,
+    parse_pinnacle_guest_payload,
+    parse_ps3838_compact_payload,
+    parse_the_odds_api_payload,
+)
 from src.orderbook import simulate_buy_from_orderbook
 from src.sizing import compute_kelly_stake
 
@@ -522,3 +529,325 @@ async def test_bot_scan_cycle_standby_and_cross_bot_opposite_block(tmp_path: Pat
         await bot.poly_client.aclose()
         await bot.tg.aclose()
         await bot.db.close()
+
+
+def test_parse_ps3838_compact_payload_2way_and_3way_odds_order() -> None:
+    """Verify PS3838 et={awayTeam:0, homeTeam:1, draw:2} alignment and live-section exclusion."""
+    # Soccer 3-way: Hull City (home) underdog 4.65, Tottenham Hotspur (away) favorite 1.862, Draw 3.60
+    soccer_payload = {
+        "l": [
+            [
+                29,
+                "Soccer",
+                [
+                    [
+                        1980,
+                        "England - Premier League",
+                        [
+                            [
+                                9999999,
+                                "Live Home",
+                                "Live Away",
+                                1,
+                                1797278400000,
+                                0,
+                                1,
+                                0,
+                                {"0": [[], [], ["1.500", "2.600", "3.200", 1, 0, 1000.0, 0]]},
+                            ]
+                        ],
+                    ]
+                ],
+            ]
+        ],
+        "n": [
+            [
+                29,
+                "Soccer",
+                [
+                    [
+                        1980,
+                        "England - Premier League",
+                        [
+                            [
+                                1641396117,
+                                "Hull City",
+                                "Tottenham Hotspur",
+                                9,
+                                1797278400000,
+                                0,
+                                1,
+                                46,
+                                {"0": [[], [], ["1.862", "4.650", "3.600", 3838444546, 0, 20000.0, 0]]},
+                            ]
+                        ],
+                    ]
+                ],
+            ]
+        ],
+    }
+    soccer_evs = parse_ps3838_compact_payload("soccer", soccer_payload)
+    assert len(soccer_evs) == 1  # live event excluded!
+    ev = soccer_evs[0]
+    assert ev.event_id == "ps3838:1641396117"
+    assert ev.bookmaker == "pinnacle_ps3838"
+    assert ev.home_team == "Hull City"
+    assert ev.away_team == "Tottenham Hotspur"
+    assert ev.odds_home == pytest.approx(4.650)
+    assert ev.odds_away == pytest.approx(1.862)
+    assert ev.odds_draw == pytest.approx(3.600)
+    assert ev.is_three_way is True
+
+    # Tennis 2-way: Lisa Pigato (home, favorite 1.414) vs Aneta Laboutkova (away, underdog 2.970)
+    tennis_payload = {
+        "n": [
+            [
+                33,
+                "Tennis",
+                [
+                    [
+                        302984,
+                        "WTA 125k Limoges - R1",
+                        [
+                            [
+                                1642197679,
+                                "Lisa Pigato",
+                                "Aneta Laboutkova",
+                                2,
+                                1797265800000,
+                                0,
+                                1,
+                                0,
+                                {"0": [[], [], ["2.970", "1.414", None, 3838440175, 0, 1750.0, 1]]},
+                            ]
+                        ],
+                    ]
+                ],
+            ]
+        ]
+    }
+    tennis_evs = parse_ps3838_compact_payload("tennis", tennis_payload)
+    assert len(tennis_evs) == 1
+    tev = tennis_evs[0]
+    assert tev.home_team == "Lisa Pigato"
+    assert tev.away_team == "Aneta Laboutkova"
+    assert tev.odds_home == pytest.approx(1.414)
+    assert tev.odds_away == pytest.approx(2.970)
+    assert tev.odds_draw is None
+    assert tev.is_three_way is False
+
+
+def test_parse_matchbook_payload_liquidity_and_dedup_priority() -> None:
+    """Matchbook parses liquid pre-match NBA/NHL, rejects wide/live books, and defers to PS3838 on overlap."""
+    mb_payload = {
+        "total": 2,
+        "events": [
+            {
+                "id": 35124953397100002,
+                "name": "Brooklyn Nets at Detroit Pistons",
+                "start": "2026-12-15T00:00:00.000Z",
+                "status": "open",
+                "in-running-flag": False,
+                "meta-tags": [{"type": "COMPETITION", "name": "NBA"}],
+                "markets": [
+                    {
+                        "market-type": "money_line",
+                        "status": "open",
+                        "runners": [
+                            {
+                                "name": "Brooklyn Nets",
+                                "status": "open",
+                                "prices": [
+                                    {"side": "back", "decimal-odds": 3.80, "available-amount": 85.0},
+                                    {"side": "lay", "decimal-odds": 4.10, "available-amount": 65.0},
+                                ],
+                            },
+                            {
+                                "name": "Detroit Pistons",
+                                "status": "open",
+                                "prices": [
+                                    {"side": "back", "decimal-odds": 1.33, "available-amount": 400.0},
+                                    {"side": "lay", "decimal-odds": 1.36, "available-amount": 370.0},
+                                ],
+                            },
+                        ],
+                    }
+                ],
+            },
+            # Illiquid wide spread event -> must be rejected
+            {
+                "id": 999,
+                "name": "Thin Team A at Thin Team B",
+                "start": "2026-12-15T00:00:00.000Z",
+                "status": "open",
+                "in-running-flag": False,
+                "meta-tags": [{"type": "COMPETITION", "name": "NBA"}],
+                "markets": [
+                    {
+                        "market-type": "money_line",
+                        "status": "open",
+                        "runners": [
+                            {
+                                "name": "Thin Team A",
+                                "status": "open",
+                                "prices": [
+                                    {"side": "back", "decimal-odds": 2.00, "available-amount": 100.0},
+                                    {"side": "lay", "decimal-odds": 4.00, "available-amount": 100.0},
+                                ],
+                            },
+                            {
+                                "name": "Thin Team B",
+                                "status": "open",
+                                "prices": [
+                                    {"side": "back", "decimal-odds": 2.00, "available-amount": 100.0},
+                                    {"side": "lay", "decimal-odds": 2.10, "available-amount": 100.0},
+                                ],
+                            },
+                        ],
+                    }
+                ],
+            },
+        ],
+    }
+    mb_evs = parse_matchbook_payload("nba", mb_payload)
+    assert len(mb_evs) == 1
+    ev = mb_evs[0]
+    assert ev.home_team == "Detroit Pistons"
+    assert ev.away_team == "Brooklyn Nets"
+    assert ev.odds_home == pytest.approx(1.33)
+    assert ev.odds_away == pytest.approx(3.80)
+    assert ev.bookmaker == "matchbook"
+
+    # Dedup: PS3838 primary event wins over Matchbook duplicate on same match
+    ps_same = SharpEvent(
+        event_id="ps3838:1",
+        sport="nba",
+        league="NBA",
+        home_team="Detroit Pistons",
+        away_team="Brooklyn Nets",
+        start_time_utc=ev.start_time_utc,
+        bookmaker="pinnacle_ps3838",
+        odds_home=1.34,
+        odds_away=3.85,
+        is_three_way=False,
+    )
+    merged = deduplicate_sharp_events([ps_same], mb_evs)
+    assert len(merged) == 1
+    assert merged[0].bookmaker == "pinnacle_ps3838"
+
+
+@pytest.mark.asyncio
+async def test_sharp_odds_client_arcadia_503_maintenance_failover_and_cooldown() -> None:
+    """When Pinnacle Arcadia returns 503 MAINTENANCE, client aborts early, sets cooldown, and fails over."""
+    import httpx
+
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        calls.append(url)
+        if "config/app.json" in url:
+            return httpx.Response(200, json={"api": {"haywire": {"apiKey": "test-public-key"}}})
+        if "guest.api.arcadia.pinnacle.com" in url:
+            return httpx.Response(
+                503,
+                json={
+                    "type": "about:blank",
+                    "title": "MAINTENANCE",
+                    "detail": "API is currently undergoing maintenance, try again later",
+                    "status": 503,
+                },
+            )
+        if "ps3838.com" in url:
+            if "sp=29" in url:
+                return httpx.Response(
+                    200,
+                    json={
+                        "n": [
+                            [
+                                29,
+                                "Soccer",
+                                [
+                                    [
+                                        1980,
+                                        "England - Premier League",
+                                        [
+                                            [
+                                                1641396117,
+                                                "Hull City",
+                                                "Tottenham Hotspur",
+                                                9,
+                                                1797278400000,
+                                                0,
+                                                1,
+                                                46,
+                                                {"0": [[], [], ["1.862", "4.650", "3.600", 1, 0, 1000.0, 0]]},
+                                            ]
+                                        ],
+                                    ]
+                                ],
+                            ]
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"n": []})
+        if "api.matchbook.com" in url:
+            if "sport-ids=4" in url:
+                return httpx.Response(
+                    200,
+                    json={
+                        "total": 1,
+                        "events": [
+                            {
+                                "id": 12345,
+                                "name": "Brooklyn Nets at Detroit Pistons",
+                                "start": "2026-12-15T00:00:00.000Z",
+                                "status": "open",
+                                "in-running-flag": False,
+                                "meta-tags": [{"type": "COMPETITION", "name": "NBA"}],
+                                "markets": [
+                                    {
+                                        "market-type": "money_line",
+                                        "status": "open",
+                                        "runners": [
+                                            {
+                                                "name": "Brooklyn Nets",
+                                                "status": "open",
+                                                "prices": [
+                                                    {"side": "back", "decimal-odds": 3.80, "available-amount": 85.0},
+                                                    {"side": "lay", "decimal-odds": 4.10, "available-amount": 65.0},
+                                                ],
+                                            },
+                                            {
+                                                "name": "Detroit Pistons",
+                                                "status": "open",
+                                                "prices": [
+                                                    {"side": "back", "decimal-odds": 1.33, "available-amount": 400.0},
+                                                    {"side": "lay", "decimal-odds": 1.36, "available-amount": 370.0},
+                                                ],
+                                            },
+                                        ],
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                )
+            return httpx.Response(200, json={"total": 0, "events": []})
+        return httpx.Response(404)
+
+    client = SharpOddsClient(provider="pinnacle_guest", request_delay_seconds=0.0)
+    await client.client.aclose()
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        report = await client.fetch_sharp_events(["nba", "soccer"], force_refresh=True)
+        assert report.ok is True
+        assert report.status == "ok"
+        assert report.provider_used == "pinnacle_ps3838+matchbook"
+        assert len(report.events) == 2
+        # Arcadia was probed ONLY ONCE (aborted immediately on 503 MAINTENANCE, not hammered!)
+        arcadia_hits = [u for u in calls if "guest.api.arcadia.pinnacle.com" in u]
+        assert len(arcadia_hits) == 1
+        assert client._arcadia_maintenance_until > 0.0
+    finally:
+        await client.aclose()

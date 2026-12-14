@@ -211,7 +211,7 @@ class TestSQLiteAccounting(unittest.IsolatedAsyncioTestCase):
         from src.config import load_config
 
         cfg = load_config("config.json")
-        self.assertEqual(len(cfg.tracked_wallets), 12)
+        self.assertEqual(len(cfg.tracked_wallets), 20)
         self.assertEqual(cfg.trade_size_usd, 40.0)
         self.assertEqual(cfg.max_open_positions_per_whale, 5)
         labels = [w.label for w in cfg.tracked_wallets]
@@ -230,9 +230,20 @@ class TestSQLiteAccounting(unittest.IsolatedAsyncioTestCase):
                 "WarriorPooh · События",
                 "cornboy · Крипта-короткая",
                 "Liquidifier · Микс",
+                "rowdymoose7215 · Спорт",
+                "jembolen · Спорт",
+                "0to200k · Киберспорт",
+                "RNGUzi · Киберспорт",
+                "monohydrate · Крипта-короткая",
+                "iagoWFLD · Крипта-короткая",
+                "clazzy1 · События",
+                "Sdfghji · События",
             ],
         )
         self.assertTrue(all(w.category for w in cfg.tracked_wallets))
+        self.assertEqual(sum(1 for w in cfg.tracked_wallets if w.is_active), 19)
+        limousin = next(w for w in cfg.tracked_wallets if "Limousin" in w.label)
+        self.assertFalse(limousin.is_active)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             db = SimDatabase(Path(tmpdir) / "sim_bots.db")
@@ -298,13 +309,13 @@ class TestSQLiteAccounting(unittest.IsolatedAsyncioTestCase):
                 cfg.tracked_wallets + [_WC(address="0xdead00000000000000000000000000000000beef", label="Dormant")],
                 now_ts=1797000005,
             )
-            self.assertEqual(len(await db.get_active_wallets()), 13)
+            self.assertEqual(len(await db.get_active_wallets()), 20)
             active_after_prune = await db.sync_tracked_wallets(cfg.tracked_wallets, now_ts=1797000010)
-            self.assertEqual(len(active_after_prune), 12)
+            self.assertEqual(len(active_after_prune), 19)
 
             wstats = await db.get_wallet_stats("poly_copy")
-            # All 12 active tracked wallets appear, sorted by realized PnL desc
-            self.assertEqual(len(wstats), 12)
+            # All 19 active tracked wallets appear, sorted by realized PnL desc
+            self.assertEqual(len(wstats), 19)
             self.assertEqual(wstats[0]["label"], "COMEONDUDE · Спорт")
             self.assertAlmostEqual(wstats[0]["realized_pnl_usd"], 58.5, places=4)
             self.assertEqual(wstats[0]["skip_slippage"], 1)

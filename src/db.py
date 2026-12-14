@@ -684,6 +684,7 @@ class SimDatabase:
         shares: float,
         fee_usd: float,
         note: str = "",
+        execution_status: str = "paper",
     ) -> tuple[bool, float]:
         """Atomically record BUY trade, deduct cash, and create/add to OPEN position.
 

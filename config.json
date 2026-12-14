@@ -49,7 +49,7 @@
       "address": "0x32bb3f0f842da76d3c3bba7d6d76376334733c1a",
       "label": "Limousin · Спорт",
       "category": "Спорт",
-      "is_active": true
+      "is_active": false
     },
     {
       "address": "0x018d6c652ca2f1d428a1186faafcf03b537eac8a",
@@ -97,6 +97,54 @@
       "address": "0x48185887c8dc95de60ee89722f1d0ee7894cbf0b",
       "label": "Liquidifier · Микс",
       "category": "Микс",
+      "is_active": true
+    },
+    {
+      "address": "0x2b9487bc9acdee20c214f966bfd5375f39489000",
+      "label": "rowdymoose7215 · Спорт",
+      "category": "Спорт",
+      "is_active": true
+    },
+    {
+      "address": "0x313706f2b891d29c023ea1f75a3bbe81523d723f",
+      "label": "jembolen · Спорт",
+      "category": "Спорт",
+      "is_active": true
+    },
+    {
+      "address": "0x4892c821a5b14fff5972f7e509d2db2f752f5661",
+      "label": "0to200k · Киберспорт",
+      "category": "Киберспорт",
+      "is_active": true
+    },
+    {
+      "address": "0x74b75e8436613e36fac0e007a01dfd33753d8b0b",
+      "label": "RNGUzi · Киберспорт",
+      "category": "Киберспорт",
+      "is_active": true
+    },
+    {
+      "address": "0x6332d3594bdc70fe73196997e9e0c638473b4378",
+      "label": "monohydrate · Крипта-короткая",
+      "category": "Крипта-короткая",
+      "is_active": true
+    },
+    {
+      "address": "0xa813c68ff7ee4852d46b5f4e7565e741be9404fb",
+      "label": "iagoWFLD · Крипта-короткая",
+      "category": "Крипта-короткая",
+      "is_active": true
+    },
+    {
+      "address": "0xb23e88a3e729951c1992b361435a5c410fcf829a",
+      "label": "clazzy1 · События",
+      "category": "События",
+      "is_active": true
+    },
+    {
+      "address": "0x4f90a3eafe60584418cb3fc9134785cbe2bf517d",
+      "label": "Sdfghji · События",
+      "category": "События",
       "is_active": true
     }
   ],
