@@ -89,6 +89,11 @@ class PolyCopyBot:
         self.stop_event = asyncio.Event()
         self._trade_lock = asyncio.Lock()
         self._in_flight_txs: set[str] = set()
+        self._in_flight_wallet_tokens: dict[tuple[str, str], float] = {}
+        self._in_flight_market_buys: dict[str, int] = {}
+        self._in_flight_market_usd: dict[str, float] = {}
+        self._last_buy_monotonic: dict[tuple[str, str], float] = {}
+        self._config_mtime: float | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._consecutive_api_errors: int = 0
         self._wallet_labels: dict[str, str] = {}
@@ -127,16 +132,25 @@ class PolyCopyBot:
             max_catchup_sec=self.cfg.max_catchup_sec,
         )
         self._wallet_labels = {w.address.lower(): (w.label or short_addr(w.address)) for w in wallets}
+        try:
+            cfg_file = Path(self.cfg.config_path)
+            if cfg_file.exists():
+                self._config_mtime = cfg_file.stat().st_mtime
+        except OSError:
+            self._config_mtime = None
 
         logger.info(
             "Инициализировано состояние бота %s: cash=$%.2f, peak=$%.2f, active=%s, wallets=%d, "
-            "trade_size=$%.2f, max_open_per_whale=%d, poll=%.1fs (step=%.2fs)",
+            "trade_size=$%.2f, max_per_market=%dx/$%.2f, dedup=%.0fs, max_open_per_whale=%d, poll=%.1fs (step=%.2fs)",
             state.bot_id,
             state.cash_usd,
             state.peak_equity_usd,
             state.is_active,
             len(wallets),
             self.cfg.trade_size_usd,
+            self.cfg.max_buys_per_market,
+            self.cfg.effective_max_usd_per_market,
+            self.cfg.market_dedup_cooldown_sec,
             self.cfg.max_open_positions_per_whale,
             self.cfg.poll_interval_sec,
             self.cfg.wallet_poll_delay_sec,
@@ -407,11 +421,38 @@ class PolyCopyBot:
     # ------------------------------------------------------------------
     # Loop 1: Wallet Activity Polling (every 12s)
     # ------------------------------------------------------------------
+    async def _maybe_hot_sync_wallets_from_config(self) -> None:
+        """Hot-reload wallet is_active toggles if config.json was updated on disk (zero restart)."""
+        cfg_file = Path(self.cfg.config_path)
+        try:
+            if not cfg_file.exists():
+                return
+            mtime = cfg_file.stat().st_mtime
+        except OSError:
+            return
+        if self._config_mtime is not None and abs(mtime - self._config_mtime) < 1e-6:
+            return
+        try:
+            reloaded = load_config(str(cfg_file))
+            if reloaded.tracked_wallets:
+                await self.db.sync_wallet_active_flags(reloaded.tracked_wallets, int(time.time()))
+                self.cfg.tracked_wallets = reloaded.tracked_wallets
+                logger.info(
+                    "Hot-sync tracked_wallets из %s: активных %d/%d",
+                    cfg_file,
+                    sum(1 for w in reloaded.tracked_wallets if w.is_active),
+                    len(reloaded.tracked_wallets),
+                )
+            self._config_mtime = mtime
+        except Exception as exc:
+            logger.warning("Не удалось выполнить hot-sync %s: %s", cfg_file, exc)
+
     async def poll_wallets_loop(self) -> None:
         logger.info("Запущен цикл опроса кошельков (интервал %.1f сек)", self.cfg.poll_interval_sec)
         while not self.stop_event.is_set():
             cycle_start = time.monotonic()
             try:
+                await self._maybe_hot_sync_wallets_from_config()
                 wallets = await self.db.get_active_wallets()
                 self._wallet_labels = {
                     w.address.lower(): (w.label or short_addr(w.address)) for w in wallets
@@ -518,6 +559,70 @@ class PolyCopyBot:
             return False, f"whale_open_cap ({open_cnt} >= {limit})"
         return True, "ok"
 
+    async def _check_dedup_cooldown(
+        self,
+        source_wallet: str,
+        token_id: str,
+        *,
+        include_in_flight: bool = True,
+    ) -> tuple[bool, str]:
+        """Prevent duplicate copying of split-fills for the same (whale, token) within cooldown window."""
+        cooldown = float(self.cfg.market_dedup_cooldown_sec or 0.0)
+        key = (source_wallet.strip().lower(), str(token_id))
+        now_mono = time.monotonic()
+
+        if include_in_flight and key in self._in_flight_wallet_tokens:
+            age = max(0.0, now_mono - self._in_flight_wallet_tokens[key])
+            return False, f"split_fill_in_flight ({age:.1f}s, cooldown={cooldown:.0f}s)"
+
+        if cooldown <= 0.0:
+            return True, "disabled"
+
+        last_mono = self._last_buy_monotonic.get(key)
+        if last_mono is not None:
+            age = max(0.0, now_mono - last_mono)
+            if age < cooldown:
+                return False, f"dedup_cooldown ({age:.0f}s < {cooldown:.0f}s)"
+
+        db_age = await self.db.get_recent_wallet_token_buy_age_sec(
+            self.cfg.bot_id, source_wallet, token_id
+        )
+        if db_age is not None and db_age < cooldown:
+            return False, f"dedup_cooldown ({db_age:.0f}s < {cooldown:.0f}s)"
+
+        return True, "ok"
+
+    async def _check_market_cap(
+        self,
+        condition_id: str,
+        order_usd: float,
+        *,
+        include_in_flight: bool = True,
+    ) -> tuple[bool, str]:
+        """Enforce hard per-market limits: max_buys_per_market and max_usd_per_market."""
+        max_buys = int(self.cfg.max_buys_per_market or 0)
+        max_usd = float(self.cfg.effective_max_usd_per_market)
+
+        db_buys = await self.db.get_market_open_buy_count(self.cfg.bot_id, condition_id)
+        db_cost = await self.db.get_market_open_cost(self.cfg.bot_id, condition_id)
+
+        pending_buys = self._in_flight_market_buys.get(condition_id, 0) if include_in_flight else 0
+        pending_usd = self._in_flight_market_usd.get(condition_id, 0.0) if include_in_flight else 0.0
+
+        total_buys = db_buys + pending_buys
+        total_cost = db_cost + pending_usd
+
+        if max_buys > 0 and total_buys >= max_buys:
+            return False, f"market_buys_cap ({total_buys} >= {max_buys})"
+
+        if max_usd > 0.0 and total_cost + order_usd > max_usd + 1e-9:
+            return (
+                False,
+                f"market_usd_cap (${total_cost:.2f} + ${order_usd:.2f} > ${max_usd:.2f})",
+            )
+
+        return True, "ok"
+
     async def _check_buy_filters(
         self,
         condition_id: str,
@@ -537,14 +642,6 @@ class PolyCopyBot:
                 False,
                 f"price_out_of_range (${wallet_price:.4f} not in "
                 f"[${self.cfg.min_whale_price:.2f}, ${self.cfg.max_whale_price:.2f}])",
-            )
-
-        market_cost = await self.db.get_market_open_cost(self.cfg.bot_id, condition_id)
-        if market_cost + self.cfg.trade_size_usd > self.cfg.max_market_exposure_usd + 1e-9:
-            return (
-                False,
-                f"market_limit (${market_cost:.2f} + ${self.cfg.trade_size_usd:.2f} > "
-                f"${self.cfg.max_market_exposure_usd:.2f})",
             )
 
         total_open = await self.db.get_total_open_cost(self.cfg.bot_id)
@@ -735,6 +832,66 @@ class PolyCopyBot:
                 )
             return
 
+        dedup_ok, dedup_reason = await self._check_dedup_cooldown(
+            wallet.address, token_id, include_in_flight=True
+        )
+        if not dedup_ok:
+            inserted = await self.db.record_skip(
+                bot_id=self.cfg.bot_id,
+                action="SKIP_DEDUP_COOLDOWN",
+                source_wallet=wallet.address,
+                tx_hash=tx_hash,
+                market_question=question,
+                token_id=token_id,
+                outcome=outcome,
+                wallet_price=wallet_price,
+                sim_price=None,
+                slippage_pct=None,
+                size_usd=whale_usdc,
+                note=dedup_reason,
+            )
+            if inserted:
+                logger.info(
+                    "SKIP_DEDUP_COOLDOWN [%s] %s (%s) @ $%.4f ($%.0f): %s",
+                    wallet.label,
+                    question[:50],
+                    outcome,
+                    wallet_price,
+                    whale_usdc,
+                    dedup_reason,
+                )
+            return
+
+        mkt_ok, mkt_reason = await self._check_market_cap(
+            condition_id, self.cfg.trade_size_usd, include_in_flight=True
+        )
+        if not mkt_ok:
+            inserted = await self.db.record_skip(
+                bot_id=self.cfg.bot_id,
+                action="SKIP_MARKET_CAP",
+                source_wallet=wallet.address,
+                tx_hash=tx_hash,
+                market_question=question,
+                token_id=token_id,
+                outcome=outcome,
+                wallet_price=wallet_price,
+                sim_price=None,
+                slippage_pct=None,
+                size_usd=whale_usdc,
+                note=mkt_reason,
+            )
+            if inserted:
+                logger.info(
+                    "SKIP_MARKET_CAP [%s] %s (%s) @ $%.4f ($%.0f): %s",
+                    wallet.label,
+                    question[:50],
+                    outcome,
+                    wallet_price,
+                    whale_usdc,
+                    mkt_reason,
+                )
+            return
+
         horizon_ok, horizon_reason = await self._check_market_horizon(condition_id, ev)
         if not horizon_ok:
             inserted = await self.db.record_skip(
@@ -763,7 +920,54 @@ class PolyCopyBot:
                 )
             return
 
+        # Re-check in-flight dedup/cap synchronously after async horizon await before reserving
+        dedup_ok2, dedup_reason2 = await self._check_dedup_cooldown(
+            wallet.address, token_id, include_in_flight=True
+        )
+        if not dedup_ok2:
+            await self.db.record_skip(
+                bot_id=self.cfg.bot_id,
+                action="SKIP_DEDUP_COOLDOWN",
+                source_wallet=wallet.address,
+                tx_hash=tx_hash,
+                market_question=question,
+                token_id=token_id,
+                outcome=outcome,
+                wallet_price=wallet_price,
+                sim_price=None,
+                slippage_pct=None,
+                size_usd=whale_usdc,
+                note=dedup_reason2,
+            )
+            return
+
+        mkt_ok2, mkt_reason2 = await self._check_market_cap(
+            condition_id, self.cfg.trade_size_usd, include_in_flight=True
+        )
+        if not mkt_ok2:
+            await self.db.record_skip(
+                bot_id=self.cfg.bot_id,
+                action="SKIP_MARKET_CAP",
+                source_wallet=wallet.address,
+                tx_hash=tx_hash,
+                market_question=question,
+                token_id=token_id,
+                outcome=outcome,
+                wallet_price=wallet_price,
+                sim_price=None,
+                slippage_pct=None,
+                size_usd=whale_usdc,
+                note=mkt_reason2,
+            )
+            return
+
+        wt_key = (wallet.address.lower(), str(token_id))
         self._in_flight_txs.add(tx_hash)
+        self._in_flight_wallet_tokens[wt_key] = time.monotonic()
+        self._in_flight_market_buys[condition_id] = self._in_flight_market_buys.get(condition_id, 0) + 1
+        self._in_flight_market_usd[condition_id] = (
+            self._in_flight_market_usd.get(condition_id, 0.0) + self.cfg.trade_size_usd
+        )
         logger.info(
             "Сигнал BUY от %s: %s [%s] whale=$%.0f @ $%.4f — ждём %.1f сек...",
             wallet.label,
@@ -783,6 +987,7 @@ class PolyCopyBot:
                 question=question,
                 wallet_price=wallet_price,
                 whale_usdc=whale_usdc,
+                reserved_in_flight=True,
             )
         )
 
@@ -796,7 +1001,9 @@ class PolyCopyBot:
         question: str,
         wallet_price: float,
         whale_usdc: float,
+        reserved_in_flight: bool = False,
     ) -> None:
+        wt_key = (wallet.address.lower(), str(token_id))
         try:
             await self._sleep_cancelable(self.cfg.reaction_delay_sec)
             if self.stop_event.is_set():
@@ -965,7 +1172,61 @@ class PolyCopyBot:
                     logger.info("SKIP_FILTER (после задержки) %s: %s", question[:50], reason)
                     return
 
-                committed, new_cash = await self.db.commit_buy(
+                dedup_ok, dedup_reason = await self._check_dedup_cooldown(
+                    wallet.address, token_id, include_in_flight=False
+                )
+                if not dedup_ok:
+                    await self.db.record_skip(
+                        bot_id=self.cfg.bot_id,
+                        action="SKIP_DEDUP_COOLDOWN",
+                        source_wallet=wallet.address,
+                        tx_hash=tx_hash,
+                        market_question=question,
+                        token_id=token_id,
+                        outcome=outcome,
+                        wallet_price=wallet_price,
+                        sim_price=sim.vwap_price,
+                        slippage_pct=sim.slippage_pct,
+                        size_usd=self.cfg.trade_size_usd,
+                        note=f"post_delay_{dedup_reason}",
+                    )
+                    logger.info(
+                        "SKIP_DEDUP_COOLDOWN (после задержки) [%s] %s (%s): %s",
+                        wallet.label,
+                        question[:50],
+                        outcome,
+                        dedup_reason,
+                    )
+                    return
+
+                mkt_ok, mkt_reason = await self._check_market_cap(
+                    condition_id, sim.gross_usd, include_in_flight=False
+                )
+                if not mkt_ok:
+                    await self.db.record_skip(
+                        bot_id=self.cfg.bot_id,
+                        action="SKIP_MARKET_CAP",
+                        source_wallet=wallet.address,
+                        tx_hash=tx_hash,
+                        market_question=question,
+                        token_id=token_id,
+                        outcome=outcome,
+                        wallet_price=wallet_price,
+                        sim_price=sim.vwap_price,
+                        slippage_pct=sim.slippage_pct,
+                        size_usd=self.cfg.trade_size_usd,
+                        note=f"post_delay_{mkt_reason}",
+                    )
+                    logger.info(
+                        "SKIP_MARKET_CAP (после задержки) [%s] %s (%s): %s",
+                        wallet.label,
+                        question[:50],
+                        outcome,
+                        mkt_reason,
+                    )
+                    return
+
+                committed, new_cash, reject_action, reject_reason = await self.db.commit_buy_atomic(
                     bot_id=self.cfg.bot_id,
                     source_wallet=wallet.address,
                     tx_hash=tx_hash,
@@ -979,10 +1240,41 @@ class PolyCopyBot:
                     gross_usd=sim.gross_usd,
                     shares=sim.shares,
                     fee_usd=sim.fee_usd,
+                    max_buys_per_market=self.cfg.max_buys_per_market,
+                    max_usd_per_market=self.cfg.effective_max_usd_per_market,
+                    max_total_open_usd=self.cfg.max_total_open_usd,
+                    min_cash_reserve_usd=self.cfg.min_cash_reserve_usd,
+                    dedup_cooldown_sec=self.cfg.market_dedup_cooldown_sec,
                     note=f"levels={sim.levels_used}, whale_usd={whale_usdc:.2f}",
                 )
 
+                if not committed and reject_action:
+                    await self.db.record_skip(
+                        bot_id=self.cfg.bot_id,
+                        action=reject_action,
+                        source_wallet=wallet.address,
+                        tx_hash=tx_hash,
+                        market_question=question,
+                        token_id=token_id,
+                        outcome=outcome,
+                        wallet_price=wallet_price,
+                        sim_price=sim.vwap_price,
+                        slippage_pct=sim.slippage_pct,
+                        size_usd=self.cfg.trade_size_usd,
+                        note=f"atomic_{reject_reason}",
+                    )
+                    logger.info(
+                        "%s (атомарный отказ) [%s] %s (%s): %s",
+                        reject_action,
+                        wallet.label,
+                        question[:50],
+                        outcome,
+                        reject_reason,
+                    )
+                    return
+
                 if committed:
+                    self._last_buy_monotonic[wt_key] = time.monotonic()
                     logger.info(
                         "EXECUTED BUY [%s] %s [%s]: whale=$%.4f -> vwap=$%.4f (%+.2f%%) "
                         "shares=%.2f cost=$%.2f fee=$%.2f cash=$%.2f",
@@ -1012,6 +1304,18 @@ class PolyCopyBot:
                     )
         finally:
             self._in_flight_txs.discard(tx_hash)
+            if reserved_in_flight:
+                self._in_flight_wallet_tokens.pop(wt_key, None)
+                rem_buys = self._in_flight_market_buys.get(condition_id, 0) - 1
+                if rem_buys <= 0:
+                    self._in_flight_market_buys.pop(condition_id, None)
+                else:
+                    self._in_flight_market_buys[condition_id] = rem_buys
+                rem_usd = self._in_flight_market_usd.get(condition_id, 0.0) - self.cfg.trade_size_usd
+                if rem_usd <= 1e-6:
+                    self._in_flight_market_usd.pop(condition_id, None)
+                else:
+                    self._in_flight_market_usd[condition_id] = rem_usd
 
     # ------------------------------------------------------------------
     # SELL Signal Handling
@@ -1373,17 +1677,25 @@ class PolyCopyBot:
             try:
                 snap = await self.compute_portfolio_snapshot(update_watermarks=True)
                 if snap.state.is_active:
+                    realized_eq = snap.state.cash_usd + snap.open_cost_usd
+                    realized_pnl_total = realized_eq - snap.state.initial_balance_usd
+                    mode_tag = "MTM / плавающий" if snap.unrealized_pnl_usd < -0.01 else "Факт"
                     if snap.daily_pnl_pct <= -self.cfg.daily_loss_limit_pct:
                         reason = (
-                            f"Daily loss limit breached: {snap.daily_pnl_usd:+.2f}$ "
-                            f"({snap.daily_pnl_pct:+.2f}% <= -{self.cfg.daily_loss_limit_pct:.1f}%)"
+                            f"Daily loss limit breached ({mode_tag}): "
+                            f"${snap.state.daily_start_equity_usd:,.2f} -> ${snap.equity_usd:,.2f} "
+                            f"({snap.daily_pnl_pct:+.1f}% <= -{self.cfg.daily_loss_limit_pct:.1f}%, "
+                            f"delta={snap.daily_pnl_usd:+.2f}$, realized={realized_pnl_total:+.2f}$, "
+                            f"mtm={snap.unrealized_pnl_usd:+.2f}$)"
                         )
                         await self._trigger_kill_switch(reason, snapshot=snap)
                     elif snap.drawdown_pct >= self.cfg.max_drawdown_pct:
                         reason = (
-                            f"Max drawdown breached: -{snap.drawdown_usd:.2f}$ "
-                            f"(-{snap.drawdown_pct:.2f}% >= {self.cfg.max_drawdown_pct:.1f}% from peak "
-                            f"${snap.state.peak_equity_usd:,.2f})"
+                            f"Max drawdown breached ({mode_tag}): "
+                            f"peak ${snap.state.peak_equity_usd:,.2f} -> ${snap.equity_usd:,.2f} "
+                            f"(-{snap.drawdown_pct:.1f}% >= -{self.cfg.max_drawdown_pct:.1f}%, "
+                            f"dd=-{snap.drawdown_usd:.2f}$, realized={realized_pnl_total:+.2f}$, "
+                            f"mtm={snap.unrealized_pnl_usd:+.2f}$)"
                         )
                         await self._trigger_kill_switch(reason, snapshot=snap)
             except asyncio.CancelledError:
@@ -1454,6 +1766,8 @@ class PolyCopyBot:
             f"• Пропущено встречных ставок (SKIP_OPPOSITE_SIDE): <b>{stats_24h.get('skip_opposite_side', 0)}</b>\n"
             f"• Встречная ставка бота (SKIP_CROSS_BOT_OPPOSITE): <b>{stats_24h.get('skip_cross_bot_opposite', 0)}</b>\n"
             f"• Лимит позиций кита (SKIP_WHALE_CAP): <b>{stats_24h.get('skip_whale_cap', 0)}</b>\n"
+            f"• Лимит на рынок (SKIP_MARKET_CAP): <b>{stats_24h.get('skip_market_cap', 0)}</b>\n"
+            f"• Анти-дубль сплит-филлов (SKIP_DEDUP_COOLDOWN): <b>{stats_24h.get('skip_dedup_cooldown', 0)}</b>\n"
             f"• Отсеяно фильтрами (SKIP_FILTER): <b>{stats_24h['skip_filter']}</b>"
         )
 
@@ -1550,6 +1864,8 @@ class PolyCopyBot:
             f"• Пропущено встречных ставок (SKIP_OPPOSITE_SIDE): <b>{st.get('skip_opposite_side', 0)}</b>",
             f"• Встречная ставка бота (SKIP_CROSS_BOT_OPPOSITE): <b>{st.get('skip_cross_bot_opposite', 0)}</b>",
             f"• Лимит позиций кита (SKIP_WHALE_CAP): <b>{st.get('skip_whale_cap', 0)}</b>",
+            f"• Лимит на рынок (SKIP_MARKET_CAP): <b>{st.get('skip_market_cap', 0)}</b>",
+            f"• Анти-дубль сплит-филлов (SKIP_DEDUP_COOLDOWN): <b>{st.get('skip_dedup_cooldown', 0)}</b>",
             f"• Пропущено SKIP_FILTER: <b>{st['skip_filter']}</b>",
             f"• Средний slippage по исполненным BUY: <b>{avg_buy_slip}</b>",
         ]

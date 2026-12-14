@@ -1036,6 +1036,7 @@ class TestWhaleOpenCapProtection(unittest.IsolatedAsyncioTestCase):
                 min_cash_reserve_usd=200.0,
                 max_open_positions_per_whale=5,
                 max_days_to_resolution=30.0,
+                market_dedup_cooldown_sec=0.0,
             )
             bot = PolyCopyBot(cfg)
             await bot.db.connect()
@@ -1305,5 +1306,156 @@ class TestCrossBotOppositeGuard(unittest.IsolatedAsyncioTestCase):
                 st3 = await bot.db.get_stats("poly_copy")
                 self.assertEqual(st3["buys"], 1)
                 self.assertEqual(st3["skip_cross_bot_opposite"], 2)
+            finally:
+                await bot.db.close()
+
+
+class TestMarketCapAndDedupProtection(unittest.IsolatedAsyncioTestCase):
+    async def test_split_fill_dedup_and_atomic_race_prevents_double_buy(self) -> None:
+        """Reproduces Dec 14 01:51 Limousin Celtics split-fill: 2 fills in same second -> strictly 1 BUY."""
+        from bot_poly_copy import PolyCopyBot
+        from src.db import TrackedWallet
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = BotConfig(
+                bot_id="poly_copy",
+                db_path=str(Path(tmpdir) / "sim_bots.db"),
+                reaction_delay_sec=0.05,
+                trade_size_usd=40.0,
+                max_buys_per_market=2,
+                max_usd_per_market=80.0,
+                market_dedup_cooldown_sec=90.0,
+                max_days_to_resolution=30.0,
+            )
+            bot = PolyCopyBot(cfg)
+            await bot.db.connect()
+            try:
+                await bot.db.ensure_bot_state(cfg.bot_id, 2000.0, "2026-12-14")
+                end_soon = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%dT23:59:59Z")
+
+                class _FakeBookAPI:
+                    async def get_market_end_date(self, _cid: str) -> str:
+                        return end_soon
+
+                    async def get_orderbook(self, _token_id: str) -> dict[str, list[dict[str, str]]]:
+                        return {
+                            "asks": [{"price": "0.46", "size": "1000"}],
+                            "bids": [{"price": "0.45", "size": "1000"}],
+                        }
+
+                bot.api = _FakeBookAPI()  # type: ignore[assignment]
+                limousin = TrackedWallet("0x32bb3f0f842da76d3c3bba7d6d76376334733c1a", "Limousin · Спорт", True, 0)
+
+                # Two split fills of the same whale order arrive in the exact same second
+                ev1 = {
+                    "transaction_hash": "0xtx_celtics_split_1",
+                    "condition_id": "0xcond_celtics",
+                    "token_id": "tok_celtics",
+                    "outcome": "Celtics",
+                    "title": "Spread: Celtics (-8.5)",
+                    "price": 0.46,
+                    "usdc_size": 531.60,
+                }
+                ev2 = {
+                    "transaction_hash": "0xtx_celtics_split_2",
+                    "condition_id": "0xcond_celtics",
+                    "token_id": "tok_celtics",
+                    "outcome": "Celtics",
+                    "title": "Spread: Celtics (-8.5)",
+                    "price": 0.46,
+                    "usdc_size": 605.83,
+                }
+
+                await bot._handle_whale_buy(limousin, ev1)
+                await bot._handle_whale_buy(limousin, ev2)
+                if bot._bg_tasks:
+                    await asyncio.gather(*list(bot._bg_tasks))
+
+                st = await bot.db.get_stats("poly_copy")
+                self.assertEqual(st["buys"], 1)
+                self.assertEqual(st["skip_dedup_cooldown"], 1)
+                bstate = await bot.db.get_bot_state("poly_copy")
+                assert bstate is not None
+                self.assertAlmostEqual(bstate.cash_usd, 1960.0, places=2)
+
+                # Direct concurrent _execute_delayed_buy calls (bypassing pre-delay) ALSO deduplicated atomically!
+                await asyncio.gather(
+                    bot._execute_delayed_buy(
+                        limousin, "0xtx_celtics_direct_1", "0xcond_celtics", "tok_celtics", "Celtics", "Spread: Celtics (-8.5)", 0.46, 500.0
+                    ),
+                    bot._execute_delayed_buy(
+                        limousin, "0xtx_celtics_direct_2", "0xcond_celtics", "tok_celtics", "Celtics", "Spread: Celtics (-8.5)", 0.46, 500.0
+                    ),
+                )
+                st2 = await bot.db.get_stats("poly_copy")
+                self.assertEqual(st2["buys"], 1)
+                self.assertEqual(st2["skip_dedup_cooldown"], 3)
+                bstate2 = await bot.db.get_bot_state("poly_copy")
+                assert bstate2 is not None
+                self.assertAlmostEqual(bstate2.cash_usd, 1960.0, places=2)
+            finally:
+                await bot.db.close()
+
+    async def test_max_buys_per_market_and_auto_2x_usd_cap(self) -> None:
+        """Verifies max_buys_per_market=2 and max_usd_per_market auto-scaling (2*base_stake: $5 -> $10)."""
+        from bot_poly_copy import PolyCopyBot
+        from src.db import TrackedWallet
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Live-like micro config: trade_size_usd=$5, max_usd_per_market=None -> auto $10 cap!
+            cfg = BotConfig(
+                bot_id="poly_copy",
+                db_path=str(Path(tmpdir) / "sim_live_cap.db"),
+                reaction_delay_sec=0.0,
+                initial_balance_usd=200.0,
+                trade_size_usd=5.0,
+                max_buys_per_market=2,
+                max_usd_per_market=None,
+                market_dedup_cooldown_sec=0.0,
+                max_total_open_usd=140.0,
+                min_cash_reserve_usd=40.0,
+                max_days_to_resolution=30.0,
+            )
+            self.assertAlmostEqual(cfg.effective_max_usd_per_market, 10.0)
+            bot = PolyCopyBot(cfg)
+            await bot.db.connect()
+            try:
+                await bot.db.ensure_bot_state(cfg.bot_id, 200.0, "2026-12-14")
+                end_soon = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%dT23:59:59Z")
+
+                class _FakeBookAPI:
+                    async def get_market_end_date(self, _cid: str) -> str:
+                        return end_soon
+
+                    async def get_orderbook(self, _token_id: str) -> dict[str, list[dict[str, str]]]:
+                        return {"asks": [{"price": "0.50", "size": "500"}], "bids": [{"price": "0.49", "size": "500"}]}
+
+                bot.api = _FakeBookAPI()  # type: ignore[assignment]
+                corgii = TrackedWallet("0x79ae097215202b5d01f98e4479fb219102469a4a", "CORGII · Киберспорт", True, 0)
+
+                for idx in range(1, 5):
+                    await bot._handle_whale_buy(
+                        corgii,
+                        {
+                            "transaction_hash": f"0xtx_dota_{idx}",
+                            "condition_id": "0xcond_dota_g3",
+                            "token_id": "tok_liquid",
+                            "outcome": "Team Liquid",
+                            "title": "Dota 2: Game 3",
+                            "price": 0.50,
+                            "usdc_size": 1000.0,
+                        },
+                    )
+                    if bot._bg_tasks:
+                        await asyncio.gather(*list(bot._bg_tasks))
+
+                st = await bot.db.get_stats("poly_copy")
+                self.assertEqual(st["buys"], 2)
+                self.assertEqual(st["skip_market_cap"], 2)
+                self.assertEqual(await bot.db.get_market_open_buy_count("poly_copy", "0xcond_dota_g3"), 2)
+                self.assertAlmostEqual(await bot.db.get_market_open_cost("poly_copy", "0xcond_dota_g3"), 10.0, places=2)
+                bstate = await bot.db.get_bot_state("poly_copy")
+                assert bstate is not None
+                self.assertAlmostEqual(bstate.cash_usd, 190.0, places=2)
             finally:
                 await bot.db.close()

@@ -35,6 +35,10 @@ export function humanActionLabel(action: string | null | undefined, t: Translati
       return m.skipOppositeSide;
     case 'SKIP_WHALE_CAP':
       return m.skipWhaleCap;
+    case 'SKIP_MARKET_CAP':
+      return m.skipMarketCap;
+    case 'SKIP_DEDUP_COOLDOWN':
+      return m.skipDedupCooldown;
     case 'SKIP_SHORT_TERM':
       return m.skipShortTerm;
     case 'SKIP_ASSET_CAP':
@@ -91,6 +95,10 @@ export function humanSkipDescription(action: string | null | undefined, t: Trans
       return d.oppositeSide;
     case 'SKIP_WHALE_CAP':
       return d.whaleCap;
+    case 'SKIP_MARKET_CAP':
+      return d.marketCap;
+    case 'SKIP_DEDUP_COOLDOWN':
+      return d.dedupCooldown;
     case 'SKIP_SHORT_TERM':
       return d.shortTerm;
     case 'SKIP_ASSET_CAP':

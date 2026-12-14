@@ -16,7 +16,7 @@
   "min_book_liquidity_usd": 150.0,
   "min_entry_price": 0.15,
   "max_entry_price": 0.85,
-  "min_edge": 0.045,
+  "min_edge": 0.025,
   "max_suspect_edge": 0.25,
   "kelly_fraction": 0.25,
   "min_trade_usd": 10.0,

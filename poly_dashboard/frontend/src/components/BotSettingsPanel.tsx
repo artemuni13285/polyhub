@@ -29,12 +29,14 @@ function formatFieldUnit(
   unit: BotSettingField['unit'],
   unitDays: string,
   unitCount: string,
-  unitHours: string
+  unitHours: string,
+  unitSec: string
 ): string {
   if (unit === 'USD') return '$';
   if (unit === '%') return '%';
   if (unit === 'days') return unitDays;
   if (unit === 'hours') return unitHours;
+  if (unit === 'sec') return unitSec;
   return unitCount;
 }
 
@@ -43,7 +45,8 @@ function formatFieldVal(
   field: BotSettingField,
   unitDays: string,
   unitCount: string,
-  unitHours: string
+  unitHours: string,
+  unitSec: string
 ): string {
   if (val === null || val === undefined || !Number.isFinite(val)) return '—';
   const numStr = field.value_type === 'int' ? String(Math.round(val)) : String(Number(val.toFixed(2)));
@@ -51,6 +54,7 @@ function formatFieldVal(
   if (field.unit === '%') return `${numStr}%`;
   if (field.unit === 'days') return `${numStr} ${unitDays}`;
   if (field.unit === 'hours') return `${numStr} ${unitHours}`;
+  if (field.unit === 'sec') return `${numStr} ${unitSec}`;
   return `${numStr} ${unitCount}`;
 }
 
@@ -182,6 +186,18 @@ export const BotSettingsPanel: React.FC<BotSettingsPanelProps> = ({
       parsedValues.max_market_exposure_usd > parsedValues.max_total_exposure_usd
     ) {
       crossError = 'max_market_exposure_usd ≤ max_total_exposure_usd';
+    } else if (
+      parsedValues.max_position_usd !== undefined &&
+      parsedValues.max_usd_per_market !== undefined &&
+      parsedValues.max_position_usd > parsedValues.max_usd_per_market
+    ) {
+      crossError = 'max_position_usd ≤ max_usd_per_market';
+    } else if (
+      parsedValues.max_usd_per_market !== undefined &&
+      parsedValues.max_total_exposure_usd !== undefined &&
+      parsedValues.max_usd_per_market > parsedValues.max_total_exposure_usd
+    ) {
+      crossError = 'max_usd_per_market ≤ max_total_exposure_usd';
     } else if (
       parsedValues.confirmed_min_net_edge_pct !== undefined &&
       parsedValues.catalyst_min_net_edge_pct !== undefined &&
@@ -379,7 +395,7 @@ export const BotSettingsPanel: React.FC<BotSettingsPanelProps> = ({
                     field.key === 'max_exposure_sol_usd' ||
                     field.key === 'min_cash_reserve_usd');
                 const pctOfDeposit = showDepositPct ? (numVal / depositUsd) * 100 : null;
-                const unitBadge = formatFieldUnit(field.unit, bs.unitDays, bs.unitCount, t.time.hourShort);
+                const unitBadge = formatFieldUnit(field.unit, bs.unitDays, bs.unitCount, t.time.hourShort, bs.unitSec || 'сек');
 
                 return (
                   <div
@@ -404,7 +420,7 @@ export const BotSettingsPanel: React.FC<BotSettingsPanelProps> = ({
                       </label>
                       {isChanged && (
                         <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-700 dark:text-sky-300 shrink-0">
-                          {formatFieldVal(field.value, field, bs.unitDays, bs.unitCount, t.time.hourShort)} →
+                          {formatFieldVal(field.value, field, bs.unitDays, bs.unitCount, t.time.hourShort, bs.unitSec || 'сек')} →
                         </span>
                       )}
                     </div>
@@ -633,11 +649,11 @@ export const BotSettingsPanel: React.FC<BotSettingsPanelProps> = ({
                       </span>
                       <span className="font-mono">
                         <span className="text-slate-400">
-                          {formatFieldVal(f.value, f, bs.unitDays, bs.unitCount, t.time.hourShort)}
+                          {formatFieldVal(f.value, f, bs.unitDays, bs.unitCount, t.time.hourShort, bs.unitSec || 'сек')}
                         </span>{' '}
                         →{' '}
                         <strong className="text-blue-600 dark:text-sky-300">
-                          {formatFieldVal(newVal, f, bs.unitDays, bs.unitCount, t.time.hourShort)}
+                          {formatFieldVal(newVal, f, bs.unitDays, bs.unitCount, t.time.hourShort, bs.unitSec || 'сек')}
                         </strong>
                       </span>
                     </div>

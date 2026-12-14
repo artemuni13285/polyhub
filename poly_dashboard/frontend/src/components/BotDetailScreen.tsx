@@ -24,6 +24,7 @@ import { useI18n } from '../i18n';
 import type {
   BotData,
   CryptoAssetExposure,
+  DashboardSnapshot,
   NewsSignalItem,
   PositionItem,
   RssFeedItem,
@@ -61,6 +62,7 @@ import { BotIcon } from './BotIcon';
 import { BotSettingsPanel } from './BotSettingsPanel';
 import { GlassTooltip } from './GlassTooltip';
 import { OpenPositionsTable, SettlementCell } from './OpenPositionsTable';
+import { TopWhalesPreviewCard, WhaleRatingSection } from './WhaleRatingSection';
 
 const ClosedStatusBadge: React.FC<{ kind: ClosedOutcomeKind }> = ({ kind }) => {
   const { t } = useI18n();
@@ -244,10 +246,11 @@ const StrategyFinancialsCard: React.FC<{ bot: BotData }> = ({ bot }) => {
 interface BotDetailScreenProps {
   bot: BotData;
   countdownNowMs: number;
-  initialTab?: 'overview' | 'settings';
+  initialTab?: 'overview' | 'whales' | 'settings';
   onBack: () => void;
   onRequestToggleBot: (bot: BotData) => void;
   onSnapshotRefresh?: () => void;
+  onSnapshotUpdated?: (snapshot: DashboardSnapshot) => void;
 }
 
 export const BotDetailScreen: React.FC<BotDetailScreenProps> = ({
@@ -257,11 +260,12 @@ export const BotDetailScreen: React.FC<BotDetailScreenProps> = ({
   onBack,
   onRequestToggleBot,
   onSnapshotRefresh,
+  onSnapshotUpdated,
 }) => {
   const { t, botName, botSubtitle } = useI18n();
   const m = bot.metrics;
   const isActive = bot.state?.is_active;
-  const [activeTab, setActiveTab] = useState<'overview' | 'settings'>(initialTab);
+  const [activeTab, setActiveTab] = useState<'overview' | 'whales' | 'settings'>(initialTab);
 
   useEffect(() => {
     setActiveTab(initialTab);
@@ -270,6 +274,7 @@ export const BotDetailScreen: React.FC<BotDetailScreenProps> = ({
   const supportsSettings = ['poly_weather', 'poly_copy', 'poly_crypto', 'poly_sport', 'poly_news'].includes(
     bot.module_type
   );
+  const supportsWhaleRating = bot.module_type === 'poly_copy';
 
   return (
     <div className="space-y-6">
@@ -349,6 +354,21 @@ export const BotDetailScreen: React.FC<BotDetailScreenProps> = ({
                 >
                   {t.botSettings.tabOverview}
                 </button>
+                {supportsWhaleRating && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('whales')}
+                    data-testid="tab-whale-rating"
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-semibold transition-all focus:outline-none ${
+                      activeTab === 'whales'
+                        ? 'bg-white dark:bg-blue-600 text-slate-900 dark:text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    <Trophy size={13} />
+                    <span>{t.whaleRating.tabLabel}</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setActiveTab('settings')}
@@ -446,10 +466,23 @@ export const BotDetailScreen: React.FC<BotDetailScreenProps> = ({
           onRequestToggleBot={onRequestToggleBot}
           onSettingsApplied={onSnapshotRefresh}
         />
+      ) : activeTab === 'whales' && supportsWhaleRating ? (
+        <WhaleRatingSection
+          botId={bot.id}
+          wallets={bot.details?.wallets || []}
+          onSnapshotUpdated={onSnapshotUpdated}
+          onSnapshotRefresh={onSnapshotRefresh}
+        />
       ) : (
         <>
           <StrategyFinancialsCard bot={bot} />
-          {bot.module_type === 'poly_copy' && <PolyCopyModule bot={bot} nowMs={countdownNowMs} />}
+          {bot.module_type === 'poly_copy' && (
+            <PolyCopyModule
+              bot={bot}
+              nowMs={countdownNowMs}
+              onOpenWhalesTab={() => setActiveTab('whales')}
+            />
+          )}
           {bot.module_type === 'poly_weather' && (
             <PolyWeatherModule bot={bot} nowMs={countdownNowMs} />
           )}
@@ -471,20 +504,17 @@ export const BotDetailScreen: React.FC<BotDetailScreenProps> = ({
 
 /* 1. POLY_COPY MODULE */
 
-const PolyCopyModule: React.FC<{ bot: BotData; nowMs: number }> = ({ bot, nowMs }) => {
+const PolyCopyModule: React.FC<{
+  bot: BotData;
+  nowMs: number;
+  onOpenWhalesTab: () => void;
+}> = ({ bot, nowMs, onOpenWhalesTab }) => {
   const { t } = useI18n();
   const wallets: WalletStat[] = bot.details?.wallets || [];
   const tradesLog: Array<Record<string, any>> = bot.details?.trades_log || [];
   const [posTab, setPosTab] = useState<'open' | 'closed'>('open');
   const [actionFilter, setActionFilter] = useState<string>('all');
-  const [copiedAddr, setCopiedAddr] = useState<string | null>(null);
   const [expandedCopyTech, setExpandedCopyTech] = useState<Record<string, boolean>>({});
-
-  const handleCopy = (addr: string) => {
-    navigator.clipboard?.writeText(addr);
-    setCopiedAddr(addr);
-    setTimeout(() => setCopiedAddr(null), 1500);
-  };
 
   const skipsCount = useMemo(
     () =>
@@ -505,119 +535,7 @@ const PolyCopyModule: React.FC<{ bot: BotData; nowMs: number }> = ({ bot, nowMs 
 
   return (
     <div className="space-y-6">
-      <section className="glass-card overflow-hidden">
-        <div className="p-5 border-b border-slate-200/60 dark:border-white/10">
-          <h3 className="text-base font-bold text-slate-900 dark:text-white">
-            {t.botDetail.whalesTitle} ({wallets.length})
-          </h3>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            {t.botDetail.whalesSubtitle}
-          </p>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs">
-            <thead>
-              <tr className="border-b border-slate-200/60 dark:border-white/10 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 bg-white/30 dark:bg-white/[0.03]">
-                <th className="py-3 px-4">{t.botDetail.colWhale}</th>
-                <th className="py-3 px-3">{t.botDetail.colStatus}</th>
-                <th className="py-3 px-3 text-right">{t.botDetail.colOpen}</th>
-                <th className="py-3 px-3 text-right">{t.actions.buy}</th>
-                <th className="py-3 px-3 text-right">{t.actions.skipSlippage}</th>
-                <th className="py-3 px-3 text-right">W / L</th>
-                <th className="py-3 px-3 text-right">{t.botDetail.colAvgSlip}</th>
-                <th className="py-3 px-4 text-right">{t.botDetail.colPnl}</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200/50 dark:divide-white/[0.07] tabular-nums">
-              {wallets.map((w) => {
-                const labelParts = String(w.label || '').split(' · ');
-                const whaleName = labelParts[0] || w.label;
-                const whaleCategory = labelParts.length > 1 ? labelParts.slice(1).join(' · ') : '';
-                const catCls = whaleCategory.includes('Кибер')
-                  ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-400/30'
-                  : whaleCategory.includes('Спорт')
-                    ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-400/30'
-                    : whaleCategory.includes('Событ')
-                      ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-400/30'
-                      : whaleCategory.includes('Крипт')
-                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-400/30'
-                        : 'bg-slate-500/15 text-slate-600 dark:text-slate-300 border-slate-400/25';
-                return (
-                <tr key={w.address} className="hover:bg-white/45 dark:hover:bg-white/[0.04]">
-                  <td className="py-3 px-4">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-semibold text-slate-900 dark:text-white">{whaleName}</span>
-                      {whaleCategory && (
-                        <span
-                          className={`inline-flex px-1.5 py-0.5 rounded-md text-[10px] font-medium border ${catCls}`}
-                        >
-                          {whaleCategory}
-                        </span>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleCopy(w.address)}
-                      className="inline-flex items-center gap-1 text-[11px] font-mono text-slate-500 hover:text-blue-400 mt-0.5"
-                      title={w.address}
-                    >
-                      <span>{shortAddress(w.address)}</span>
-                      {copiedAddr === w.address ? (
-                        <Check size={11} className="text-emerald-500" />
-                      ) : (
-                        <Copy size={11} />
-                      )}
-                    </button>
-                  </td>
-                  <td className="py-3 px-3">
-                    <span
-                      className={`inline-flex px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
-                        w.is_active
-                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-400/30'
-                          : 'bg-slate-500/15 text-slate-500 border-slate-500/20'
-                      }`}
-                    >
-                      {w.is_active ? t.botDetail.whaleActive : t.botDetail.whaleOff}
-                    </span>
-                  </td>
-                  <td className="py-3 px-3 text-right text-slate-700 dark:text-slate-200">
-                    {w.open_positions_count > 0
-                      ? `${w.open_positions_count} (${fmtUsd(w.open_cost_usd, 0)})`
-                      : '0'}
-                  </td>
-                  <td className="py-3 px-3 text-right font-semibold text-emerald-600 dark:text-emerald-400">
-                    {w.buys}
-                  </td>
-                  <td className="py-3 px-3 text-right font-medium text-amber-600 dark:text-amber-400">
-                    {w.skip_slippage}
-                  </td>
-                  <td className="py-3 px-3 text-right text-slate-700 dark:text-slate-200">
-                    {w.wins}W / {w.losses}L
-                    {w.wins + w.losses > 0 && (
-                      <span className="text-[10px] text-slate-400 ml-1">
-                        ({w.win_rate_pct.toFixed(0)}%)
-                      </span>
-                    )}
-                  </td>
-                  <td className="py-3 px-3 text-right text-slate-600 dark:text-slate-300">
-                    {w.avg_buy_slippage_pct !== null ? `${w.avg_buy_slippage_pct.toFixed(2)}%` : '—'}
-                  </td>
-                  <td className="py-3 px-4 text-right">
-                    <div className={`font-semibold ${pnlColorClass(w.total_pnl_usd)}`}>
-                      {fmtSignedUsd(w.total_pnl_usd)}
-                    </div>
-                    <div className="text-[10px] text-slate-400">
-                      {t.botDetail.realizedShort} {fmtSignedUsd(w.realized_pnl_usd)} ·{' '}
-                      {t.botDetail.openShort} {fmtSignedUsd(w.unrealized_pnl_usd)}
-                    </div>
-                  </td>
-                </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      </section>
+      <TopWhalesPreviewCard wallets={wallets} onOpenFullRating={onOpenWhalesTab} />
 
       <PositionsSwitcher
         openPositions={bot.open_positions}

@@ -14,15 +14,26 @@ import json
 import logging
 import os
 import sqlite3
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import httpx
 
 from .config import BotTarget
+
+for _cand in (Path("/app"), Path(__file__).resolve().parents[2], Path(__file__).resolve().parents[1]):
+    _s = str(_cand)
+    if (_cand / "ai_analyst").is_dir() and _s not in sys.path:
+        sys.path.insert(0, _s)
+try:
+    from ai_analyst.whale_rating import enrich_and_rank_whales as _enrich_and_rank_whales
+except Exception:
+    _enrich_and_rank_whales = None  # type: ignore[assignment]
 
 logger = logging.getLogger("poly_tg_hub.reader")
 
@@ -193,6 +204,8 @@ class BotSnapshot:
     display_status: str = "paused"  # active | paused | standby
     initial_balance_usd: float = 2000.0
     cash_usd: float = 0.0
+    peak_equity_usd: float = 2000.0
+    daily_start_equity_usd: float = 2000.0
     open_cost_usd: float = 0.0
     open_mtm_value_usd: float = 0.0
     realized_equity_usd: float = 0.0
@@ -544,6 +557,10 @@ class TelemetryReader:
 
             snap.initial_balance_usd = round(safe_float(st.get("initial_balance_usd"), 2000.0), 2)
             snap.cash_usd = round(safe_float(st.get("cash_usd"), 0.0), 2)
+            snap.peak_equity_usd = round(safe_float(st.get("peak_equity_usd"), snap.initial_balance_usd), 2)
+            snap.daily_start_equity_usd = round(
+                safe_float(st.get("daily_start_equity_usd"), snap.initial_balance_usd), 2
+            )
             snap.is_active = bool(st.get("is_active", 0))
             snap.pause_reason = st.get("pause_reason")
             snap.display_status = "active" if snap.is_active else "paused"
@@ -680,9 +697,19 @@ class TelemetryReader:
 
             # Strategy-specific profile extras
             if target.module_type == "poly_copy" and "trades_log" in tbls:
+                tracked_active: dict[str, bool] = {}
+                if "tracked_wallets" in tbls:
+                    for tr in conn.execute("SELECT LOWER(address) AS a, label, is_active FROM tracked_wallets").fetchall():
+                        addr_l = str(tr["a"])
+                        tracked_active[addr_l] = bool(tr["is_active"])
+                        wallet_labels.setdefault(addr_l, str(tr["label"] or addr_l[:10]))
+
                 w_rows = conn.execute(
                     """
                     SELECT LOWER(source_wallet) AS wallet,
+                           SUM(CASE WHEN action = 'BUY' THEN 1 ELSE 0 END) AS buys,
+                           SUM(CASE WHEN action = 'SKIP_SLIPPAGE' THEN 1 ELSE 0 END) AS skip_slippage,
+                           AVG(CASE WHEN action = 'BUY' THEN slippage_pct END) AS avg_buy_slippage_pct,
                            SUM(CASE WHEN action IN ('SELL', 'RESOLVE') AND pnl_usd > 0 THEN 1 ELSE 0 END) AS wins,
                            SUM(CASE WHEN action IN ('SELL', 'RESOLVE') AND pnl_usd < 0 THEN 1 ELSE 0 END) AS losses,
                            COALESCE(SUM(CASE WHEN action IN ('SELL', 'RESOLVE') THEN pnl_usd ELSE 0.0 END), 0.0) AS realized_pnl
@@ -692,18 +719,70 @@ class TelemetryReader:
                     """,
                     (target.id,),
                 ).fetchall()
+                w_log_map = {str(wr["wallet"]): dict(wr) for wr in w_rows}
+
+                # Aggregate unique markets, closed_markets, closed turnover, and W/L from enriched positions
+                pos_by_w: dict[str, dict[str, Any]] = {}
+                for p in snap.open_positions:
+                    wa = p.source_wallet
+                    if not wa:
+                        continue
+                    ent = pos_by_w.setdefault(
+                        wa,
+                        {"all_conds": set(), "closed_conds": set(), "closed_turn": 0.0, "c_wins": 0, "c_losses": 0, "open_cnt": 0, "closed_cnt": 0},
+                    )
+                    if p.condition_id:
+                        ent["all_conds"].add(p.condition_id)
+                    ent["open_cnt"] += 1
+                for p in snap.closed_positions:
+                    wa = p.source_wallet
+                    if not wa:
+                        continue
+                    ent = pos_by_w.setdefault(
+                        wa,
+                        {"all_conds": set(), "closed_conds": set(), "closed_turn": 0.0, "c_wins": 0, "c_losses": 0, "open_cnt": 0, "closed_cnt": 0},
+                    )
+                    if p.condition_id:
+                        ent["all_conds"].add(p.condition_id)
+                        ent["closed_conds"].add(p.condition_id)
+                    ent["closed_turn"] += float(p.entry_cost_usd or p.cost_usd or 0.0)
+                    ent["closed_cnt"] += 1
+                    if p.realized_pnl_usd is not None:
+                        if p.realized_pnl_usd > 0.004:
+                            ent["c_wins"] += 1
+                        else:
+                            ent["c_losses"] += 1
+
+                all_w_addrs = set(tracked_active.keys()) | set(w_log_map.keys()) | set(pos_by_w.keys())
                 whales_list: list[dict[str, Any]] = []
-                for wr in w_rows:
-                    wa = str(wr["wallet"])
+                for wa in sorted(all_w_addrs):
+                    wr = w_log_map.get(wa, {})
+                    pe = pos_by_w.get(wa, {})
+                    wins_n = pe["c_wins"] if pe.get("closed_cnt", 0) > 0 else safe_int(wr.get("wins"))
+                    losses_n = pe["c_losses"] if pe.get("closed_cnt", 0) > 0 else safe_int(wr.get("losses"))
+                    realized_val = round(safe_float(wr.get("realized_pnl")), 2)
+                    avg_sl_raw = wr.get("avg_buy_slippage_pct")
                     whales_list.append(
                         {
                             "address": wa,
                             "label": wallet_labels.get(wa, wa[:10]),
-                            "wins": safe_int(wr["wins"]),
-                            "losses": safe_int(wr["losses"]),
-                            "realized_pnl": round(safe_float(wr["realized_pnl"]), 2),
+                            "is_active": tracked_active.get(wa, False),
+                            "buys": safe_int(wr.get("buys")),
+                            "skip_slippage": safe_int(wr.get("skip_slippage")),
+                            "avg_buy_slippage_pct": round(safe_float(avg_sl_raw), 3) if avg_sl_raw is not None else None,
+                            "unique_markets": len(pe.get("all_conds", set())),
+                            "closed_markets": len(pe.get("closed_conds", set())),
+                            "closed_positions_count": pe.get("closed_cnt", 0),
+                            "open_positions_count": pe.get("open_cnt", 0),
+                            "closed_turnover_usd": round(pe.get("closed_turn", 0.0), 2),
+                            "wins": wins_n,
+                            "losses": losses_n,
+                            "realized_pnl": realized_val,
+                            "realized_pnl_usd": realized_val,
                             "unrealized_pnl": 0.0,
-                            "total_pnl": round(safe_float(wr["realized_pnl"]), 2),
+                            "unrealized_pnl_usd": 0.0,
+                            "total_pnl": realized_val,
+                            "total_pnl_usd": realized_val,
                         }
                     )
                 snap.top_whales = whales_list
@@ -763,8 +842,13 @@ class TelemetryReader:
                 for w in b.top_whales:
                     u = round(whale_unreal.get(w["address"], 0.0), 2)
                     w["unrealized_pnl"] = u
+                    w["unrealized_pnl_usd"] = u
                     w["total_pnl"] = round(w["realized_pnl"] + u, 2)
-                b.top_whales.sort(key=lambda x: x["total_pnl"], reverse=True)
+                    w["total_pnl_usd"] = w["total_pnl"]
+                if _enrich_and_rank_whales is not None:
+                    _enrich_and_rank_whales(b.top_whales)
+                else:
+                    b.top_whales.sort(key=lambda x: x["total_pnl"], reverse=True)
 
             b.open_cost_usd = round(b_open_cost, 2)
             b.open_mtm_value_usd = round(b_open_mtm, 2)

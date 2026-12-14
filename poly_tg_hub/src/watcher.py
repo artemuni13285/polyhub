@@ -222,18 +222,38 @@ class EventWatcher:
                     await self.send_alert(ev.text, ev.reply_markup)
 
             # 2. Process new BUY / SELL / RESOLVE / TAKE_PROFIT rows
-            cash_usd = float(info["cash_usd"])
+            final_cash_usd = float(info["cash_usd"])
             realized_eq = float(info["realized_equity_usd"])
-            for row in info.get("rows") or []:
-                action = str(row.get("action") or "").upper()
-                if not self.state_db.should_notify_trade(target.id, action):
-                    continue
+            rows = list(info.get("rows") or [])
+            # Reconstruct sequential cash_after per row when multiple fills commit in one poll batch
+            net_cash_delta_remaining = 0.0
+            for r_item in rows:
+                r_act = str(r_item.get("action") or "").upper()
+                r_sz = safe_float(r_item.get("size_usd"))
+                r_fee = safe_float(r_item.get("fee_usd"))
+                if r_act == "BUY":
+                    net_cash_delta_remaining -= r_sz
+                elif r_act in ("RESOLVE", "SELL", "TAKE_PROFIT"):
+                    net_cash_delta_remaining += max(0.0, r_sz - r_fee)
+            running_cash = final_cash_usd - net_cash_delta_remaining
 
-                market, outcome, price = _format_market_from_log_row(target, row)
+            for row in rows:
+                action = str(row.get("action") or "").upper()
                 size_usd = safe_float(row.get("size_usd"))
                 shares = safe_float(row.get("shares"))
                 fee_usd = safe_float(row.get("fee_usd"))
                 pnl_usd = safe_float(row.get("pnl_usd"))
+
+                if action == "BUY":
+                    running_cash -= size_usd
+                elif action in ("RESOLVE", "SELL", "TAKE_PROFIT"):
+                    running_cash += max(0.0, size_usd - fee_usd)
+
+                if not self.state_db.should_notify_trade(target.id, action):
+                    continue
+
+                market, outcome, price = _format_market_from_log_row(target, row)
+                row_cash = max(0.0, running_cash) if len(rows) > 1 else final_cash_usd
 
                 if action == "BUY":
                     edge_raw = row.get("net_edge")
@@ -245,7 +265,7 @@ class EventWatcher:
                         size_usd=size_usd,
                         price=price,
                         shares=shares,
-                        cash_usd=cash_usd,
+                        cash_usd=row_cash,
                         edge=edge,
                         whale_label=str(row.get("_whale_label") or ""),
                     )

@@ -83,6 +83,10 @@ class BotSettingsUpdateRequest(BaseModel):
     restart_container: bool = False
 
 
+class WhaleToggleRequest(BaseModel):
+    is_active: bool
+
+
 class AssistantChatRequest(BaseModel):
     message: str
 
@@ -607,6 +611,38 @@ def create_app(
             if res.get("restarted"):
                 await mgr.refresh(force=True)
             return res
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/api/bots/{bot_id}/whales/{address}/toggle")
+    async def api_toggle_copy_whale(
+        bot_id: str,
+        address: str,
+        body: WhaleToggleRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        _session, user = _require_auth(request)
+        user_label = f"{user.get('first_name', '')} {user.get('last_name', '')}".strip() or str(
+            user.get("email") or "user"
+        )
+        try:
+            toggle_res = await bot_settings.toggle_copy_whale(
+                bot_id,
+                address=address,
+                is_active=body.is_active,
+                user_id=user.get("id"),
+                user_label=user_label,
+            )
+            snapshot = await mgr.refresh(force=True)
+            return {
+                "ok": True,
+                "whale": toggle_res,
+                "snapshot": snapshot,
+            }
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:

@@ -8,6 +8,7 @@ from .facts import (
     render_facts_json,
 )
 from .vertex_client import VertexAIError, VertexChatClient, VertexConfig
+from .whale_rating import compute_whale_rating, enrich_and_rank_whales
 
 __all__ = [
     "AnalystReply",
@@ -20,5 +21,7 @@ __all__ = [
     "build_daily_brief_prompt",
     "build_facts_from_snapshot",
     "build_facts_from_sqlite",
+    "compute_whale_rating",
+    "enrich_and_rank_whales",
     "render_facts_json",
 ]

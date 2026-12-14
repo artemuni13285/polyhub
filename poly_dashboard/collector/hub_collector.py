@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import importlib.util
 import json
 import os
 import sqlite3
@@ -22,8 +23,31 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
+
+
+def _load_whale_rating_module() -> Any:
+    """Load pure-stdlib whale_rating.py without importing ai_analyst/__init__.py (which needs httpx)."""
+    candidates = [
+        Path(__file__).resolve().parent / "ai_analyst" / "whale_rating.py",
+        Path("/app/ai_analyst/whale_rating.py"),
+    ]
+    if len(Path(__file__).resolve().parents) >= 3:
+        candidates.append(Path(__file__).resolve().parents[2] / "ai_analyst" / "whale_rating.py")
+    for p in candidates:
+        if p.is_file():
+            spec = importlib.util.spec_from_file_location("_polyhub_whale_rating", str(p))
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod
+    raise RuntimeError(f"whale_rating.py not found in {candidates}")
+
+
+_whale_rating_mod = _load_whale_rating_module()
+enrich_and_rank_whales = _whale_rating_mod.enrich_and_rank_whales
 
 TOMSK_TZ = ZoneInfo("Asia/Tomsk")
 
@@ -1182,6 +1206,75 @@ def collect_poly_copy(
         # Compute exact closed-position financials directly from FULL trades_log (no LIMIT cutoff)
         enrich_closed_positions_from_trades_log(conn, bot_id, closed_positions, log_table="trades_log")
 
+        # Optional category metadata from poly_copy/config.json
+        wallet_categories: dict[str, str] = {}
+        cfg_path_raw = str((bot_cfg.get("extra_files") or {}).get("config_path") or "").strip()
+        if not cfg_path_raw:
+            cand_cfg = Path(db_path).resolve().parent.parent / "config.json"
+            if cand_cfg.exists():
+                cfg_path_raw = str(cand_cfg)
+        if cfg_path_raw and os.path.exists(cfg_path_raw):
+            try:
+                raw_copy_cfg = json.loads(Path(cfg_path_raw).read_text(encoding="utf-8"))
+                for item in raw_copy_cfg.get("tracked_wallets") or []:
+                    if isinstance(item, dict) and item.get("address"):
+                        wallet_categories[str(item["address"]).strip().lower()] = str(
+                            item.get("category") or ""
+                        ).strip()
+            except Exception:
+                pass
+
+        # Compute per-whale position metrics (unique markets, closed markets, closed turnover, exact W/L)
+        pos_stats_by_wallet: dict[str, dict[str, Any]] = {}
+        for p_item in open_positions:
+            wa = str(p_item.get("source_wallet") or "").lower()
+            if not wa:
+                continue
+            ps = pos_stats_by_wallet.setdefault(
+                wa,
+                {
+                    "all_conds": set(),
+                    "closed_conds": set(),
+                    "closed_positions_count": 0,
+                    "closed_turnover_usd": 0.0,
+                    "closed_wins": 0,
+                    "closed_losses": 0,
+                },
+            )
+            cid = str(p_item.get("condition_id") or "")
+            if cid:
+                ps["all_conds"].add(cid)
+
+        for p_item in closed_positions:
+            wa = str(p_item.get("source_wallet") or "").lower()
+            if not wa:
+                continue
+            ps = pos_stats_by_wallet.setdefault(
+                wa,
+                {
+                    "all_conds": set(),
+                    "closed_conds": set(),
+                    "closed_positions_count": 0,
+                    "closed_turnover_usd": 0.0,
+                    "closed_wins": 0,
+                    "closed_losses": 0,
+                },
+            )
+            cid = str(p_item.get("condition_id") or "")
+            if cid:
+                ps["all_conds"].add(cid)
+                ps["closed_conds"].add(cid)
+            ps["closed_positions_count"] += 1
+            ps["closed_turnover_usd"] += safe_float(
+                p_item.get("entry_cost_usd"), safe_float(p_item.get("cost_usd"))
+            )
+            r_pnl_pos = p_item.get("realized_pnl_usd")
+            if r_pnl_pos is not None:
+                if safe_float(r_pnl_pos) > 0.004:
+                    ps["closed_wins"] += 1
+                else:
+                    ps["closed_losses"] += 1
+
         # Wallet aggregation
         wallet_rows = conn.execute(
             """
@@ -1191,6 +1284,8 @@ def collect_poly_copy(
                    SUM(CASE WHEN action = 'RESOLVE' THEN 1 ELSE 0 END) AS resolves,
                    SUM(CASE WHEN action = 'SKIP_SLIPPAGE' THEN 1 ELSE 0 END) AS skip_slippage,
                    SUM(CASE WHEN action = 'SKIP_FILTER' THEN 1 ELSE 0 END) AS skip_filter,
+                   SUM(CASE WHEN action = 'SKIP_MARKET_CAP' THEN 1 ELSE 0 END) AS skip_market_cap,
+                   SUM(CASE WHEN action = 'SKIP_DEDUP_COOLDOWN' THEN 1 ELSE 0 END) AS skip_dedup_cooldown,
                    SUM(CASE WHEN action IN ('SELL', 'RESOLVE') AND pnl_usd > 0 THEN 1 ELSE 0 END) AS wins,
                    SUM(CASE WHEN action IN ('SELL', 'RESOLVE') AND pnl_usd < 0 THEN 1 ELSE 0 END) AS losses,
                    COALESCE(SUM(CASE WHEN action IN ('SELL', 'RESOLVE') THEN pnl_usd ELSE 0.0 END), 0.0) AS realized_pnl_usd,
@@ -1207,11 +1302,19 @@ def collect_poly_copy(
         for r in wallet_rows:
             addr = str(r["wallet"])
             meta = tracked_meta.get(addr, {})
-            wins = safe_int(r["wins"])
-            losses = safe_int(r["losses"])
+            ps = pos_stats_by_wallet.get(addr, {})
+            lbl = meta.get("label") or short_addr(addr)
+            cat = wallet_categories.get(addr) or (lbl.split(" · ", 1)[1].strip() if " · " in lbl else "")
+            closed_pos_cnt = int(ps.get("closed_positions_count", 0))
+            wins = int(ps["closed_wins"]) if closed_pos_cnt > 0 else safe_int(r["wins"])
+            losses = int(ps["closed_losses"]) if closed_pos_cnt > 0 else safe_int(r["losses"])
+            closed_turn = round(safe_float(ps.get("closed_turnover_usd", 0.0)), 2)
+            uniq_mkts = len(ps.get("all_conds", set()))
+            closed_mkts = len(ps.get("closed_conds", set()))
             wallets_by_addr[addr] = {
                 "address": addr,
-                "label": meta.get("label") or short_addr(addr),
+                "label": lbl,
+                "category": cat,
                 "is_active": meta.get("is_active", False),
                 "last_processed_ts": meta.get("last_processed_ts", 0),
                 "buys": safe_int(r["buys"]),
@@ -1219,6 +1322,13 @@ def collect_poly_copy(
                 "resolves": safe_int(r["resolves"]),
                 "skip_slippage": safe_int(r["skip_slippage"]),
                 "skip_filter": safe_int(r["skip_filter"]),
+                "skip_market_cap": safe_int(r["skip_market_cap"]),
+                "skip_dedup_cooldown": safe_int(r["skip_dedup_cooldown"]),
+                "unique_markets": uniq_mkts,
+                "closed_markets": closed_mkts,
+                "closed_positions_count": closed_pos_cnt,
+                "closed_turnover_usd": closed_turn,
+                "total_turnover_usd": closed_turn,
                 "wins": wins,
                 "losses": losses,
                 "win_rate_pct": round((wins / (wins + losses) * 100.0), 1) if (wins + losses) > 0 else 0.0,
@@ -1232,9 +1342,12 @@ def collect_poly_copy(
 
         for addr, meta in tracked_meta.items():
             if addr not in wallets_by_addr:
+                lbl = meta["label"]
+                cat = wallet_categories.get(addr) or (lbl.split(" · ", 1)[1].strip() if " · " in lbl else "")
                 wallets_by_addr[addr] = {
                     "address": addr,
-                    "label": meta["label"],
+                    "label": lbl,
+                    "category": cat,
                     "is_active": meta["is_active"],
                     "last_processed_ts": meta["last_processed_ts"],
                     "buys": 0,
@@ -1242,6 +1355,13 @@ def collect_poly_copy(
                     "resolves": 0,
                     "skip_slippage": 0,
                     "skip_filter": 0,
+                    "skip_market_cap": 0,
+                    "skip_dedup_cooldown": 0,
+                    "unique_markets": 0,
+                    "closed_markets": 0,
+                    "closed_positions_count": 0,
+                    "closed_turnover_usd": 0.0,
+                    "total_turnover_usd": 0.0,
                     "wins": 0,
                     "losses": 0,
                     "win_rate_pct": 0.0,
@@ -2747,7 +2867,10 @@ def collect_snapshot(
                 w["open_cost_usd"] = round(wallet_open_cost.get(wa, 0.0), 2)
                 w["unrealized_pnl_usd"] = round(wallet_unreal.get(wa, 0.0), 2)
                 w["total_pnl_usd"] = round(w["realized_pnl_usd"] + w["unrealized_pnl_usd"], 2)
-            wallets.sort(key=lambda x: (x["total_pnl_usd"], x["buys"], x["open_positions_count"]), reverse=True)
+                w["total_turnover_usd"] = round(
+                    safe_float(w.get("closed_turnover_usd")) + w["open_cost_usd"], 2
+                )
+            enrich_and_rank_whales(wallets)
 
         if bot["module_type"] == "poly_news":
             vertex_summary = bot.get("details", {}).get("vertex_ai")

@@ -45,6 +45,9 @@ SAMPLE_COPY_CFG = {
     "max_total_open_usd": 1400.0,
     "min_cash_reserve_usd": 600.0,
     "max_market_exposure_usd": 180.0,
+    "max_buys_per_market": 2,
+    "max_usd_per_market": 120.0,
+    "market_dedup_cooldown_sec": 90,
     "max_days_to_resolution": 30,
     "max_slippage_pct": 4.0,
     "min_whale_trade_usd": 200.0,
@@ -80,8 +83,11 @@ def test_extract_ui_settings_all_three_bots() -> None:
     assert w_vals["kill_switch_max_drawdown_pct"] == 25.0
 
     c_fields, c_vals = extract_ui_settings("poly_copy", SAMPLE_COPY_CFG)
-    assert len(c_fields) == 10
+    assert len(c_fields) == 13
     assert c_vals["max_position_usd"] == 60.0
+    assert c_vals["max_buys_per_market"] == 2
+    assert c_vals["max_usd_per_market"] == 120.0
+    assert c_vals["market_dedup_cooldown_sec"] == 90
     assert c_vals["max_total_exposure_usd"] == 1400.0
     assert c_vals["max_days_to_resolution"] == 30
     assert c_vals["min_whale_trade_usd"] == 200.0
@@ -133,12 +139,18 @@ def test_validate_settings_patch_bounds_and_cross_rules() -> None:
             current_w,
         )
 
-    # Cross-field rule for poly_copy: max_position_usd <= max_market_exposure_usd
+    # Cross-field rule for poly_copy: max_position_usd <= max_market_exposure_usd & max_usd_per_market
     _, current_c = extract_ui_settings("poly_copy", SAMPLE_COPY_CFG)
     with pytest.raises(ValueError, match="max_position_exceeds_market_exposure"):
         validate_settings_patch(
             "poly_copy",
             {"max_position_usd": 200, "max_market_exposure_usd": 100},
+            current_c,
+        )
+    with pytest.raises(ValueError, match="max_position_exceeds_max_usd_per_market"):
+        validate_settings_patch(
+            "poly_copy",
+            {"max_position_usd": 90, "max_usd_per_market": 80},
             current_c,
         )
 

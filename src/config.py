@@ -10,6 +10,8 @@ from dotenv import load_dotenv
 
 DEFAULT_MAX_DAYS_TO_RESOLUTION = 30.0
 DEFAULT_MAX_OPEN_POSITIONS_PER_WHALE = 5
+DEFAULT_MAX_BUYS_PER_MARKET = 2
+DEFAULT_MARKET_DEDUP_COOLDOWN_SEC = 90.0
 
 
 @dataclass(slots=True)
@@ -23,6 +25,7 @@ class WalletConfig:
 @dataclass(slots=True)
 class BotConfig:
     bot_id: str = "poly_copy"
+    config_path: str = "config.json"
     db_path: str = "data/sim_bots.db"
     sibling_sport_db_path: str = "/sibling_sport_data/sim_sport.db"
     log_level: str = "INFO"
@@ -30,7 +33,10 @@ class BotConfig:
     # Bankroll & sizing
     initial_balance_usd: float = 2000.0
     trade_size_usd: float = 40.0
-    max_market_exposure_usd: float = 180.0
+    max_market_exposure_usd: float = 80.0
+    max_buys_per_market: int = DEFAULT_MAX_BUYS_PER_MARKET
+    max_usd_per_market: float | None = None
+    market_dedup_cooldown_sec: float = DEFAULT_MARKET_DEDUP_COOLDOWN_SEC
     max_total_open_usd: float = 1400.0
     min_cash_reserve_usd: float = 600.0
     max_open_positions_per_whale: int = DEFAULT_MAX_OPEN_POSITIONS_PER_WHALE
@@ -68,6 +74,13 @@ class BotConfig:
 
     # Wallets configured in config.json / TRACKED_WALLETS env
     tracked_wallets: list[WalletConfig] = field(default_factory=list)
+
+    @property
+    def effective_max_usd_per_market(self) -> float:
+        """Hard USD cap per single market (defaults to 2 * trade_size_usd if not explicitly set)."""
+        if self.max_usd_per_market is not None and self.max_usd_per_market > 0.0:
+            return float(self.max_usd_per_market)
+        return round(2.0 * float(self.trade_size_usd), 2)
 
 
 def _env_float(name: str, default: float) -> float:
@@ -137,8 +150,27 @@ def load_config(config_path: str | None = None) -> BotConfig:
     if env_wallets:
         wallets = _parse_wallets_env(env_wallets)
 
+    raw_max_usd_per_market = raw_cfg.get("max_usd_per_market")
+    env_max_usd_per_market = os.getenv("MAX_USD_PER_MARKET", "").strip()
+    if env_max_usd_per_market:
+        resolved_max_usd_per_market: float | None = float(env_max_usd_per_market)
+    elif raw_max_usd_per_market is not None:
+        resolved_max_usd_per_market = float(raw_max_usd_per_market)
+    else:
+        resolved_max_usd_per_market = None
+
+    resolved_trade_size = _env_float(
+        "TRADE_SIZE_USD", float(raw_cfg.get("trade_size_usd", 40.0))
+    )
+    default_legacy_market_cap = (
+        resolved_max_usd_per_market
+        if resolved_max_usd_per_market is not None
+        else round(2.0 * resolved_trade_size, 2)
+    )
+
     return BotConfig(
         bot_id=os.getenv("BOT_ID", str(raw_cfg.get("bot_id", "poly_copy"))).strip(),
+        config_path=str(resolved_path),
         db_path=os.getenv("DB_PATH", str(raw_cfg.get("db_path", "data/sim_bots.db"))).strip(),
         sibling_sport_db_path=os.getenv(
             "SIBLING_SPORT_DB_PATH",
@@ -148,11 +180,19 @@ def load_config(config_path: str | None = None) -> BotConfig:
         initial_balance_usd=_env_float(
             "INITIAL_BALANCE_USD", float(raw_cfg.get("initial_balance_usd", 2000.0))
         ),
-        trade_size_usd=_env_float(
-            "TRADE_SIZE_USD", float(raw_cfg.get("trade_size_usd", 40.0))
-        ),
+        trade_size_usd=resolved_trade_size,
         max_market_exposure_usd=_env_float(
-            "MAX_MARKET_EXPOSURE_USD", float(raw_cfg.get("max_market_exposure_usd", 180.0))
+            "MAX_MARKET_EXPOSURE_USD",
+            float(raw_cfg.get("max_market_exposure_usd", default_legacy_market_cap)),
+        ),
+        max_buys_per_market=_env_int(
+            "MAX_BUYS_PER_MARKET",
+            int(raw_cfg.get("max_buys_per_market", DEFAULT_MAX_BUYS_PER_MARKET)),
+        ),
+        max_usd_per_market=resolved_max_usd_per_market,
+        market_dedup_cooldown_sec=_env_float(
+            "MARKET_DEDUP_COOLDOWN_SEC",
+            float(raw_cfg.get("market_dedup_cooldown_sec", DEFAULT_MARKET_DEDUP_COOLDOWN_SEC)),
         ),
         max_total_open_usd=_env_float(
             "MAX_TOTAL_OPEN_USD", float(raw_cfg.get("max_total_open_usd", 1400.0))

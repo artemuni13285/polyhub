@@ -219,9 +219,23 @@ export interface PositionItem {
   expected_payout_usd?: number;
 }
 
+export interface WhaleScoreBreakdown {
+  base: number;
+  win_rate: number;
+  roi: number;
+  pnl_turnover: number;
+  slippage: number;
+  sample_weight: number;
+  adjusted_win_rate_pct: number;
+  closed_markets: number;
+}
+
+export type WhaleTier = 'top' | 'low_sample' | 'unstable' | 'weak';
+
 export interface WalletStat {
   address: string;
   label: string;
+  category?: string;
   is_active: boolean;
   last_processed_ts: number;
   buys: number;
@@ -229,9 +243,25 @@ export interface WalletStat {
   resolves: number;
   skip_slippage: number;
   skip_filter: number;
+  skip_market_cap?: number;
+  skip_dedup_cooldown?: number;
+  unique_markets?: number;
+  closed_markets?: number;
+  closed_positions_count?: number;
+  closed_turnover_usd?: number;
+  total_turnover_usd?: number;
+  roi_pct?: number | null;
+  skip_slippage_share_pct?: number;
   wins: number;
   losses: number;
   win_rate_pct: number;
+  adjusted_win_rate_pct?: number;
+  sample_weight?: number;
+  whale_score?: number;
+  whale_tier?: WhaleTier;
+  whale_tier_label_ru?: string;
+  score_breakdown?: WhaleScoreBreakdown;
+  rank?: number;
   realized_pnl_usd: number;
   unrealized_pnl_usd: number;
   total_pnl_usd: number;
@@ -599,7 +629,7 @@ export interface BotSettingField {
   min: number;
   max: number;
   step: number;
-  unit: 'USD' | '%' | 'days' | 'hours' | 'count';
+  unit: 'USD' | '%' | 'days' | 'hours' | 'count' | 'sec';
   risk_direction: 'higher_is_riskier' | 'lower_is_riskier' | 'neutral';
   value: number | null;
 }
@@ -635,7 +665,7 @@ export interface BotSettingsPayload {
 
 export type ActiveRoute =
   | { view: 'overview' }
-  | { view: 'bot'; botId: string; tab?: 'overview' | 'settings' }
+  | { view: 'bot'; botId: string; tab?: 'overview' | 'whales' | 'settings' }
   | { view: 'events' }
   | { view: 'wallet' }
   | { view: 'pricing' }

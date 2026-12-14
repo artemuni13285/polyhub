@@ -14,6 +14,8 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from .whale_rating import compute_whale_rating
+
 MIN_SAMPLE_SIZE = 15
 
 
@@ -108,11 +110,12 @@ def _enrich_db_extras(db_paths: dict[str, str]) -> dict[str, Any]:
                 for r in copy_conn.execute(
                     """
                     SELECT LOWER(COALESCE(source_wallet, '')) AS w,
-                           COUNT(*) AS buys,
-                           AVG(COALESCE(slippage_pct, 0.0)) AS avg_slip,
-                           MAX(COALESCE(slippage_pct, 0.0)) AS max_slip
+                           SUM(CASE WHEN action = 'BUY' THEN 1 ELSE 0 END) AS buys,
+                           SUM(CASE WHEN action = 'SKIP_SLIPPAGE' THEN 1 ELSE 0 END) AS skip_slip,
+                           AVG(CASE WHEN action = 'BUY' THEN slippage_pct END) AS avg_slip,
+                           MAX(CASE WHEN action = 'BUY' THEN slippage_pct END) AS max_slip
                       FROM trades_log
-                     WHERE action = 'BUY' AND source_wallet IS NOT NULL AND source_wallet != ''
+                     WHERE source_wallet IS NOT NULL AND source_wallet != ''
                      GROUP BY LOWER(source_wallet)
                     """
                 ).fetchall():
@@ -120,8 +123,9 @@ def _enrich_db_extras(db_paths: dict[str, str]) -> dict[str, Any]:
                     extras["copy_whale_slippage"][wa] = {
                         "label": labels.get(wa, wa[:10]),
                         "buys": _si(r["buys"]),
-                        "avg_slippage_pct": _r2(_sf(r["avg_slip"])),
-                        "max_slippage_pct": _r2(_sf(r["max_slip"])),
+                        "skip_slippage": _si(r["skip_slip"]),
+                        "avg_slippage_pct": _r2(_sf(r["avg_slip"])) if r["avg_slip"] is not None else None,
+                        "max_slippage_pct": _r2(_sf(r["max_slip"])) if r["max_slip"] is not None else None,
                     }
                 for r in copy_conn.execute("SELECT timestamp FROM trades_log WHERE action = 'BUY'").fetchall():
                     dt = _parse_iso_utc(r["timestamp"])
@@ -431,29 +435,81 @@ def build_facts_from_snapshot(
             slip_map = extras["copy_whale_slippage"]
             for w in det.get("wallets") or []:
                 addr = str(w.get("address") or w.get("wallet") or "").lower()
-                cl = _si(w.get("closed_count") or w.get("closed_trades") or (w.get("wins", 0) + w.get("losses", 0)))
                 wins = _si(w.get("wins"))
                 losses = _si(w.get("losses"))
+                cl = _si(w.get("closed_positions_count") or w.get("closed_count") or w.get("closed_trades") or (wins + losses))
                 if cl == 0 and (wins + losses) > 0:
                     cl = wins + losses
+                closed_markets = _si(w.get("closed_markets"), cl)
                 sl = slip_map.get(addr, {})
+                buys_n = _si(w.get("buys"), _si(sl.get("buys")))
+                skip_slip = _si(w.get("skip_slippage"), _si(sl.get("skip_slippage")))
+                realized_w = _sf(w.get("realized_pnl_usd"), _sf(w.get("realized_pnl")))
+                unreal_w = _sf(w.get("unrealized_pnl_usd"), _sf(w.get("unrealized_pnl")))
+                closed_turn = _sf(w.get("closed_turnover_usd"))
+                avg_slip = w.get("avg_buy_slippage_pct")
+                if avg_slip is None:
+                    avg_slip = sl.get("avg_slippage_pct")
+
+                if w.get("whale_score") is not None and w.get("whale_tier"):
+                    whale_score = _r2(_sf(w.get("whale_score")))
+                    whale_tier = str(w.get("whale_tier"))
+                    whale_tier_ru = str(w.get("whale_tier_label_ru") or whale_tier)
+                    adj_wr = _r2(_sf(w.get("adjusted_win_rate_pct")))
+                    roi_pct = w.get("roi_pct")
+                    sample_w = _r2(_sf(w.get("sample_weight")))
+                    skip_share = _r2(_sf(w.get("skip_slippage_share_pct")))
+                else:
+                    rating = compute_whale_rating(
+                        closed_markets=closed_markets,
+                        buys=buys_n,
+                        wins=wins,
+                        losses=losses,
+                        closed_turnover_usd=closed_turn,
+                        realized_pnl_usd=realized_w,
+                        avg_buy_slippage_pct=float(avg_slip) if avg_slip is not None else None,
+                        skip_slippage=skip_slip,
+                    )
+                    whale_score = rating["whale_score"]
+                    whale_tier = rating["whale_tier"]
+                    whale_tier_ru = rating["whale_tier_label_ru"]
+                    adj_wr = rating["adjusted_win_rate_pct"]
+                    roi_pct = rating["roi_pct"]
+                    sample_w = rating["sample_weight"]
+                    skip_share = rating["skip_slippage_share_pct"]
+
                 copy_whales.append(
                     {
                         "label": str(w.get("label") or sl.get("label") or addr[:10]),
                         "is_active": bool(w.get("is_active", True)),
+                        "whale_score": whale_score,
+                        "whale_tier": whale_tier,
+                        "whale_tier_label": whale_tier_ru,
+                        "sample_weight": sample_w,
+                        "closed_markets": closed_markets,
+                        "unique_markets": _si(w.get("unique_markets"), closed_markets),
+                        "buys": buys_n,
                         "closed_trades": cl,
                         "open_positions": _si(w.get("open_positions_count")),
                         "wins": wins,
                         "losses": losses,
-                        "winrate_pct": _r2((wins / cl) * 100.0) if cl > 0 else None,
-                        "realized_pnl_usd": _r2(_sf(w.get("realized_pnl_usd"))),
-                        "unrealized_pnl_usd": _r2(_sf(w.get("unrealized_pnl_usd"))),
-                        "total_pnl_usd": _r2(_sf(w.get("realized_pnl_usd")) + _sf(w.get("unrealized_pnl_usd"))),
-                        "avg_slippage_pct": sl.get("avg_slippage_pct"),
-                        "sample_sufficient": cl >= MIN_SAMPLE_SIZE,
+                        "winrate_pct": _r2((wins / (wins + losses)) * 100.0) if (wins + losses) > 0 else None,
+                        "adjusted_winrate_pct": adj_wr,
+                        "closed_turnover_usd": _r2(closed_turn),
+                        "roi_pct": _r2(_sf(roi_pct)) if roi_pct is not None else None,
+                        "realized_pnl_usd": _r2(realized_w),
+                        "unrealized_pnl_usd": _r2(unreal_w),
+                        "total_pnl_usd": _r2(realized_w + unreal_w),
+                        "avg_slippage_pct": _r2(_sf(avg_slip)) if avg_slip is not None else None,
+                        "skip_slippage": skip_slip,
+                        "skip_slippage_share_pct": skip_share,
+                        "sample_sufficient": closed_markets >= 8,
                     }
                 )
-            copy_whales.sort(key=lambda x: x["total_pnl_usd"], reverse=True)
+            copy_whales.sort(
+                key=lambda x: (x["whale_score"], x["realized_pnl_usd"], x["closed_markets"]),
+                reverse=True,
+            )
 
         elif bid == "poly_weather":
             weather_detail = {
@@ -556,6 +612,7 @@ def build_facts_from_snapshot(
         "copy_whales": {
             "top_5": copy_whales[:5],
             "bottom_5": list(reversed(copy_whales[-5:])) if len(copy_whales) > 5 else [],
+            "all_ranked": copy_whales,
             "total_tracked": len(copy_whales),
         },
         "crypto_analytics": crypto_detail,

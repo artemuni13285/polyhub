@@ -413,3 +413,49 @@ async def test_tg_hub_ai_assistant_menu_ask_and_daily_2200_brief(tmp_path: Path)
         assert any("Ежедневный AI-разбор" in t for t in msg_texts)
     finally:
         await hub.close()
+
+
+def test_kill_switch_alert_includes_peak_to_current_drawdown_and_mtm_vs_fact() -> None:
+    from src.formatter import format_kill_switch_alert
+    from src.reader import BotSnapshot
+
+    target = BotTarget(
+        id="poly_copy",
+        name="Копитрейдер",
+        short_name="Копи",
+        emoji="🔵",
+        module_type="poly_copy",
+        db_path="/ro_dbs/poly_copy/sim_bots.db",
+    )
+    bsnap = BotSnapshot(
+        target=target,
+        is_active=False,
+        pause_reason="Max drawdown breached (MTM / плавающий): peak $2,491.73 -> $1,848.93 (-25.8% >= -25.0%, dd=-642.80$, realized=+75.05$, mtm=-226.12$)",
+        initial_balance_usd=2000.0,
+        cash_usd=715.05,
+        peak_equity_usd=2491.73,
+        daily_start_equity_usd=2212.16,
+        open_cost_usd=1360.0,
+        open_mtm_value_usd=1133.88,
+        realized_equity_usd=2075.05,
+        mtm_equity_usd=1848.93,
+        realized_pnl_usd=75.05,
+        unrealized_pnl_usd=-226.12,
+        realized_pnl_24h=75.05,
+    )
+
+    text, _kb = format_kill_switch_alert(bsnap, str(bsnap.pause_reason))
+    assert "$2,491.73 → $1,848.93" in text
+    assert "-25.8%" in text
+    assert "-25.0%" in text
+    assert "плавающий MTM-минус" in text
+    assert "Баланс MTM" in text
+    assert "Баланс (Факт)" in text
+    assert "+$75.05" in text
+
+    # Legacy reason string from Dec 14 01:51 is ALSO parsed cleanly!
+    legacy_reason = "Max drawdown breached: -642.80$ (-25.80% >= 25.0% from peak $2,491.73)"
+    legacy_text, _ = format_kill_switch_alert(bsnap, legacy_reason)
+    assert "$2,491.73 → $1,848.93" in legacy_text
+    assert "-25.8%" in legacy_text
+    assert "-25.0%" in legacy_text

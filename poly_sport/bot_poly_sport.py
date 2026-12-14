@@ -354,6 +354,26 @@ class SportValueBot:
                 net_edge = fair_p - probe_sim.effective_price
                 if net_edge < self.cfg.min_edge:
                     skip_counts["SKIP_EDGE"] = skip_counts.get("SKIP_EDGE", 0) + 1
+                    if net_edge >= 0.0 and self._should_log_skip((leg.token_id, "SKIP_EDGE"), skip_logs_written):
+                        await self.db.log_skip(
+                            action="SKIP_EDGE",
+                            condition_id=leg.condition_id,
+                            question=leg.question,
+                            sport=se.sport,
+                            league=se.league,
+                            match_title=pm.title,
+                            start_time_utc=se.start_time_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            outcome=leg.outcome_label,
+                            token_id=leg.token_id,
+                            sharp_book=se.bookmaker,
+                            sharp_decimal_odds=sharp_odd,
+                            overround=round(devig.overround, 4),
+                            fair_prob=round(fair_p, 4),
+                            market_vwap=round(probe_sim.vwap_price, 4),
+                            net_edge=round(net_edge, 4),
+                            note=f"edge={net_edge * 100:+.2f}% < {self.cfg.min_edge * 100:.1f}%",
+                        )
+                        skip_logs_written += 1
                     continue
                 if net_edge > self.cfg.max_suspect_edge:
                     skip_counts["SKIP_SUSPECT_EDGE"] = skip_counts.get("SKIP_SUSPECT_EDGE", 0) + 1

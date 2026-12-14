@@ -169,7 +169,7 @@ def format_strategy_card(b: BotSnapshot) -> tuple[str, dict[str, Any]]:
         f"{b.target.emoji} <b>{esc(b.target.name)}</b> · {status_badge(b.display_status)}",
     ]
     if not b.is_active and b.pause_reason:
-        lines.append(f"<i>Причина паузы: {esc(humanize_pause_reason(b.pause_reason))}</i>")
+        lines.append(f"<i>Причина паузы: {esc(humanize_pause_reason(b.pause_reason, bot=b))}</i>")
     lines.extend(
         [
             "",
@@ -538,18 +538,127 @@ def format_ai_reply_html(raw_text: str, header: str = "🧠 <b>AI-Ассисте
 # ---------------------------------------------------------------------------
 
 
-def humanize_pause_reason(reason: str | None) -> str:
+def _parse_kill_switch_metrics(
+    reason: str | None,
+    bot: BotSnapshot | None = None,
+) -> dict[str, Any]:
+    """Extract structured numbers from pause_reason (both legacy and detailed formats) with BotSnapshot fallback."""
     r = (reason or "").strip()
     rl = r.lower()
+    kind = "other"
+    if "daily_loss" in rl or "daily loss" in rl:
+        kind = "daily_loss"
+    elif "drawdown" in rl:
+        kind = "drawdown"
+    elif "api_error" in rl or "consecutive" in rl:
+        kind = "api_error"
+    elif "manual" in rl:
+        kind = "manual"
+
+    mode_label = ""
+    if "mtm" in rl or "плавающ" in rl:
+        mode_label = "плавающий MTM-минус"
+    elif "(факт)" in rl:
+        mode_label = "фактический убыток"
+    elif bot is not None and kind in ("drawdown", "daily_loss"):
+        if bot.unrealized_pnl_usd < -0.01 and bot.realized_pnl_usd >= -0.01:
+            mode_label = "плавающий MTM-минус"
+        elif bot.unrealized_pnl_usd < -0.01:
+            mode_label = "факт + плавающий MTM"
+        else:
+            mode_label = "фактический убыток"
+
+    peak_val: float | None = None
+    cur_val: float | None = None
+    pct_val: float | None = None
+    limit_val: float | None = None
+
+    # Format 1 (new): "peak $2,491.73 -> $1,848.93 (-25.8% >= -25.0%..." or "$2,212.16 -> $1,750.00 (-20.9% <= -20.0%..."
+    m_arrow = re.search(r"\$([\d,]+(?:\.\d+)?)\s*->\s*\$([\d,]+(?:\.\d+)?)", r)
+    if m_arrow:
+        peak_val = float(m_arrow.group(1).replace(",", ""))
+        cur_val = float(m_arrow.group(2).replace(",", ""))
+    else:
+        # Format 2 (legacy): "from peak $2,491.73" and "-642.80$"
+        m_peak = re.search(r"from\s+peak\s+\$([\d,]+(?:\.\d+)?)", rl)
+        if m_peak:
+            peak_val = float(m_peak.group(1).replace(",", ""))
+            m_dd_usd = re.search(r"-([\d,]+(?:\.\d+)?)\$", r)
+            if m_dd_usd:
+                cur_val = max(0.0, peak_val - float(m_dd_usd.group(1).replace(",", "")))
+
+    # Extract percentage and threshold: "(-25.80% >= 25.0%" or "(-25.8% >= -25.0%" or "(-20.9% <= -20.0%"
+    m_pct = re.search(r"([+-]?\d+(?:\.\d+)?)%\s*(?:>=|<=)\s*([+-]?\d+(?:\.\d+)?)%", r)
+    if m_pct:
+        pct_val = abs(float(m_pct.group(1)))
+        limit_val = abs(float(m_pct.group(2)))
+
+    # Fallbacks from BotSnapshot when pause_reason omits numbers (e.g., sport/weather compact reasons)
+    if bot is not None:
+        if kind == "drawdown":
+            if peak_val is None and bot.peak_equity_usd > 0:
+                peak_val = bot.peak_equity_usd
+            if cur_val is None:
+                cur_val = bot.mtm_equity_usd
+            if pct_val is None and peak_val and peak_val > 0 and cur_val is not None:
+                pct_val = max(0.0, (peak_val - cur_val) / peak_val * 100.0)
+        elif kind == "daily_loss":
+            if peak_val is None and bot.daily_start_equity_usd > 0:
+                peak_val = bot.daily_start_equity_usd
+            if cur_val is None:
+                cur_val = bot.mtm_equity_usd
+            if pct_val is None and peak_val and peak_val > 0 and cur_val is not None:
+                pct_val = max(0.0, (peak_val - cur_val) / peak_val * 100.0)
+
+    return {
+        "kind": kind,
+        "mode_label": mode_label,
+        "peak_or_start": peak_val,
+        "current_equity": cur_val,
+        "drop_pct": pct_val,
+        "limit_pct": limit_val,
+    }
+
+
+def humanize_pause_reason(reason: str | None, bot: BotSnapshot | None = None) -> str:
+    r = (reason or "").strip()
     if not r:
         return "ручная пауза"
-    if "daily_loss" in rl:
-        return "превышен дневной стоп-лосс"
-    if "drawdown" in rl:
-        return "превышена максимальная просадка от пика"
-    if "api_error" in rl:
+    info = _parse_kill_switch_metrics(r, bot=bot)
+    kind = info["kind"]
+    mode_suffix = f" ({info['mode_label']})" if info["mode_label"] else ""
+
+    if kind == "drawdown":
+        base = f"превышена максимальная просадка от пика{mode_suffix}"
+        if info["peak_or_start"] is not None and info["current_equity"] is not None:
+            lim_s = f" при лимите -{info['limit_pct']:.1f}%" if info["limit_pct"] is not None else ""
+            pct_s = f"-{info['drop_pct']:.1f}%" if info["drop_pct"] is not None else ""
+            detail = f": {fmt_usd(info['peak_or_start'])} → {fmt_usd(info['current_equity'])}"
+            if pct_s or lim_s:
+                detail += f" (просадка {pct_s}{lim_s})"
+            return base + detail
+        if info["drop_pct"] is not None:
+            lim_s = f" при лимите -{info['limit_pct']:.1f}%" if info["limit_pct"] is not None else ""
+            return f"{base} (-{info['drop_pct']:.1f}%{lim_s})"
+        return base
+
+    if kind == "daily_loss":
+        base = f"превышен дневной стоп-лосс{mode_suffix}"
+        if info["peak_or_start"] is not None and info["current_equity"] is not None:
+            lim_s = f" при лимите -{info['limit_pct']:.1f}%" if info["limit_pct"] is not None else ""
+            pct_s = f"-{info['drop_pct']:.1f}%" if info["drop_pct"] is not None else ""
+            detail = f": {fmt_usd(info['peak_or_start'])} → {fmt_usd(info['current_equity'])}"
+            if pct_s or lim_s:
+                detail += f" (просадка {pct_s}{lim_s})"
+            return base + detail
+        if info["drop_pct"] is not None:
+            lim_s = f" при лимите -{info['limit_pct']:.1f}%" if info["limit_pct"] is not None else ""
+            return f"{base} (-{info['drop_pct']:.1f}%{lim_s})"
+        return base
+
+    if kind == "api_error":
         return "серия ошибок API биржи"
-    if "manual" in rl:
+    if kind == "manual":
         return "остановлено вручную"
     return r
 
@@ -614,15 +723,30 @@ def format_kill_switch_alert(
     bot: BotSnapshot,
     pause_reason: str,
 ) -> tuple[str, dict[str, Any]]:
-    text = (
-        f"🚨 <b>KILL-SWITCH · {bot.target.emoji} {esc(bot.target.name)}</b>\n\n"
-        f"⚠️ Стратегия автоматически поставлена на паузу.\n"
-        f"• Причина: <b>{esc(humanize_pause_reason(pause_reason))}</b>\n"
-        f"• Дневной PnL (24ч): <b>{fmt_signed_usd(bot.realized_pnl_24h)}</b>\n"
+    info = _parse_kill_switch_metrics(pause_reason, bot=bot)
+    reason_text = humanize_pause_reason(pause_reason, bot=bot)
+    extra_lines: list[str] = []
+    if info["kind"] in ("drawdown", "daily_loss") and info["peak_or_start"] is not None and info["current_equity"] is not None:
+        lbl = "Пик капитала → Текущий капитал" if info["kind"] == "drawdown" else "Старт дня → Текущий капитал"
+        pct_s = f"-{info['drop_pct']:.1f}%" if info["drop_pct"] is not None else "—"
+        lim_s = f" при лимите -{info['limit_pct']:.1f}%" if info["limit_pct"] is not None else ""
+        extra_lines.append(
+            f"• {lbl}: <b>{fmt_usd(info['peak_or_start'])} → {fmt_usd(info['current_equity'])}</b> "
+            f"(просадка <b>{pct_s}</b>{lim_s})"
+        )
+
+    lines = [
+        f"🚨 <b>KILL-SWITCH · {bot.target.emoji} {esc(bot.target.name)}</b>\n",
+        "⚠️ Стратегия автоматически поставлена на паузу.",
+        f"• Причина: <b>{esc(reason_text)}</b>",
+        *extra_lines,
+        f"• Баланс MTM (с открытыми): <b>{fmt_usd(bot.mtm_equity_usd)}</b> "
+        f"(плавающий PnL <b>{fmt_signed_usd(bot.unrealized_pnl_usd)}</b>)",
         f"• Баланс (Факт): <b>{fmt_usd(bot.realized_equity_usd)}</b> "
-        f"(общий PnL {fmt_signed_usd(bot.realized_pnl_usd)})\n\n"
-        "Новые сделки приостановлены. Открытые позиции продолжают отслеживаться."
-    )
+        f"(общий факт PnL <b>{fmt_signed_usd(bot.realized_pnl_usd)}</b> · 24ч {fmt_signed_usd(bot.realized_pnl_24h)})\n",
+        "Новые сделки приостановлены. Открытые позиции продолжают отслеживаться.",
+    ]
+    text = "\n".join(lines)
     kb = {
         "inline_keyboard": [
             [{"text": "▶️ Возобновить торговлю", "callback_data": f"ks:resume:{bot.target.id}"}],

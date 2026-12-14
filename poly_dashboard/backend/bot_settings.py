@@ -21,6 +21,8 @@ logger = logging.getLogger("poly_dashboard.bot_settings")
 
 SAFE_CONTAINER_RE = re.compile(r"^sim_poly_[a-z0-9_]{2,32}$")
 SAFE_CONFIG_PATH_RE = re.compile(r"^/root/sim_bots/[a-z0-9_]+/config\.json$")
+SAFE_DB_PATH_RE = re.compile(r"^/root/sim_bots/[a-z0-9_]+/data/[a-z0-9_]+\.db$")
+SAFE_WHALE_ADDR_RE = re.compile(r"^0x[a-f0-9]{40}$")
 SETTINGS_CACHE_TTL_SEC = 45.0
 
 
@@ -180,6 +182,36 @@ BOT_SETTINGS_SPECS: dict[str, tuple[SettingFieldSpec, ...]] = {
             step=15.0,
             unit="USD",
             risk_direction="higher_is_riskier",
+        ),
+        SettingFieldSpec(
+            key="max_buys_per_market",
+            config_path=("max_buys_per_market",),
+            value_type="int",
+            min_val=1,
+            max_val=10,
+            step=1,
+            unit="count",
+            risk_direction="higher_is_riskier",
+        ),
+        SettingFieldSpec(
+            key="max_usd_per_market",
+            config_path=("max_usd_per_market",),
+            value_type="float",
+            min_val=10.0,
+            max_val=1000.0,
+            step=10.0,
+            unit="USD",
+            risk_direction="higher_is_riskier",
+        ),
+        SettingFieldSpec(
+            key="market_dedup_cooldown_sec",
+            config_path=("market_dedup_cooldown_sec",),
+            value_type="int",
+            min_val=0,
+            max_val=600,
+            step=15,
+            unit="sec",
+            risk_direction="lower_is_riskier",
         ),
         SettingFieldSpec(
             key="max_days_to_resolution",
@@ -521,6 +553,14 @@ def extract_ui_settings(module_type: str, raw_cfg: dict[str, Any]) -> tuple[list
 
     for spec in specs:
         raw_val = _get_nested(raw_cfg, spec.config_path)
+        if raw_val is None and module_type == "poly_copy":
+            if spec.key == "max_buys_per_market":
+                raw_val = 2
+            elif spec.key == "max_usd_per_market":
+                base_stake = raw_cfg.get("trade_size_usd")
+                raw_val = round(2.0 * float(base_stake), 2) if base_stake is not None else 80.0
+            elif spec.key == "market_dedup_cooldown_sec":
+                raw_val = 90
         ui_val: float | int | None = None
         if raw_val is not None:
             try:
@@ -604,6 +644,12 @@ def validate_settings_patch(
         raise ValueError("max_position_exceeds_market_exposure")
     if max_mkt is not None and max_exp is not None and float(max_mkt) > float(max_exp):
         raise ValueError("max_market_exceeds_total_exposure")
+
+    max_usd_mkt = validated_ui.get("max_usd_per_market")
+    if max_pos is not None and max_usd_mkt is not None and float(max_pos) > float(max_usd_mkt):
+        raise ValueError("max_position_exceeds_max_usd_per_market")
+    if max_usd_mkt is not None and max_exp is not None and float(max_usd_mkt) > float(max_exp):
+        raise ValueError("max_usd_per_market_exceeds_total_exposure")
 
     conf_edge = validated_ui.get("confirmed_min_net_edge_pct")
     cat_edge = validated_ui.get("catalyst_min_net_edge_pct")
@@ -720,6 +766,105 @@ _REMOTE_READ_CMD = (
 _REMOTE_WRITE_CMD = (
     "python3 -c 'import base64; exec(base64.b64decode(\""
     + base64.b64encode(_REMOTE_WRITE_SCRIPT.encode("utf-8")).decode("ascii")
+    + "\"))'"
+)
+
+_REMOTE_TOGGLE_WHALE_SCRIPT = r"""
+import json, shutil, sqlite3, sys, time
+from datetime import datetime, timezone
+from pathlib import Path
+
+req = json.loads(sys.stdin.read())
+cfg_path = Path(req["config_path"])
+db_path = Path(req["db_path"])
+addr = str(req["address"]).strip().lower()
+new_active = bool(req["is_active"])
+
+if not cfg_path.exists():
+    print(json.dumps({"ok": False, "error": f"config_not_found:{cfg_path}"}))
+    sys.exit(0)
+
+data = json.loads(cfg_path.read_text(encoding="utf-8"))
+wallets = data.get("tracked_wallets")
+if not isinstance(wallets, list):
+    print(json.dumps({"ok": False, "error": "tracked_wallets_missing"}))
+    sys.exit(0)
+
+target_entry = None
+prev_active = None
+label = addr[:10]
+for item in wallets:
+    if isinstance(item, dict) and str(item.get("address") or "").strip().lower() == addr:
+        target_entry = item
+        prev_active = bool(item.get("is_active", True))
+        label = str(item.get("label") or label)
+        item["is_active"] = new_active
+        break
+
+if target_entry is None:
+    print(json.dumps({"ok": False, "error": f"whale_not_found:{addr}"}))
+    sys.exit(0)
+
+ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+bak_path = cfg_path.with_name(f"{cfg_path.name}.bak.{ts}")
+shutil.copy2(cfg_path, bak_path)
+
+serialized = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+tmp_path = cfg_path.with_name(f"{cfg_path.name}.tmp.{ts}")
+tmp_path.write_text(serialized, encoding="utf-8")
+json.loads(tmp_path.read_text(encoding="utf-8"))
+with cfg_path.open("w", encoding="utf-8") as fh:
+    fh.write(serialized)
+    fh.flush()
+tmp_path.unlink(missing_ok=True)
+
+# Immediately apply to live sim_bots.db tracked_wallets without restarting or touching open positions
+db_updated = False
+if db_path.exists():
+    now_ts = int(time.time())
+    conn = sqlite3.connect(str(db_path), timeout=10.0)
+    try:
+        conn.execute("PRAGMA busy_timeout = 10000;")
+        conn.execute("BEGIN IMMEDIATE;")
+        if new_active:
+            cur = conn.execute(
+                "UPDATE tracked_wallets SET is_active = 1, last_processed_ts = MAX(last_processed_ts, ?) WHERE LOWER(address) = ?",
+                (now_ts, addr),
+            )
+            if cur.rowcount == 0:
+                conn.execute(
+                    "INSERT INTO tracked_wallets (address, label, is_active, last_processed_ts) VALUES (?, ?, 1, ?)",
+                    (addr, label, now_ts),
+                )
+        else:
+            conn.execute(
+                "UPDATE tracked_wallets SET is_active = 0 WHERE LOWER(address) = ?",
+                (addr,),
+            )
+        conn.commit()
+        db_updated = True
+    finally:
+        conn.close()
+
+print(
+    json.dumps(
+        {
+            "ok": True,
+            "address": addr,
+            "label": label,
+            "prev_is_active": prev_active,
+            "is_active": new_active,
+            "db_updated": db_updated,
+            "backup_path": str(bak_path),
+        },
+        ensure_ascii=False,
+    )
+)
+"""
+
+_REMOTE_TOGGLE_WHALE_CMD = (
+    "python3 -c 'import base64; exec(base64.b64decode(\""
+    + base64.b64encode(_REMOTE_TOGGLE_WHALE_SCRIPT.encode("utf-8")).decode("ascii")
     + "\"))'"
 )
 
@@ -999,5 +1144,83 @@ class BotSettingsManager:
                 "restarted": restarted,
                 "restart_message": restart_msg,
                 "audit_log": self.get_recent_audit(bot_id, limit=5),
+                "updated_at": utc_now_iso(),
+            }
+
+    async def toggle_copy_whale(
+        self,
+        bot_id: str,
+        *,
+        address: str,
+        is_active: bool,
+        user_id: int | None = None,
+        user_label: str = "",
+    ) -> dict[str, Any]:
+        """Toggle a tracked whale's is_active flag in poly_copy config.json + SQLite immediately (no restart)."""
+        meta = self._resolve_bot_meta(bot_id)
+        if meta["module_type"] != "poly_copy":
+            raise ValueError(f"whales_not_supported:{bot_id}")
+
+        addr = str(address or "").strip().lower()
+        if not SAFE_WHALE_ADDR_RE.match(addr):
+            raise ValueError(f"invalid_whale_address:{address}")
+
+        bot_cfg = self.registry.get_bot(bot_id) or {}
+        db_path = str(bot_cfg.get("db_path") or "/root/sim_bots/poly_copy/data/sim_bots.db").strip()
+        if not SAFE_DB_PATH_RE.match(db_path):
+            raise ValueError(f"unsafe_db_path:{db_path}")
+
+        async with self._lock:
+            ssh_host = self.registry.get_ssh_host()
+            req_payload = json.dumps(
+                {
+                    "config_path": meta["config_path"],
+                    "db_path": db_path,
+                    "address": addr,
+                    "is_active": bool(is_active),
+                }
+            )
+            rc, stdout, stderr, _ = await asyncio.to_thread(
+                self._ssh_runner,
+                ssh_host,
+                _REMOTE_TOGGLE_WHALE_CMD,
+                req_payload,
+                25.0,
+            )
+            if rc != 0:
+                raise RuntimeError(f"ssh_whale_toggle_failed (rc={rc}): {(stderr or stdout).strip()[:220]}")
+            try:
+                res = json.loads(stdout)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"invalid_remote_whale_json: {stdout[:180]}") from exc
+            if not res.get("ok"):
+                err_code = str(res.get("error") or "whale_toggle_error")
+                if err_code.startswith("whale_not_found:"):
+                    raise LookupError(err_code)
+                raise RuntimeError(err_code)
+
+            self._cache.pop(bot_id, None)
+            self._record_audit(
+                user_id=user_id,
+                user_label=user_label,
+                bot_id=bot_id,
+                changes={
+                    f"whale:{res.get('label') or addr[:10]}": {
+                        "old": bool(res.get("prev_is_active")),
+                        "new": bool(res.get("is_active")),
+                    }
+                },
+                backup_path=str(res.get("backup_path") or ""),
+                restarted=False,
+            )
+            return {
+                "ok": True,
+                "bot_id": bot_id,
+                "address": addr,
+                "label": str(res.get("label") or addr[:10]),
+                "prev_is_active": bool(res.get("prev_is_active")),
+                "is_active": bool(res.get("is_active")),
+                "db_updated": bool(res.get("db_updated")),
+                "backup_path": str(res.get("backup_path") or ""),
                 "updated_at": utc_now_iso(),
             }

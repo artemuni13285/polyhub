@@ -291,6 +291,7 @@ export const App: React.FC = () => {
                         setPendingToggleBot(bot);
                       }}
                       onSnapshotRefresh={() => loadSnapshot(true)}
+                      onSnapshotUpdated={(nextSnap) => setSnapshot(nextSnap)}
                     />
                   )}
 

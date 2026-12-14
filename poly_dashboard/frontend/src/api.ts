@@ -232,6 +232,30 @@ export function updateBotSettings(
   });
 }
 
+export function toggleCopyWhale(
+  botId: string,
+  address: string,
+  isActive: boolean
+): Promise<{
+  ok: boolean;
+  whale: {
+    address: string;
+    label: string;
+    is_active: boolean;
+    prev_is_active: boolean;
+    db_updated: boolean;
+  };
+  snapshot: DashboardSnapshot;
+}> {
+  return requestJson(
+    `/api/bots/${encodeURIComponent(botId)}/whales/${encodeURIComponent(address)}/toggle`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ is_active: isActive }),
+    }
+  );
+}
+
 /* AI Portfolio Assistant APIs (Read-Only Vertex AI) */
 
 export interface AssistantMessage {
