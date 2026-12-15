@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from cryptography.fernet import Fernet
 
@@ -24,6 +24,7 @@ from shared.clob_executor import (
     LiveCredentials,
     load_live_credentials,
     mask_proxy_url,
+    resolve_exchange_order_version,
     resolve_execution_mode,
     snap_price_to_tick,
 )
@@ -917,6 +918,154 @@ class TestSetupLiveWalletCli(unittest.TestCase):
             self.assertEqual(loaded.api_secret, "test_api_secret_5678")
             self.assertEqual(loaded.api_passphrase, "test_api_pass_9012")
             self.assertIn("31.58.78.4", loaded.proxy_url)
+
+    def test_deposit_wallet_fok_exception_does_not_trip_kill_switch_and_encoders(self) -> None:
+        import importlib.util
+
+        async def ok_geo(_px: str | None) -> dict:
+            return {"blocked": False, "ip": "31.58.78.4", "country": "LV", "region": "RIX"}
+
+        # 1) PolyApiException for FOK miss MUST map to SKIP_FOK_UNFILLED with 0 consecutive errors
+        mock_fok_exc = MagicMock()
+        mock_fok_exc.create_order.return_value = {"signed": True}
+        mock_fok_exc.post_order.side_effect = RuntimeError(
+            "PolyApiException[status_code=400, error_message={'error': \"order couldn't be fully filled. FOK orders are fully filled or killed.\"}]"
+        )
+        ex = ClobExecutor(
+            ClobExecutorConfig(execution_mode="MICRO_LIVE", proxy_url="http://127.0.0.1:8888"),
+            credentials=LiveCredentials(
+                wallet_address="0x5515e4eaedfc468649111dc530bd47f16ade944e",
+                funder_address="0xc9018c2e95fd14c9f44d6009873d132e543328f3",
+                signature_type=3,
+            ),
+            clob_client=mock_fok_exc,
+            geoblock_fetcher=ok_geo,
+        )
+        for _ in range(6):
+            res = asyncio.run(ex.place_order("tok_fok_exc", "BUY", 0.50, 11.88, "FOK", effective_equity_usd=396.06))
+            self.assertFalse(res.ok)
+            self.assertEqual(res.reason, "SKIP_FOK_UNFILLED")
+            self.assertEqual(res.status, "UNFILLED")
+            self.assertFalse(res.kill_switch_triggered)
+        self.assertEqual(ex.consecutive_errors, 0)
+        self.assertFalse(ex.kill_switch_triggered)
+        self.assertIn("sig_type=3", repr(ex.credentials))
+        self.assertIn("0xc9018c2e", repr(ex.credentials))
+
+        # 2) setup_live_wallet Deposit Wallet ABI encoders & signature_type=3 Vault roundtrip
+        script_path = REPO_ROOT / "live" / "scripts" / "setup_live_wallet.py"
+        spec = importlib.util.spec_from_file_location("setup_live_wallet_dw", script_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        eoa = "0x5515e4eaedfc468649111dc530bd47f16ade944e"
+        dep = "0xc9018c2e95fd14c9f44d6009873d132e543328f3"
+        tx_data = mod.encode_transfer(eoa, 1_000_000)
+        self.assertTrue(tx_data.startswith("0xa9059cbb"))
+        self.assertEqual(len(tx_data), 2 + 8 + 128)
+        pred_data = mod.encode_predict_deposit_wallet(eoa)
+        self.assertTrue(pred_data.startswith("0x04f1d3c7"))
+        self.assertEqual(len(pred_data), 2 + 8 + 64)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vkey = root / ".vault_key"
+            vdb = root / "users.db"
+            sdir = root / "secrets"
+            fernet, _ = mod.load_or_create_fernet(vkey)
+            mod.write_secret_file_0600(
+                sdir / "wallet_private_key.enc",
+                fernet.encrypt(("0x" + "56" * 32).encode("utf-8")).decode("ascii"),
+            )
+            mod.save_clob_creds_to_vault(
+                fernet=fernet,
+                secrets_dir=sdir,
+                vault_db_path=vdb,
+                wallet_address=eoa,
+                api_key="dw_key_12345",
+                api_secret="dw_secret_67890",
+                api_passphrase="dw_pass_abcde",
+                proxy_url="http://u:pw@31.58.78.4:31280",
+                geoblock={"blocked": False, "ip": "31.58.78.4", "country": "LV", "region": "RIX"},
+                funder_address=dep,
+                signature_type=3,
+            )
+            loaded = load_live_credentials(
+                vault_db_path=vdb,
+                vault_key_path=vkey,
+                secrets_dir=sdir,
+                proxy_env_path=root / "none.env",
+            )
+            self.assertEqual(loaded.wallet_address, eoa)
+            self.assertEqual(loaded.funder_address, dep)
+            self.assertEqual(loaded.signature_type, 3)
+
+    def test_v2_v3_exchange_order_version_and_delayed_sports_reconcile(self) -> None:
+        # 1) /book version mapping: legacy CTF V1 ('v1' / None) -> Exchange V2 (2), PositionManager V2 ('v2') -> Exchange V3 (3)
+        self.assertEqual(resolve_exchange_order_version("v2"), 3)
+        self.assertEqual(resolve_exchange_order_version("v3"), 3)
+        self.assertEqual(resolve_exchange_order_version("v1"), 2)
+        self.assertEqual(resolve_exchange_order_version(""), 2)
+        self.assertIsNone(resolve_exchange_order_version(None))
+        self.assertEqual(resolve_exchange_order_version("v1", explicit_version=3), 3)
+
+        # Auto-probe via get_order_book populates cache accurately
+        cache: dict[str, int] = {}
+        mock_ob_client = MagicMock()
+        mock_ob_client.get_order_book.side_effect = lambda tid: (
+            {"version": "v2", "neg_risk": False} if tid == "tok_v3" else {"neg_risk": True}
+        )
+        self.assertEqual(ClobExecutor._detect_token_order_version_sync(mock_ob_client, "tok_v3", version_cache=cache), 3)
+        self.assertEqual(ClobExecutor._detect_token_order_version_sync(mock_ob_client, "tok_v2", version_cache=cache), 2)
+        self.assertEqual(cache, {"tok_v3": 3, "tok_v2": 2})
+
+        # 2) Live sports 'delayed' order MUST poll until MATCHED (not wrongly returned as UNFILLED!)
+        async def ok_geo(_px: str | None) -> dict:
+            return {"blocked": False, "ip": "31.58.78.4", "country": "LV", "region": "RIX"}
+
+        mock_delayed = MagicMock()
+        mock_delayed.create_order.return_value = {"signed": True}
+        mock_delayed.post_order.return_value = {
+            "orderID": "ord_sports_delay",
+            "status": "delayed",
+            "takingAmount": "",
+            "makingAmount": "",
+            "success": True,
+        }
+        mock_delayed.get_order.side_effect = [
+            {"id": "ord_sports_delay", "status": "DELAYED", "size_matched": "0", "original_size": "20", "price": "0.50"},
+            {"id": "ord_sports_delay", "status": "MATCHED", "size_matched": "20", "original_size": "20", "price": "0.50"},
+        ]
+
+        ex = ClobExecutor(
+            ClobExecutorConfig(execution_mode="MICRO_LIVE", proxy_url="http://127.0.0.1:8888"),
+            credentials=LiveCredentials(
+                wallet_address="0x5515e4eaedfc468649111dc530bd47f16ade944e",
+                funder_address="0xc9018c2e95fd14c9f44d6009873d132e543328f3",
+                signature_type=3,
+            ),
+            clob_client=mock_delayed,
+            geoblock_fetcher=ok_geo,
+        )
+        with patch("shared.clob_executor.asyncio.sleep", new=AsyncMock()):
+            res = asyncio.run(
+                ex.place_order(
+                    "tok_v3",
+                    "BUY",
+                    0.50,
+                    10.0,
+                    "FOK",
+                    book_version="v2",
+                    effective_equity_usd=396.06,
+                )
+            )
+        self.assertTrue(res.ok)
+        self.assertEqual(res.order_id, "ord_sports_delay")
+        self.assertAlmostEqual(res.shares, 20.0)
+        self.assertAlmostEqual(res.fill_price, 0.50)
+        self.assertEqual(ex._token_order_version_cache.get("tok_v3"), 3)
+        self.assertEqual(ex.consecutive_errors, 0)
 
 
 if __name__ == "__main__":

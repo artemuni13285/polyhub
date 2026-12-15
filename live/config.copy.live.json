@@ -2,6 +2,8 @@
   "bot_id": "live_poly_copy",
   "execution_mode": "LIVE_DRY_RUN",
   "live_order_type": "FOK",
+  "deposit_wallet_address": "0xc9018c2e95fd14c9f44d6009873d132e543328f3",
+  "signature_type": 3,
   "db_path": "data/live_copy.db",
   "sibling_sport_db_path": "",
   "initial_balance_usd": 396.06,

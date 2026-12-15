@@ -24,7 +24,10 @@ Security guarantees:
 from __future__ import annotations
 
 import argparse
+import base64
 import getpass
+import hashlib
+import hmac
 import importlib
 import json
 import os
@@ -50,12 +53,38 @@ USDC_E_CONTRACT = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
 PUSD_CONTRACT = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
 COLLATERAL_ONRAMP_CONTRACT = "0x93070a847efEf7F70739046A929D47a521F5B8ee"
 CTF_CONTRACT = "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045"
+POSITION_MANAGER_CONTRACT = "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF"
+DEPOSIT_WALLET_FACTORY = "0x00000000000Fb5C9ADea0298D729A0CB3823Cc07"
+DEPOSIT_WALLET_BEACON = "0x7A18EDfe055488A3128f01F563e5B479D92ffc3a"
+RELAYER_URL = "https://relayer-v2.polymarket.com"
 
 POLYMARKET_SPENDERS: tuple[tuple[str, str], ...] = (
     ("CTF Exchange V2", "0xE111180000d2663C0091e4f400237545B87B996B"),
     ("NegRisk CTF Exchange V2", "0xe2222d279d744050d28e00520010520000310F59"),
     ("Exchange V3", "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"),
     ("NegRisk Adapter", "0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296"),
+)
+
+# Exact Polymarket CLOB V2 Deposit Wallet trading contracts (per Polymarket/py-sdk)
+DEPOSIT_WALLET_ERC20_APPROVALS: tuple[tuple[str, str], ...] = (
+    ("CTFExchangeV2", "0xE111180000d2663C0091e4f400237545B87B996B"),
+    ("NegRiskCtfExchangeV2", "0xe2222d279d744050d28e00520010520000310F59"),
+    ("ExchangeV3", "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"),
+    ("CollateralAdapter", "0xAdA100Db00Ca00073811820692005400218FcE1f"),
+    ("NegRiskCollateralAdapter", "0xadA2005600Dec949baf300f4C6120000bDB6eAab"),
+    ("ProtocolV2Router", "0x12121212006e4CD160D18e3f00711DA5c3372600"),
+)
+DEPOSIT_WALLET_ERC1155_APPROVALS: tuple[tuple[str, str, str], ...] = (
+    ("CTF->CTFExchangeV2", CTF_CONTRACT, "0xE111180000d2663C0091e4f400237545B87B996B"),
+    ("CTF->NegRiskCtfExchangeV2", CTF_CONTRACT, "0xe2222d279d744050d28e00520010520000310F59"),
+    ("CTF->CollateralAdapter", CTF_CONTRACT, "0xAdA100Db00Ca00073811820692005400218FcE1f"),
+    ("CTF->NegRiskCollateralAdapter", CTF_CONTRACT, "0xadA2005600Dec949baf300f4C6120000bDB6eAab"),
+    ("CTF->AutoRedeemOperator", CTF_CONTRACT, "0xa1200000d0002264C9a1698e001292D00E1b00af"),
+    ("CTF->BinaryModule", CTF_CONTRACT, "0x1000008dD9001B968442c1000017eaE6E0dA00Ba"),
+    ("CTF->NegRiskModule", CTF_CONTRACT, "0x200000900045e3B6259600682756002200028933"),
+    ("PosMgr->ProtocolV2Router", POSITION_MANAGER_CONTRACT, "0x12121212006e4CD160D18e3f00711DA5c3372600"),
+    ("PosMgr->ExchangeV3", POSITION_MANAGER_CONTRACT, "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"),
+    ("PosMgr->AutoRedeemOperator", POSITION_MANAGER_CONTRACT, "0xa1200000d0002264C9a1698e001292D00E1b00af"),
 )
 
 POLYGON_RPC_URLS: tuple[str, ...] = (
@@ -187,6 +216,16 @@ def encode_set_approval_for_all(operator: str, approved: bool = True) -> str:
 def encode_wrap(asset: str, to: str, amount: int) -> str:
     """ABI calldata for CollateralOnramp.wrap(address _asset, address _to, uint256 _amount) -> selector 0x62355638."""
     return "0x62355638" + pad_address(asset) + pad_address(to) + pad_uint256(amount)
+
+
+def encode_transfer(to: str, amount: int) -> str:
+    """ABI calldata for ERC-20 transfer(address to, uint256 amount) -> selector 0xa9059cbb."""
+    return "0xa9059cbb" + pad_address(to) + pad_uint256(amount)
+
+
+def encode_predict_deposit_wallet(eoa_address: str) -> str:
+    """ABI calldata for DepositWalletFactory.predictWalletAddress(bytes32 _id) -> selector 0x04f1d3c7."""
+    return "0x04f1d3c7" + pad_address(eoa_address)
 
 
 def normalize_private_key(raw: str) -> str:
@@ -326,19 +365,26 @@ def save_clob_creds_to_vault(
     api_passphrase: str,
     proxy_url: str,
     geoblock: dict[str, Any],
+    funder_address: str = "",
+    signature_type: int | None = None,
 ) -> None:
     """Save Fernet-encrypted CLOB L2 credentials to secrets/clob_credentials.json.enc AND users.db."""
-    payload_json = json.dumps(
-        {
-            "wallet_address": wallet_address.lower(),
-            "api_key": api_key,
-            "api_secret": api_secret,
-            "api_passphrase": api_passphrase,
-            "signature_type": 0,
-            "updated_at": utc_now_iso(),
-        },
-        ensure_ascii=False,
+    eff_sig_type = (
+        int(signature_type)
+        if signature_type is not None
+        else (3 if funder_address and funder_address.lower() != wallet_address.lower() else 0)
     )
+    payload_dict: dict[str, Any] = {
+        "wallet_address": wallet_address.lower(),
+        "api_key": api_key,
+        "api_secret": api_secret,
+        "api_passphrase": api_passphrase,
+        "signature_type": eff_sig_type,
+        "updated_at": utc_now_iso(),
+    }
+    if funder_address:
+        payload_dict["funder_address"] = funder_address.lower()
+    payload_json = json.dumps(payload_dict, ensure_ascii=False)
     enc_blob = fernet.encrypt(payload_json.encode("utf-8")).decode("ascii")
     write_secret_file_0600(secrets_dir / "clob_credentials.json.enc", enc_blob)
 
@@ -712,6 +758,172 @@ def _import_clob_sdk():
         return ClobClient, ApiCreds, AssetType, BalanceAllowanceParams, "v1"
 
 
+def _build_relayer_builder_headers(
+    builder_creds: dict[str, str],
+    method: str,
+    path: str,
+    body: str | None = None,
+) -> dict[str, str]:
+    ts = str(int(time.time()))
+    msg = ts + method.upper() + path + (body or "")
+    sec_bytes = base64.urlsafe_b64decode(builder_creds["secret"])
+    sig = base64.urlsafe_b64encode(
+        hmac.new(sec_bytes, msg.encode("utf-8"), hashlib.sha256).digest()
+    ).decode("utf-8")
+    return {
+        "POLY_BUILDER_API_KEY": builder_creds["key"],
+        "POLY_BUILDER_PASSPHRASE": builder_creds["passphrase"],
+        "POLY_BUILDER_SIGNATURE": sig,
+        "POLY_BUILDER_TIMESTAMP": ts,
+        "Content-Type": "application/json",
+    }
+
+
+def load_builder_creds(*, fernet: Any, secrets_dir: Path) -> dict[str, str] | None:
+    bfile = secrets_dir / "builder_credentials.json.enc"
+    if not bfile.exists():
+        return None
+    raw = fernet.decrypt(bfile.read_bytes().strip()).decode("utf-8")
+    data = json.loads(raw)
+    if isinstance(data, dict) and data.get("key") and data.get("secret") and data.get("passphrase"):
+        return {
+            "key": str(data["key"]),
+            "secret": str(data["secret"]),
+            "passphrase": str(data["passphrase"]),
+        }
+    return None
+
+
+def predict_deposit_wallet_address(rpc: PolygonRpcClient, eoa_address: str) -> str:
+    res = rpc._call(
+        "eth_call",
+        [{"to": DEPOSIT_WALLET_FACTORY, "data": encode_predict_deposit_wallet(eoa_address)}, "latest"],
+    )
+    if not isinstance(res, str) or len(res) < 42:
+        raise RuntimeError(f"Failed to predict Deposit Wallet address: {res}")
+    return ("0x" + res[-40:]).lower()
+
+
+def read_deposit_wallet_owner(rpc: PolygonRpcClient, deposit_wallet: str) -> tuple[bool, str]:
+    code = str(rpc._call("eth_getCode", [deposit_wallet, "latest"]) or "0x")
+    if len(code) <= 2:
+        return False, ""
+    owner_hex = str(rpc._call("eth_call", [{"to": deposit_wallet, "data": "0x8da5cb5b"}, "latest"]) or "")
+    if len(owner_hex) < 42:
+        return True, ""
+    return True, ("0x" + owner_hex[-40:]).lower()
+
+
+def submit_deposit_wallet_batch(
+    *,
+    rpc: PolygonRpcClient,
+    private_key: str,
+    eoa_address: str,
+    deposit_wallet: str,
+    builder_creds: dict[str, str],
+    proxy_url: str,
+    calls: list[tuple[str, int, str]],
+    metadata: str,
+) -> str:
+    """Sign an EIP-712 DepositWallet Batch and submit gaslessly through Polymarket Relayer V2."""
+    import httpx
+    from eth_account import Account
+    from eth_account.messages import encode_typed_data
+    from eth_utils import to_checksum_address
+
+    acct = Account.from_key(private_key)
+    eoa_cs = to_checksum_address(eoa_address)
+    dep_cs = to_checksum_address(deposit_wallet)
+    factory_cs = to_checksum_address(DEPOSIT_WALLET_FACTORY)
+
+    with httpx.Client(proxy=proxy_url, timeout=25.0) as hc:
+        r_nonce = hc.get(f"{RELAYER_URL}/nonce?address={eoa_cs}&type=WALLET")
+        r_nonce.raise_for_status()
+        relayer_nonce = int(r_nonce.json()["nonce"])
+        # nonce() selector = 0xaffed0e0
+        onchain_nonce = int(
+            str(rpc._call("eth_call", [{"to": dep_cs, "data": "0xaffed0e0"}, "latest"]) or "0x0"),
+            16,
+        )
+        nonce_int = max(relayer_nonce, onchain_nonce)
+        deadline_int = int(time.time()) + 600
+        typed = {
+            "domain": {
+                "chainId": POLYGON_CHAIN_ID,
+                "name": "DepositWallet",
+                "verifyingContract": dep_cs,
+                "version": "1",
+            },
+            "types": {
+                "EIP712Domain": [
+                    {"name": "name", "type": "string"},
+                    {"name": "version", "type": "string"},
+                    {"name": "chainId", "type": "uint256"},
+                    {"name": "verifyingContract", "type": "address"},
+                ],
+                "Batch": [
+                    {"name": "wallet", "type": "address"},
+                    {"name": "nonce", "type": "uint256"},
+                    {"name": "deadline", "type": "uint256"},
+                    {"name": "calls", "type": "Call[]"},
+                ],
+                "Call": [
+                    {"name": "target", "type": "address"},
+                    {"name": "value", "type": "uint256"},
+                    {"name": "data", "type": "bytes"},
+                ],
+            },
+            "primaryType": "Batch",
+            "message": {
+                "wallet": dep_cs,
+                "nonce": nonce_int,
+                "deadline": deadline_int,
+                "calls": [
+                    {
+                        "target": to_checksum_address(t),
+                        "value": int(v),
+                        "data": bytes.fromhex(d.removeprefix("0x")),
+                    }
+                    for t, v, d in calls
+                ],
+            },
+        }
+        sig = "0x" + acct.sign_message(encode_typed_data(full_message=typed)).signature.hex()
+        payload = {
+            "type": "WALLET",
+            "from": eoa_cs,
+            "to": factory_cs,
+            "nonce": str(nonce_int),
+            "signature": sig,
+            "metadata": metadata,
+            "depositWalletParams": {
+                "depositWallet": dep_cs,
+                "deadline": str(deadline_int),
+                "calls": [
+                    {"target": to_checksum_address(t), "value": str(v), "data": d}
+                    for t, v, d in calls
+                ],
+            },
+        }
+        body_str = json.dumps(payload, separators=(",", ":"))
+        hdrs = _build_relayer_builder_headers(builder_creds, "POST", "/submit", body_str)
+        r_sub = hc.post(f"{RELAYER_URL}/submit", content=body_str, headers=hdrs)
+        r_sub.raise_for_status()
+        sub = r_sub.json()
+        tx_id = sub.get("transactionID") or sub.get("transaction_id")
+        tx_hash = str(sub.get("transactionHash") or "")
+        for _ in range(45):
+            time.sleep(2.0)
+            rows = hc.get(f"{RELAYER_URL}/transaction?id={tx_id}").json()
+            st = rows[0].get("state") if isinstance(rows, list) and rows else str(rows)
+            tx_hash = str((rows[0].get("transactionHash") if isinstance(rows, list) and rows else tx_hash) or tx_hash)
+            if st in ("STATE_CONFIRMED", "STATE_MINED"):
+                return tx_hash
+            if st in ("STATE_FAILED", "STATE_INVALID"):
+                raise RuntimeError(f"Relayer transaction failed ({st}): {tx_id}")
+        raise RuntimeError(f"Relayer timeout waiting for transaction {tx_id}")
+
+
 def derive_and_verify_clob_l2(
     *,
     private_key: str,
@@ -719,16 +931,26 @@ def derive_and_verify_clob_l2(
     existing_creds: tuple[str, str, str] | None = None,
     derive_new: bool = True,
     refresh_allowance: bool = True,
+    funder_address: str = "",
+    signature_type: int = 0,
 ) -> tuple[str, str, str, dict[str, Any]]:
     ClobClient, ApiCreds, AssetType, BalanceAllowanceParams, sdk_ver = _import_clob_sdk()
 
     configure_py_clob_proxy(proxy_url)
-    client = ClobClient(
-        host=CLOB_HOST,
-        key=private_key,
-        chain_id=POLYGON_CHAIN_ID,
-        signature_type=0,
-    )
+    kwargs: dict[str, Any] = {
+        "host": CLOB_HOST,
+        "key": private_key,
+        "chain_id": POLYGON_CHAIN_ID,
+        "signature_type": int(signature_type),
+    }
+    if funder_address:
+        try:
+            from eth_utils import to_checksum_address
+
+            kwargs["funder"] = to_checksum_address(funder_address)
+        except Exception:
+            kwargs["funder"] = funder_address
+    client = ClobClient(**kwargs)
 
     if derive_new or existing_creds is None:
         derive_fn = getattr(client, "create_or_derive_api_key", None) or getattr(
@@ -744,7 +966,7 @@ def derive_and_verify_clob_l2(
 
     client.set_api_creds(creds)
 
-    bal_params = BalanceAllowanceParams(asset_type=AssetType.COLLATERAL, signature_type=0)
+    bal_params = BalanceAllowanceParams(asset_type=AssetType.COLLATERAL, signature_type=int(signature_type))
     if refresh_allowance:
         try:
             client.update_balance_allowance(bal_params)
@@ -818,6 +1040,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Пропустить отправку on-chain транзакций (только Vault + L2 + проверка).",
     )
+    parser.add_argument(
+        "--withdraw-to-eoa",
+        default=None,
+        metavar="AMOUNT_USD|all",
+        help="Вывести указанную сумму pUSD (или 'all') из Polymarket Deposit Wallet обратно на EOA (gasless через Relayer V2).",
+    )
     args = parser.parse_args(argv)
 
     vault_key_path = Path(os.getenv("POLY_VAULT_KEY_PATH", "/root/sim_bots/poly_dashboard/data/.vault_key"))
@@ -875,6 +1103,56 @@ def main(argv: list[str] | None = None) -> int:
         sys.path.insert(0, str(repo_root))
     from shared.clob_executor import load_live_credentials
 
+    if args.withdraw_to_eoa is not None:
+        creds = load_live_credentials(
+            vault_db_path=vault_db_path,
+            vault_key_path=vault_key_path,
+            secrets_dir=secrets_dir,
+            proxy_env_path=proxy_env_path,
+        )
+        if not creds.has_private_key:
+            print("[ERROR] Приватный ключ в Vault не найден.", file=sys.stderr)
+            return 1
+        builder_creds = load_builder_creds(fernet=fernet, secrets_dir=secrets_dir)
+        if builder_creds is None:
+            print("[ERROR] Builder API ключ (builder_credentials.json.enc) не найден в Vault.", file=sys.stderr)
+            return 1
+        dep_addr = (creds.funder_address or predict_deposit_wallet_address(rpc, expected_addr)).lower()
+        deployed, dep_owner = read_deposit_wallet_owner(rpc, dep_addr)
+        if not deployed or dep_owner != expected_addr:
+            print(f"[ERROR] Deposit Wallet {dep_addr} не подтверждён (deployed={deployed}, owner={dep_owner}).", file=sys.stderr)
+            return 1
+        dep_state = rpc.read_wallet_state(dep_addr)
+        dep_raw = int(dep_state["pusd_raw"])
+        raw_arg = str(args.withdraw_to_eoa).strip().lower()
+        if raw_arg == "all":
+            withdraw_raw = dep_raw
+        else:
+            withdraw_raw = int(round(float(raw_arg) * 1e6))
+        if withdraw_raw <= 0 or withdraw_raw > dep_raw:
+            print(
+                f"[ERROR] Некорректная сумма вывода: запрошено {withdraw_raw/1e6:.6f} pUSD, доступно {dep_raw/1e6:.6f} pUSD.",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"Вывод ${withdraw_raw/1e6:.6f} pUSD из Deposit Wallet {dep_addr} -> EOA {expected_addr} (gasless Relayer V2)...")
+        tx_hash = submit_deposit_wallet_batch(
+            rpc=rpc,
+            private_key=creds.private_key,
+            eoa_address=expected_addr,
+            deposit_wallet=dep_addr,
+            builder_creds=builder_creds,
+            proxy_url=proxy_url,
+            calls=[(PUSD_CONTRACT, 0, encode_transfer(expected_addr, withdraw_raw))],
+            metadata=f"Withdraw ${withdraw_raw/1e6:.2f} pUSD to EOA",
+        )
+        eoa_after = rpc.read_wallet_state(expected_addr)
+        dep_after = rpc.read_wallet_state(dep_addr)
+        print(f"  [OK] Подтверждено: https://polygonscan.com/tx/{tx_hash}")
+        print(f"  EOA pUSD:            ${eoa_after['pusd_balance']:.2f} ({eoa_after['pusd_exact']:.6f})")
+        print(f"  Deposit Wallet pUSD: ${dep_after['pusd_balance']:.2f} ({dep_after['pusd_exact']:.6f})")
+        return 0
+
     if args.check_only:
         creds = load_live_credentials(
             vault_db_path=vault_db_path,
@@ -882,12 +1160,19 @@ def main(argv: list[str] | None = None) -> int:
             secrets_dir=secrets_dir,
             proxy_env_path=proxy_env_path,
         )
+        dep_addr = (creds.funder_address or predict_deposit_wallet_address(rpc, expected_addr)).lower()
+        dep_deployed, dep_owner = read_deposit_wallet_owner(rpc, dep_addr)
         print("[4/5] Загрузка секретов из Vault (read-only):")
         print(f"  wallet_address:  {creds.wallet_address or 'none'}")
+        print(f"  funder_address:  {creds.funder_address or dep_addr} (deployed={dep_deployed}, owner_match={dep_owner == expected_addr})")
+        print(f"  signature_type:  {creds.signature_type}")
         print(f"  has_private_key: {creds.has_private_key}")
         print(f"  has_l2_creds:    {creds.has_l2_credentials} (api_key={mask_api_key(creds.api_key) or 'none'})")
         print(f"  proxy:           {mask_proxy_url(creds.proxy_url) or 'none'}")
         print(f"  source:          {creds.source}")
+        if dep_deployed:
+            dep_state = rpc.read_wallet_state(dep_addr)
+            print(f"  Deposit pUSD:    ${dep_state['pusd_balance']:.2f} ({dep_state['pusd_exact']:.6f})")
         if creds.has_private_key and creds.has_l2_credentials:
             _, _, _, vinfo = derive_and_verify_clob_l2(
                 private_key=creds.private_key,
@@ -895,9 +1180,11 @@ def main(argv: list[str] | None = None) -> int:
                 existing_creds=(creds.api_key, creds.api_secret, creds.api_passphrase),
                 derive_new=False,
                 refresh_allowance=False,
+                funder_address=creds.funder_address,
+                signature_type=creds.signature_type,
             )
             print(
-                f"[5/5] Аутентифицированная проверка CLOB ({vinfo['sdk_version']}): OK | "
+                f"[5/5] Аутентифицированная проверка CLOB ({vinfo['sdk_version']}, sig_type={creds.signature_type}): OK | "
                 f"balance=${vinfo['clob_balance_usd']:.2f} | "
                 f"allowances_nonzero={vinfo['clob_allowances_nonzero']}/{vinfo['clob_allowances_count']} | "
                 f"open_orders={vinfo['open_orders_count']}"

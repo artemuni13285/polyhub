@@ -45,6 +45,7 @@ GEOBLOCK_URL = "https://polymarket.com/api/geoblock"
 POLYGON_CHAIN_ID = 137
 PUSD_CONTRACT = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
 USDC_E_CONTRACT = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
+DEPOSIT_WALLET_FACTORY = "0x00000000000Fb5C9ADea0298D729A0CB3823Cc07"
 POLYGON_RPC_URLS = (
     "https://polygon-bor-rpc.publicnode.com",
     "https://1rpc.io/matic",
@@ -61,6 +62,39 @@ ALLOWED_SIDES = frozenset({"BUY", "SELL"})
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _to_checksum_address(addr: str) -> str:
+    cleaned = (addr or "").strip()
+    if not cleaned:
+        return ""
+    try:
+        from eth_utils import to_checksum_address  # type: ignore[import-not-found]
+
+        return str(to_checksum_address(cleaned))
+    except Exception:
+        return cleaned
+
+
+def resolve_exchange_order_version(
+    book_version: Any = None,
+    explicit_version: int | None = None,
+) -> int | None:
+    """Map Polymarket CLOB /book market version to py-clob-client-v2 exchange signing version.
+
+    - Legacy CTF V1 tokens (/book version absent or 'v1') trade on Exchange V2 -> version=2.
+    - Modern PositionManager V2 tokens (/book version 'v2') trade on Exchange V3 -> version=3.
+    """
+    if explicit_version in (1, 2, 3):
+        return int(explicit_version)
+    if book_version is None:
+        return None
+    raw = str(book_version).strip().lower()
+    if not raw or raw in ("v1", "1"):
+        return 2
+    if raw in ("v2", "2", "v3", "3"):
+        return 3
+    return None
 
 
 def mask_proxy_url(raw: str | None) -> str:
@@ -194,6 +228,8 @@ class LiveCredentials:
     def __repr__(self) -> str:
         return (
             f"LiveCredentials(wallet={self.wallet_address[:10] + '…' if self.wallet_address else 'none'}, "
+            f"funder={self.funder_address[:10] + '…' if self.funder_address else 'none'}, "
+            f"sig_type={self.signature_type}, "
             f"has_pk={self.has_private_key}, has_l2={self.has_l2_credentials}, "
             f"proxy={mask_proxy_url(self.proxy_url) or 'none'}, source={self.source})"
         )
@@ -500,6 +536,7 @@ class ClobExecutor:
         self.kill_switch_reason: str = ""
         self.last_geoblock: dict[str, Any] | None = None
         self._last_geoblock_ts: float = 0.0
+        self._token_order_version_cache: dict[str, int] = {}
 
     @property
     def mode(self) -> str:
@@ -706,12 +743,20 @@ class ClobExecutor:
             "host": self.cfg.clob_host,
             "key": self.credentials.private_key,
             "chain_id": self.cfg.chain_id,
-            "signature_type": self.credentials.signature_type,
+            "signature_type": int(self.credentials.signature_type),
         }
         if self.credentials.funder_address:
-            kwargs["funder"] = self.credentials.funder_address
+            kwargs["funder"] = _to_checksum_address(self.credentials.funder_address)
 
         client = ClobClient(**kwargs)
+        logger.info(
+            "Initialized Polymarket CLOB V2 client (sig_type=%d, funder=%s, proxy=%s)",
+            int(self.credentials.signature_type),
+            (self.credentials.funder_address[:10] + "…" + self.credentials.funder_address[-4:])
+            if len(self.credentials.funder_address) >= 14
+            else (self.credentials.funder_address or "EOA"),
+            self.proxy_masked or "direct",
+        )
         if self.credentials.has_l2_credentials:
             client.set_api_creds(
                 ApiCreds(
@@ -800,6 +845,8 @@ class ClobExecutor:
         shares: float | None = None,
         tick_size: float | None = None,
         neg_risk: bool = False,
+        book_version: str | None = None,
+        order_version: int | None = None,
         market_label: str = "",
         effective_equity_usd: float | None = None,
     ) -> OrderResult:
@@ -1072,6 +1119,9 @@ class ClobExecutor:
         # =====================================================================
         try:
             client = self._get_or_init_clob_client(require_l2=True)
+            resolved_ver = resolve_exchange_order_version(book_version, order_version)
+            if resolved_ver is not None:
+                self._token_order_version_cache[tid] = resolved_ver
             resp = await asyncio.to_thread(
                 self._submit_order_sync,
                 client,
@@ -1080,6 +1130,8 @@ class ClobExecutor:
                 limit_price,
                 calc_shares,
                 norm_type,
+                resolved_ver,
+                self._token_order_version_cache,
             )
             order_id = str(resp.get("orderID") or resp.get("order_id") or resp.get("id") or "")
             raw_status = str(resp.get("status") or "").upper()
@@ -1155,18 +1207,36 @@ class ClobExecutor:
                     error=f"order_status={raw_status}",
                 )
 
-            recon = await self.reconcile_fill(order_id) if order_id else FillReconciliation(
-                ok=True,
-                order_id=order_id,
-                status=raw_status or "SUBMITTED",
-                filled_shares=calc_shares if raw_status == "MATCHED" else 0.0,
-                avg_fill_price=limit_price,
-                filled_usd=calc_usd if raw_status == "MATCHED" else 0.0,
-            )
-            # Retry once briefly if post_order said MATCHED but get_order hasn't indexed fill yet
-            if order_id and raw_status == "MATCHED" and recon.filled_shares <= 0.0:
-                await asyncio.sleep(0.35)
-                recon = await self.reconcile_fill(order_id)
+            pending_statuses = {"DELAYED", "LIVE", "PENDING", "OPEN", "SUBMITTED"}
+            if order_id and raw_status in pending_statuses:
+                # Live sports markets apply a 1-3s matching delay (status='delayed'); poll until settled
+                recon = FillReconciliation(ok=False, order_id=order_id, status=raw_status)
+                for delay_sec in (0.65, 0.85, 1.0, 1.2, 1.5):
+                    await asyncio.sleep(delay_sec)
+                    recon = await self.reconcile_fill(order_id)
+                    if recon.filled_shares > 0.0:
+                        break
+                    if recon.ok and recon.status.upper() not in pending_statuses:
+                        break
+            else:
+                recon = await self.reconcile_fill(order_id) if order_id else FillReconciliation(
+                    ok=True,
+                    order_id=order_id,
+                    status=raw_status or "SUBMITTED",
+                    filled_shares=calc_shares if raw_status == "MATCHED" else 0.0,
+                    avg_fill_price=limit_price,
+                    filled_usd=calc_usd if raw_status == "MATCHED" else 0.0,
+                )
+                # Retry once briefly if post_order said MATCHED but get_order hasn't indexed fill yet
+                if order_id and raw_status == "MATCHED" and recon.filled_shares <= 0.0:
+                    await asyncio.sleep(0.35)
+                    recon = await self.reconcile_fill(order_id)
+                elif order_id and recon.ok and recon.status.upper() in pending_statuses and recon.filled_shares <= 0.0:
+                    for delay_sec in (0.7, 1.0, 1.2):
+                        await asyncio.sleep(delay_sec)
+                        recon = await self.reconcile_fill(order_id)
+                        if recon.filled_shares > 0.0 or (recon.ok and recon.status.upper() not in pending_statuses):
+                            break
 
             # Fallback to post_order takingAmount/makingAmount if get_order didn't return size_matched yet
             resp_shares = 0.0
@@ -1247,6 +1317,33 @@ class ClobExecutor:
             )
         except Exception as exc:
             err_msg = self._sanitize_error(exc)
+            low_err = err_msg.lower()
+            # py-clob-client-v2 raises PolyApiException(400) when a FOK order cannot be fully filled —
+            # this is normal liquidity/slippage behavior, NOT a transport/auth error, so never trip Kill-Switch.
+            if (
+                "couldn't be fully filled" in low_err
+                or "fully filled or killed" in low_err
+                or ("fok" in low_err and "killed" in low_err)
+                or "no match" in low_err
+            ):
+                self._record_success()
+                return OrderResult(
+                    ok=False,
+                    mode=mode,
+                    dry_run=False,
+                    order_id="",
+                    status="UNFILLED",
+                    token_id=tid,
+                    side=norm_side,
+                    order_type=norm_type,
+                    limit_price=limit_price,
+                    requested_usd=calc_usd,
+                    shares=0.0,
+                    signed=True,
+                    payload=payload,
+                    reason="SKIP_FOK_UNFILLED",
+                    error=err_msg,
+                )
             ks, ks_reason = self._record_error("post_order_exception", err_msg)
             return OrderResult(
                 ok=False,
@@ -1268,6 +1365,36 @@ class ClobExecutor:
             )
 
     @classmethod
+    def _detect_token_order_version_sync(
+        cls,
+        client: Any,
+        token_id: str,
+        explicit_version: int | None = None,
+        version_cache: dict[str, int] | None = None,
+    ) -> int:
+        if explicit_version in (1, 2, 3):
+            if version_cache is not None:
+                version_cache[token_id] = int(explicit_version)
+            return int(explicit_version)
+        if version_cache is not None and token_id in version_cache:
+            return int(version_cache[token_id])
+
+        detected = 2
+        get_ob = getattr(client, "get_order_book", None)
+        if callable(get_ob):
+            try:
+                ob = get_ob(token_id)
+                bv = ob.get("version") if isinstance(ob, dict) else getattr(ob, "version", None)
+                mapped = resolve_exchange_order_version(bv)
+                if mapped is not None:
+                    detected = mapped
+            except Exception as exc:
+                logger.debug("Orderbook version probe skipped for %s: %s", token_id[:14], exc)
+        if version_cache is not None:
+            version_cache[token_id] = detected
+        return detected
+
+    @classmethod
     def _submit_order_sync(
         cls,
         client: Any,
@@ -1276,14 +1403,53 @@ class ClobExecutor:
         price: float,
         size_shares: float,
         order_type: str,
+        order_version: int | None = None,
+        version_cache: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         try:
             _, _, OrderArgs, OrderType, *_ = cls._import_clob_sdk()
+            try:
+                from py_clob_client_v2 import PartialCreateOrderOptions  # type: ignore[import-not-found]
+            except ImportError:
+                PartialCreateOrderOptions = None
 
             ot = OrderType.FOK if order_type == "FOK" else OrderType.FAK
-            order_args = OrderArgs(token_id=token_id, price=price, size=size_shares, side=side)
-            signed_order = client.create_order(order_args)
-            res = client.post_order(signed_order, ot)
+            resolved_ver = cls._detect_token_order_version_sync(
+                client, token_id, explicit_version=order_version, version_cache=version_cache
+            )
+
+            def _sign_and_post(ver: int) -> Any:
+                order_args = OrderArgs(token_id=token_id, price=price, size=size_shares, side=side)
+                if PartialCreateOrderOptions is not None:
+                    signed_order = client.create_order(order_args, PartialCreateOrderOptions(version=ver))
+                else:
+                    signed_order = client.create_order(order_args)
+                return client.post_order(signed_order, ot)
+
+            try:
+                res = _sign_and_post(resolved_ver)
+            except Exception as exc:
+                err_low = str(exc).lower()
+                if (
+                    PartialCreateOrderOptions is not None
+                    and resolved_ver in (2, 3)
+                    and (
+                        "signature does not match order hash" in err_low
+                        or "invalid poly_1271 signature" in err_low
+                    )
+                ):
+                    alt_ver = 3 if resolved_ver == 2 else 2
+                    logger.warning(
+                        "POLY_1271 order hash mismatch on version=%d for token %s — retrying with version=%d",
+                        resolved_ver,
+                        token_id[:14],
+                        alt_ver,
+                    )
+                    if version_cache is not None:
+                        version_cache[token_id] = alt_ver
+                    res = _sign_and_post(alt_ver)
+                else:
+                    raise
         except ImportError:
             # Support duck-typed injected client in unit tests
             signed_order = client.create_order(
@@ -1351,7 +1517,8 @@ class ClobExecutor:
             except Exception as exc:
                 logger.debug("CLOB balance fetch failed, falling back to Polygon RPC: %s", self._sanitize_error(exc))
 
-        addr = self.credentials.wallet_address.strip().lower()
+        # Read on-chain balance from trading funder (Deposit Wallet) when configured, else EOA
+        addr = (self.credentials.funder_address or self.credentials.wallet_address).strip().lower()
         if not (addr.startswith("0x") and len(addr) == 42):
             return None
 

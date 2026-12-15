@@ -50,6 +50,7 @@ export const MobileWalletScreen: React.FC<MobileWalletScreenProps> = ({
   const [connectBusy, setConnectBusy] = useState(false);
   const [connectErr, setConnectErr] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [copiedDep, setCopiedDep] = useState(false);
 
   const [proxyInput, setProxyInput] = useState('');
   const [proxyBusy, setProxyBusy] = useState(false);
@@ -203,7 +204,10 @@ export const MobileWalletScreen: React.FC<MobileWalletScreenProps> = ({
   const copyLiveMode = liveBots?.bots?.live_poly_copy?.execution_mode || 'LIVE_DRY_RUN';
   const weatherLiveMode = liveBots?.bots?.live_poly_weather?.execution_mode || 'LIVE_DRY_RUN';
   const pusdBalance = onchain?.pusd_balance ?? onchain?.usdc_e_balance ?? 0;
+  const eoaPusdBalance = onchain?.eoa_pusd_balance ?? 0;
   const usdcEBalance = onchain?.usdc_e_balance ?? 0;
+  const depositWalletAddr = onchain?.deposit_wallet_deployed ? onchain.deposit_wallet_address || null : null;
+  const hasEoaPusdRemainder = Boolean(depositWalletAddr) && eoaPusdBalance > 0.004;
   const hasUnwrappedUsdcE = onchain?.pusd_balance !== undefined && usdcEBalance > 0.004;
   const collateralOk = Boolean(onchain?.pusd_recommended_ok ?? onchain?.usdc_e_recommended_ok);
   const approvedCount = onchain?.approved_count ?? (onchain?.allowances_ok ? 8 : 0);
@@ -306,7 +310,14 @@ export const MobileWalletScreen: React.FC<MobileWalletScreenProps> = ({
             >
               {fmtUsd(pusdBalance)}
             </div>
-            <div className="text-[10.5px] m-text-muted truncate">CLOB V2 · Polygon</div>
+            <div className="text-[10.5px] m-text-muted truncate">
+              {depositWalletAddr ? 'Deposit Wallet · V2' : 'CLOB V2 · Polygon'}
+            </div>
+            {hasEoaPusdRemainder && (
+              <div className="text-[10px] m-text-muted truncate">
+                EOA pUSD: {fmtUsd(eoaPusdBalance)}
+              </div>
+            )}
             {hasUnwrappedUsdcE && (
               <div className="text-[10px] m-text-muted truncate">
                 USDC.e: {fmtUsd(usdcEBalance)}
@@ -387,6 +398,41 @@ export const MobileWalletScreen: React.FC<MobileWalletScreenProps> = ({
                 <span>{ms.wallet.disconnectWallet}</span>
               </button>
             </div>
+
+            {depositWalletAddr && (
+              <div
+                data-testid="mobile-wallet-deposit-addr"
+                className="px-3 py-2 rounded-2xl m-tile flex items-center justify-between gap-2 text-xs"
+              >
+                <span className="text-[11px] font-semibold m-text-pos shrink-0">Deposit Wallet</span>
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="font-mono text-[11.5px] font-semibold truncate">
+                    {shortAddress(depositWalletAddr)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(depositWalletAddr);
+                      setCopiedDep(true);
+                      setTimeout(() => setCopiedDep(false), 1500);
+                    }}
+                    className="p-0.5 m-text-muted"
+                    aria-label="Скопировать адрес Deposit Wallet"
+                  >
+                    {copiedDep ? <Check size={13} className="m-text-pos" /> : <Copy size={13} />}
+                  </button>
+                  <a
+                    href={`https://polygonscan.com/address/${depositWalletAddr}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="p-0.5 m-text-muted"
+                    aria-label="Deposit Wallet PolygonScan"
+                  >
+                    <ExternalLink size={12} />
+                  </a>
+                </div>
+              </div>
+            )}
 
             <div className="flex items-center justify-between text-xs px-1">
               <span className="m-text-muted">{w.allowancesLabel}</span>

@@ -19,16 +19,20 @@ from backend.auth import AuthStore  # noqa: E402
 from backend.registry import BotRegistry  # noqa: E402
 from backend.ssh_client import TelemetryManager  # noqa: E402
 from backend.wallet import (  # noqa: E402
+    COLLATERAL_ADAPTER_CONTRACT,
     CTF_CONTRACT,
     CTF_EXCHANGE_V2_CONTRACT,
+    DEPOSIT_WALLET_FACTORY,
     EXCHANGE_V3_CONTRACT,
     NEG_RISK_ADAPTER_CONTRACT,
     NEG_RISK_EXCHANGE_V2_CONTRACT,
+    POSITION_MANAGER_CONTRACT,
     PUSD_CONTRACT,
     PolygonRpcReader,
     SecretVault,
     USDC_E_CONTRACT,
     WalletStore,
+    _encode_predict_deposit_wallet,
     mask_api_key,
     mask_proxy_url,
     read_live_bot_modes,
@@ -184,12 +188,71 @@ def test_polygon_rpc_reader_fallback_cache_and_native_usdc_warning() -> None:
     assert PUSD_CONTRACT in seen_targets
     assert USDC_E_CONTRACT in seen_targets
     assert CTF_CONTRACT in seen_targets
+    assert POSITION_MANAGER_CONTRACT in seen_targets
     assert attempts == ["https://rpc-fail.local", "https://rpc-good.local"]
 
     # Cached call hits memory cache without another RPC call
     second = asyncio.run(reader.read_wallet_onchain(addr))
     assert second["cached"] is True
     assert len(attempts) == 2
+
+
+def test_polygon_rpc_reader_deposit_wallet_balances_and_approvals() -> None:
+    eoa = "0x5515e4eaedfc468649111dc530bd47f16ade944e"
+    dep = "0xc9018c2e95fd14c9f44d6009873d132e543328f3"
+    pred_data = _encode_predict_deposit_wallet(eoa)
+    assert pred_data.startswith("0x04f1d3c7")
+    assert len(pred_data) == 2 + 8 + 64
+    assert DEPOSIT_WALLET_FACTORY.lower() == "0x00000000000fb5c9adea0298d729a0cb3823cc07"
+
+    seen_calls: list[dict[str, Any]] = []
+
+    async def deposit_transport(_url: str, batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        seen_calls.extend(batch)
+        return [
+            {"jsonrpc": "2.0", "id": 1, "result": _to_hex(int(84.67 * 1e18))},   # EOA POL
+            {"jsonrpc": "2.0", "id": 2, "result": _to_hex(int(396.06 * 1e6))},   # Deposit Wallet pUSD
+            {"jsonrpc": "2.0", "id": 3, "result": _to_hex(int(1.25 * 1e6))},     # EOA USDC.e
+            {"jsonrpc": "2.0", "id": 4, "result": _to_hex(0)},                   # EOA native USDC
+            {"jsonrpc": "2.0", "id": 5, "result": _to_hex(int(100_000 * 1e6))},
+            {"jsonrpc": "2.0", "id": 6, "result": _to_hex(1)},
+            {"jsonrpc": "2.0", "id": 7, "result": _to_hex(int(100_000 * 1e6))},
+            {"jsonrpc": "2.0", "id": 8, "result": _to_hex(1)},
+            {"jsonrpc": "2.0", "id": 9, "result": _to_hex(int(100_000 * 1e6))},
+            {"jsonrpc": "2.0", "id": 10, "result": _to_hex(1)},
+            {"jsonrpc": "2.0", "id": 11, "result": _to_hex(int(100_000 * 1e6))},
+            {"jsonrpc": "2.0", "id": 12, "result": _to_hex(1)},
+            {"jsonrpc": "2.0", "id": 13, "result": _to_hex(int(2.50 * 1e6))},    # EOA residual pUSD
+            {"jsonrpc": "2.0", "id": 14, "result": _to_hex(0)},                  # Deposit Wallet USDC.e
+        ]
+
+    reader = PolygonRpcReader(
+        rpc_urls=("https://rpc.mock",),
+        cache_ttl=30.0,
+        rpc_transport=deposit_transport,
+    )
+    res = asyncio.run(reader.read_wallet_onchain(eoa, deposit_wallet_address=dep))
+    assert res["ok"] is True
+    assert res["deposit_wallet_address"] == dep
+    assert res["deposit_wallet_deployed"] is True
+    assert res["trading_address"] == dep
+    assert res["pusd_balance"] == 396.06
+    assert res["eoa_pusd_balance"] == 2.5
+    assert res["eoa_usdc_e_balance"] == 1.25
+    assert res["usdc_e_balance"] == 1.25
+    assert res["total_collateral_usd"] == 399.81
+    assert res["pol_balance"] == 84.67
+    assert res["approved_count"] == 8
+    assert res["total_required"] == 8
+    assert res["allowances_ok"] is True
+
+    by_id = {item["id"]: item for item in seen_calls}
+    # POL read from EOA, trading pUSD & approvals read from Deposit Wallet
+    assert by_id[1]["params"][0] == eoa
+    assert dep[2:] in by_id[2]["params"][0]["data"]
+    assert dep[2:] in by_id[5]["params"][0]["data"]
+    assert by_id[10]["params"][0]["to"] == POSITION_MANAGER_CONTRACT
+    assert eoa[2:] in by_id[13]["params"][0]["data"]
 
 
 def test_wallet_api_lifecycle_secrets_masking_and_live_guardrails(tmp_path: Path) -> None:
@@ -305,6 +368,7 @@ def test_wallet_api_lifecycle_secrets_masking_and_live_guardrails(tmp_path: Path
         assert d1["contracts"]["ctf_exchange_v2"] == CTF_EXCHANGE_V2_CONTRACT
         assert d1["contracts"]["neg_risk_exchange_v2"] == NEG_RISK_EXCHANGE_V2_CONTRACT
         assert d1["contracts"]["exchange_v3"] == EXCHANGE_V3_CONTRACT
+        assert d1["contracts"]["collateral_adapter"] == COLLATERAL_ADAPTER_CONTRACT
         assert d1["contracts"]["neg_risk_adapter"] == NEG_RISK_ADAPTER_CONTRACT
         assert d1["live_bots"]["any_micro_live"] is True
         assert d1["live_bots"]["live_execution_mode"] == "MICRO_LIVE"

@@ -77,6 +77,7 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
   const [connectError, setConnectError] = useState<string | null>(null);
   const [web3ChainHex, setWeb3ChainHex] = useState<string | null>(null);
   const [copiedAddr, setCopiedAddr] = useState<boolean>(false);
+  const [copiedDepAddr, setCopiedDepAddr] = useState<boolean>(false);
   const [approveBusy, setApproveBusy] = useState<boolean>(false);
 
   // Proxy state
@@ -432,7 +433,10 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
   const copyLiveMode = liveBots?.bots?.live_poly_copy?.execution_mode || 'LIVE_DRY_RUN';
   const weatherLiveMode = liveBots?.bots?.live_poly_weather?.execution_mode || 'LIVE_DRY_RUN';
   const pusdBalance = onchain?.pusd_balance ?? onchain?.usdc_e_balance ?? 0;
+  const eoaPusdBalance = onchain?.eoa_pusd_balance ?? 0;
   const usdcEBalance = onchain?.usdc_e_balance ?? 0;
+  const depositWalletAddr = onchain?.deposit_wallet_deployed ? onchain.deposit_wallet_address || null : null;
+  const hasEoaPusdRemainder = Boolean(depositWalletAddr) && eoaPusdBalance > 0.004;
   const hasUnwrappedUsdcE = onchain?.pusd_balance !== undefined && usdcEBalance > 0.004;
   const collateralOk = Boolean(onchain?.pusd_recommended_ok ?? onchain?.usdc_e_recommended_ok);
   const approvedCount = onchain?.approved_count ?? (onchain?.allowances_ok ? 8 : 0);
@@ -573,47 +577,92 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
             {/* Connected Wallet Summary + Live On-Chain Balances */}
             {status?.wallet_address ? (
               <div className="space-y-4">
-                <div className="p-3.5 rounded-2xl bg-slate-100/75 dark:bg-white/[0.04] border border-slate-200/80 dark:border-white/10 flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <span className="h-2.5 w-2.5 rounded-full bg-emerald-400 shrink-0" />
-                    <span className="font-mono text-sm font-semibold text-slate-900 dark:text-white">
-                      {shortAddress(status.wallet_address)}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        navigator.clipboard?.writeText(status.wallet_address || '');
-                        setCopiedAddr(true);
-                        setTimeout(() => setCopiedAddr(false), 1600);
-                      }}
-                      className="p-1 rounded-lg text-slate-400 hover:text-blue-500 transition-colors focus:outline-none"
-                      title={status.wallet_address}
-                    >
-                      {copiedAddr ? <Check size={14} className="text-emerald-500" /> : <Copy size={14} />}
-                    </button>
-                    <a
-                      href={`https://polygonscan.com/address/${status.wallet_address}`}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="p-1 rounded-lg text-slate-400 hover:text-blue-500 transition-colors"
-                      title="PolygonScan"
-                    >
-                      <ExternalLink size={13} />
-                    </a>
+                <div className="p-3.5 rounded-2xl bg-slate-100/75 dark:bg-white/[0.04] border border-slate-200/80 dark:border-white/10 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="h-2.5 w-2.5 rounded-full bg-emerald-400 shrink-0" />
+                      <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">EOA</span>
+                      <span className="font-mono text-sm font-semibold text-slate-900 dark:text-white">
+                        {shortAddress(status.wallet_address)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(status.wallet_address || '');
+                          setCopiedAddr(true);
+                          setTimeout(() => setCopiedAddr(false), 1600);
+                        }}
+                        className="p-1 rounded-lg text-slate-400 hover:text-blue-500 transition-colors focus:outline-none"
+                        title={status.wallet_address}
+                      >
+                        {copiedAddr ? <Check size={14} className="text-emerald-500" /> : <Copy size={14} />}
+                      </button>
+                      <a
+                        href={`https://polygonscan.com/address/${status.wallet_address}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="p-1 rounded-lg text-slate-400 hover:text-blue-500 transition-colors"
+                        title="PolygonScan"
+                      >
+                        <ExternalLink size={13} />
+                      </a>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25">
+                        {w.connectedBadge}
+                      </span>
+                      <span className="px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-blue-500/15 text-blue-700 dark:text-sky-300 border border-blue-500/25">
+                        {status.connection_mode === 'metamask'
+                          ? w.metamaskBadge
+                          : status.connection_mode === 'bot_subwallet'
+                            ? w.subwalletBadge
+                            : w.watchOnlyBadge}
+                      </span>
+                    </div>
                   </div>
 
-                  <div className="flex items-center gap-2">
-                    <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25">
-                      {w.connectedBadge}
-                    </span>
-                    <span className="px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-blue-500/15 text-blue-700 dark:text-sky-300 border border-blue-500/25">
-                      {status.connection_mode === 'metamask'
-                        ? w.metamaskBadge
-                        : status.connection_mode === 'bot_subwallet'
-                          ? w.subwalletBadge
-                          : w.watchOnlyBadge}
-                    </span>
-                  </div>
+                  {depositWalletAddr && (
+                    <div
+                      data-testid="wallet-deposit-address"
+                      className="pt-2 border-t border-slate-200/70 dark:border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="px-2 py-0.5 rounded-md text-[10.5px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25">
+                          Deposit Wallet (CLOB V2)
+                        </span>
+                        <span className="font-mono text-xs font-semibold text-slate-800 dark:text-slate-100">
+                          {shortAddress(depositWalletAddr)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(depositWalletAddr);
+                            setCopiedDepAddr(true);
+                            setTimeout(() => setCopiedDepAddr(false), 1600);
+                          }}
+                          className="p-1 rounded-lg text-slate-400 hover:text-blue-500 transition-colors focus:outline-none"
+                          title={depositWalletAddr}
+                        >
+                          {copiedDepAddr ? <Check size={13} className="text-emerald-500" /> : <Copy size={13} />}
+                        </button>
+                        <a
+                          href={`https://polygonscan.com/address/${depositWalletAddr}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="p-1 rounded-lg text-slate-400 hover:text-blue-500 transition-colors"
+                          title="Deposit Wallet on PolygonScan"
+                        >
+                          <ExternalLink size={12} />
+                        </a>
+                      </div>
+                      {onchain?.deposit_wallet_owner_match && (
+                        <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                          EOA Sole Owner · POLY_1271
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {/* Native USDC Warning if present */}
@@ -660,8 +709,13 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
                       {fmtUsd(pusdBalance)}
                     </div>
                     <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                      {w.usdcESub}
+                      {depositWalletAddr ? 'Deposit Wallet · CLOB V2' : w.usdcESub}
                     </div>
+                    {hasEoaPusdRemainder && (
+                      <div className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-0.5">
+                        EOA pUSD: <span className="font-semibold">{fmtUsd(eoaPusdBalance)}</span>
+                      </div>
+                    )}
                     {hasUnwrappedUsdcE && (
                       <div className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-0.5">
                         USDC.e: <span className="font-semibold">{fmtUsd(usdcEBalance)}</span>

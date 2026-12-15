@@ -29,22 +29,26 @@ PUSD_CONTRACT = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
 USDC_E_CONTRACT = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
 USDC_NATIVE_CONTRACT = "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359"
 CTF_CONTRACT = "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045"
+POSITION_MANAGER_CONTRACT = "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF"
+DEPOSIT_WALLET_FACTORY = "0x00000000000Fb5C9ADea0298D729A0CB3823Cc07"
 
-# Polymarket CLOB V2/V3 exchange & adapter spenders (8/8 approvals = 4x pUSD + 4x CTF)
+# Polymarket CLOB V2/V3 exchange & adapter spenders (8/8 approvals = 4x pUSD + 4x ERC-1155)
 CTF_EXCHANGE_V2_CONTRACT = "0xE111180000d2663C0091e4f400237545B87B996B"
 NEG_RISK_EXCHANGE_V2_CONTRACT = "0xe2222d279d744050d28e00520010520000310F59"
 EXCHANGE_V3_CONTRACT = "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"
+COLLATERAL_ADAPTER_CONTRACT = "0xAdA100Db00Ca00073811820692005400218FcE1f"
 NEG_RISK_ADAPTER_CONTRACT = "0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296"
 
 # Backwards-compatible aliases
 CTF_EXCHANGE_CONTRACT = CTF_EXCHANGE_V2_CONTRACT
 NEG_RISK_EXCHANGE_CONTRACT = NEG_RISK_EXCHANGE_V2_CONTRACT
 
-V2_EXCHANGE_SPENDERS: tuple[tuple[str, str, str], ...] = (
-    ("ctf_exchange_v2", "CTFExchangeV2", CTF_EXCHANGE_V2_CONTRACT),
-    ("neg_risk_exchange_v2", "NegRiskCtfExchangeV2", NEG_RISK_EXCHANGE_V2_CONTRACT),
-    ("exchange_v3", "ExchangeV3", EXCHANGE_V3_CONTRACT),
-    ("neg_risk_adapter", "NegRiskAdapter", NEG_RISK_ADAPTER_CONTRACT),
+# (key, label, spender_addr, erc1155_token_addr)
+V2_EXCHANGE_SPENDERS: tuple[tuple[str, str, str, str], ...] = (
+    ("ctf_exchange_v2", "CTFExchangeV2", CTF_EXCHANGE_V2_CONTRACT, CTF_CONTRACT),
+    ("neg_risk_exchange_v2", "NegRiskCtfExchangeV2", NEG_RISK_EXCHANGE_V2_CONTRACT, CTF_CONTRACT),
+    ("exchange_v3", "ExchangeV3", EXCHANGE_V3_CONTRACT, POSITION_MANAGER_CONTRACT),
+    ("collateral_adapter", "CollateralAdapter", COLLATERAL_ADAPTER_CONTRACT, CTF_CONTRACT),
 )
 
 POLYGON_RPC_URLS = (
@@ -136,6 +140,20 @@ def _encode_allowance(owner: str, spender: str) -> str:
 def _encode_is_approved_for_all(owner: str, operator: str) -> str:
     # ERC-1155 isApprovedForAll(address,address) selector: 0xe985e9c5
     return "0xe985e9c5" + _pad_address_word(owner) + _pad_address_word(operator)
+
+
+def _encode_predict_deposit_wallet(eoa: str) -> str:
+    # DepositWalletFactory.predictWalletAddress(bytes32 _id) selector: 0x04f1d3c7
+    return "0x04f1d3c7" + _pad_address_word(eoa)
+
+
+def _decode_address_hex(val: Any) -> str:
+    if not isinstance(val, str) or not val.startswith("0x") or len(val) < 42:
+        return ""
+    candidate = "0x" + val[-40:].lower()
+    if candidate == "0x" + "0" * 40:
+        return ""
+    return candidate
 
 
 def _parse_env_bool(raw: str | None, default: bool = True) -> bool:
@@ -289,64 +307,132 @@ class PolygonRpcReader:
                 raise ValueError("Unexpected JSON-RPC batch response")
             return data
 
-    async def read_wallet_onchain(self, address: str, force_refresh: bool = False) -> dict[str, Any]:
+    async def _discover_deposit_wallet(self, rpc_url: str, eoa: str) -> tuple[str | None, bool, bool]:
+        """Resolve Polymarket Deposit Wallet address & on-chain owner match for an EOA (read-only)."""
+        pred_batch = [
+            {
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "eth_call",
+                "params": [{"to": DEPOSIT_WALLET_FACTORY, "data": _encode_predict_deposit_wallet(eoa)}, "latest"],
+            }
+        ]
+        pred_rows = await self._post_batch(rpc_url, pred_batch)
+        pred_item = next((r for r in pred_rows if isinstance(r, dict) and r.get("id") == 101), None)
+        if not pred_item or "error" in pred_item:
+            return None, False, False
+        dep_addr = _decode_address_hex(pred_item.get("result"))
+        if not dep_addr:
+            return None, False, False
+
+        check_batch = [
+            {"jsonrpc": "2.0", "id": 102, "method": "eth_getCode", "params": [dep_addr, "latest"]},
+            {"jsonrpc": "2.0", "id": 103, "method": "eth_call", "params": [{"to": dep_addr, "data": "0x8da5cb5b"}, "latest"]},
+        ]
+        check_rows = await self._post_batch(rpc_url, check_batch)
+        by_id = {int(r.get("id", -1)): r for r in check_rows if isinstance(r, dict)}
+        code = str((by_id.get(102) or {}).get("result") or "0x")
+        deployed = len(code) > 2
+        if not deployed:
+            return dep_addr, False, False
+        owner_addr = _decode_address_hex((by_id.get(103) or {}).get("result"))
+        return dep_addr, True, (owner_addr == eoa.lower())
+
+    async def read_wallet_onchain(
+        self,
+        address: str,
+        force_refresh: bool = False,
+        deposit_wallet_address: str | None = None,
+    ) -> dict[str, Any]:
         norm = validate_eth_address(address)
+        explicit_dep = validate_eth_address(deposit_wallet_address) if deposit_wallet_address else None
+        cache_key = f"{norm}:{explicit_dep or ''}"
         now = time.time()
-        cached = self._cache.get(norm)
+        cached = self._cache.get(cache_key)
         if not force_refresh and cached is not None and (now - cached[0]) < self.cache_ttl:
             return {**cached[1], "cached": True}
 
-        batch: list[dict[str, Any]] = [
-            {"jsonrpc": "2.0", "id": 1, "method": "eth_getBalance", "params": [norm, "latest"]},
-            {
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "eth_call",
-                "params": [{"to": PUSD_CONTRACT, "data": _encode_balance_of(norm)}, "latest"],
-            },
-            {
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "eth_call",
-                "params": [{"to": USDC_E_CONTRACT, "data": _encode_balance_of(norm)}, "latest"],
-            },
-            {
-                "jsonrpc": "2.0",
-                "id": 4,
-                "method": "eth_call",
-                "params": [{"to": USDC_NATIVE_CONTRACT, "data": _encode_balance_of(norm)}, "latest"],
-            },
-        ]
-        for idx, (_key, _label, spender_addr) in enumerate(V2_EXCHANGE_SPENDERS):
-            batch.append(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 5 + idx * 2,
-                    "method": "eth_call",
-                    "params": [
-                        {"to": PUSD_CONTRACT, "data": _encode_allowance(norm, spender_addr)},
-                        "latest",
-                    ],
-                }
-            )
-            batch.append(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 6 + idx * 2,
-                    "method": "eth_call",
-                    "params": [
-                        {"to": CTF_CONTRACT, "data": _encode_is_approved_for_all(norm, spender_addr)},
-                        "latest",
-                    ],
-                }
-            )
-
-        required_ids = tuple(range(1, 5 + len(V2_EXCHANGE_SPENDERS) * 2))
         total_required = len(V2_EXCHANGE_SPENDERS) * 2
-
         last_err: str | None = None
         for rpc_url in self.rpc_urls:
             try:
+                dep_addr: str | None = explicit_dep
+                dep_deployed = bool(explicit_dep)
+                dep_owner_match = bool(explicit_dep)
+                if explicit_dep is None and self._rpc_transport is None:
+                    try:
+                        dep_addr, dep_deployed, dep_owner_match = await self._discover_deposit_wallet(rpc_url, norm)
+                    except Exception as disc_exc:
+                        logger.debug("Deposit wallet discovery skipped on %s: %s", rpc_url, disc_exc)
+                        dep_addr, dep_deployed, dep_owner_match = None, False, False
+
+                trading_addr = dep_addr if (dep_addr and dep_deployed) else norm
+                using_deposit_wallet = bool(dep_addr and dep_deployed and trading_addr != norm)
+
+                batch: list[dict[str, Any]] = [
+                    {"jsonrpc": "2.0", "id": 1, "method": "eth_getBalance", "params": [norm, "latest"]},
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "eth_call",
+                        "params": [{"to": PUSD_CONTRACT, "data": _encode_balance_of(trading_addr)}, "latest"],
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "eth_call",
+                        "params": [{"to": USDC_E_CONTRACT, "data": _encode_balance_of(norm)}, "latest"],
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "eth_call",
+                        "params": [{"to": USDC_NATIVE_CONTRACT, "data": _encode_balance_of(norm)}, "latest"],
+                    },
+                ]
+                for idx, (_key, _label, spender_addr, erc1155_token) in enumerate(V2_EXCHANGE_SPENDERS):
+                    batch.append(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 5 + idx * 2,
+                            "method": "eth_call",
+                            "params": [
+                                {"to": PUSD_CONTRACT, "data": _encode_allowance(trading_addr, spender_addr)},
+                                "latest",
+                            ],
+                        }
+                    )
+                    batch.append(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 6 + idx * 2,
+                            "method": "eth_call",
+                            "params": [
+                                {"to": erc1155_token, "data": _encode_is_approved_for_all(trading_addr, spender_addr)},
+                                "latest",
+                            ],
+                        }
+                    )
+
+                if using_deposit_wallet:
+                    batch.append(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 13,
+                            "method": "eth_call",
+                            "params": [{"to": PUSD_CONTRACT, "data": _encode_balance_of(norm)}, "latest"],
+                        }
+                    )
+                    batch.append(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 14,
+                            "method": "eth_call",
+                            "params": [{"to": USDC_E_CONTRACT, "data": _encode_balance_of(trading_addr)}, "latest"],
+                        }
+                    )
+
+                required_ids = tuple(item["id"] for item in batch)
                 rows = await self._post_batch(rpc_url, batch)
                 by_id = {int(item.get("id", -1)): item for item in rows if isinstance(item, dict)}
                 if not all(k in by_id for k in required_ids):
@@ -357,18 +443,25 @@ class PolygonRpcReader:
 
                 pol_wei = _hex_to_int(by_id[1].get("result"))
                 pusd_raw = _hex_to_int(by_id[2].get("result"))
-                usdc_e_raw = _hex_to_int(by_id[3].get("result"))
+                eoa_usdc_e_raw = _hex_to_int(by_id[3].get("result"))
                 usdc_native_raw = _hex_to_int(by_id[4].get("result"))
+                eoa_pusd_raw = _hex_to_int(by_id[13].get("result")) if using_deposit_wallet else pusd_raw
+                dep_usdc_e_raw = _hex_to_int(by_id[14].get("result")) if using_deposit_wallet else 0
 
                 pol_balance = round(pol_wei / 1e18, 4)
                 pusd_balance = round(pusd_raw / 1e6, 2)
-                usdc_e_balance = round(usdc_e_raw / 1e6, 2)
-                total_collateral_usd = round(pusd_balance + usdc_e_balance, 2)
+                eoa_pusd_balance = round(eoa_pusd_raw / 1e6, 2)
+                eoa_usdc_e_balance = round(eoa_usdc_e_raw / 1e6, 2)
+                usdc_e_balance = round((eoa_usdc_e_raw + dep_usdc_e_raw) / 1e6, 2)
+                total_collateral_usd = round(
+                    pusd_balance + (eoa_pusd_balance if using_deposit_wallet else 0.0) + usdc_e_balance,
+                    2,
+                )
                 usdc_native_balance = round(usdc_native_raw / 1e6, 2)
 
                 allowances_v2: list[dict[str, Any]] = []
                 approved_count = 0
-                for idx, (key, label, spender_addr) in enumerate(V2_EXCHANGE_SPENDERS):
+                for idx, (key, label, spender_addr, _erc1155_token) in enumerate(V2_EXCHANGE_SPENDERS):
                     allow_raw = _hex_to_int(by_id[5 + idx * 2].get("result"))
                     ctf_approved = _hex_to_int(by_id[6 + idx * 2].get("result")) != 0
                     allow_usd = round(min(allow_raw / 1e6, 1e12), 2)
@@ -396,7 +489,7 @@ class PolygonRpcReader:
                     by_key["ctf_exchange_v2"]["ready"] and by_key["exchange_v3"]["ready"]
                 )
                 allowance_negrisk_ok = bool(
-                    by_key["neg_risk_exchange_v2"]["ready"] and by_key["neg_risk_adapter"]["ready"]
+                    by_key["neg_risk_exchange_v2"]["ready"] and by_key["collateral_adapter"]["ready"]
                 )
                 allowances_ok = approved_count == total_required
                 collateral_recommended_ok = total_collateral_usd >= MIN_RECOMMENDED_USDC_E
@@ -407,8 +500,14 @@ class PolygonRpcReader:
                     "chain_id": POLYGON_CHAIN_ID,
                     "checked_at": utc_now_iso(),
                     "cached": False,
+                    "deposit_wallet_address": dep_addr,
+                    "deposit_wallet_deployed": dep_deployed,
+                    "deposit_wallet_owner_match": dep_owner_match,
+                    "trading_address": trading_addr,
                     "pol_balance": pol_balance,
                     "pusd_balance": pusd_balance,
+                    "eoa_pusd_balance": eoa_pusd_balance,
+                    "eoa_usdc_e_balance": eoa_usdc_e_balance,
                     "usdc_e_balance": usdc_e_balance,
                     "total_collateral_usd": total_collateral_usd,
                     "usdc_native_balance": usdc_native_balance,
@@ -427,7 +526,7 @@ class PolygonRpcReader:
                     "allowances_v2": allowances_v2,
                     "error": None,
                 }
-                self._cache[norm] = (now, payload)
+                self._cache[cache_key] = (now, payload)
                 return payload
             except Exception as exc:
                 last_err = str(exc)
@@ -440,8 +539,14 @@ class PolygonRpcReader:
             "chain_id": POLYGON_CHAIN_ID,
             "checked_at": utc_now_iso(),
             "cached": False,
+            "deposit_wallet_address": explicit_dep,
+            "deposit_wallet_deployed": False,
+            "deposit_wallet_owner_match": False,
+            "trading_address": norm,
             "pol_balance": 0.0,
             "pusd_balance": 0.0,
+            "eoa_pusd_balance": 0.0,
+            "eoa_usdc_e_balance": 0.0,
             "usdc_e_balance": 0.0,
             "total_collateral_usd": 0.0,
             "usdc_native_balance": 0.0,
@@ -693,11 +798,14 @@ class WalletStore:
                 "usdc_e": USDC_E_CONTRACT,
                 "usdc_native": USDC_NATIVE_CONTRACT,
                 "ctf": CTF_CONTRACT,
+                "position_manager": POSITION_MANAGER_CONTRACT,
+                "deposit_wallet_factory": DEPOSIT_WALLET_FACTORY,
                 "ctf_exchange": CTF_EXCHANGE_V2_CONTRACT,
                 "neg_risk_exchange": NEG_RISK_EXCHANGE_V2_CONTRACT,
                 "ctf_exchange_v2": CTF_EXCHANGE_V2_CONTRACT,
                 "neg_risk_exchange_v2": NEG_RISK_EXCHANGE_V2_CONTRACT,
                 "exchange_v3": EXCHANGE_V3_CONTRACT,
+                "collateral_adapter": COLLATERAL_ADAPTER_CONTRACT,
                 "neg_risk_adapter": NEG_RISK_ADAPTER_CONTRACT,
                 "min_recommended_pusd": MIN_RECOMMENDED_USDC_E,
                 "min_recommended_usdc_e": MIN_RECOMMENDED_USDC_E,

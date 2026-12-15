@@ -475,10 +475,18 @@ class PolyCopyBot:
                     if col_status is not None
                     else "n/a"
                 )
+                funder_tag = (
+                    f"{self.executor.credentials.funder_address[:10]}…{self.executor.credentials.funder_address[-4:]}"
+                    if self.executor and len(self.executor.credentials.funder_address) >= 14
+                    else "EOA"
+                )
+                sig_type = self.executor.credentials.signature_type if self.executor else 0
                 logger.info(
-                    "MICRO_LIVE баланс кошелька CLOB (pUSD)=$%.2f | nonzero_allowances=%s (DB cash=$%.2f, clean_sync=%s)",
+                    "MICRO_LIVE баланс кошелька CLOB (pUSD)=$%.2f | nonzero_allowances=%s | funder=%s sig_type=%d (DB cash=$%.2f, clean_sync=%s)",
                     live_usdc,
                     allow_str,
+                    funder_tag,
+                    sig_type,
                     state.cash_usd,
                     synced,
                 )
@@ -1768,12 +1776,21 @@ class PolyCopyBot:
                         else sim.vwap_price
                     )
                     buy_limit_price = max(0.01, min(0.99, buy_limit_price))
+                    buy_tick = None
+                    try:
+                        if book.get("tick_size") is not None:
+                            buy_tick = float(book["tick_size"])
+                    except (TypeError, ValueError):
+                        buy_tick = None
                     order_res = await self.executor.place_order(
                         token_id=token_id,
                         side="BUY",
                         price=buy_limit_price,
                         size_usd=sim.gross_usd,
                         order_type=self.cfg.live_order_type,
+                        tick_size=buy_tick,
+                        neg_risk=bool(book.get("neg_risk", False)),
+                        book_version=book.get("version"),
                         market_label=question,
                         effective_equity_usd=sizing.effective_equity_usd,
                     )
@@ -2147,6 +2164,12 @@ class PolyCopyBot:
 
                 if self.executor is not None:
                     sell_limit_price = max(0.01, min(0.99, sim.worst_bid or sim.vwap_price))
+                    sell_tick = None
+                    try:
+                        if book.get("tick_size") is not None:
+                            sell_tick = float(book["tick_size"])
+                    except (TypeError, ValueError):
+                        sell_tick = None
                     sell_res = await self.executor.place_order(
                         token_id=token_id,
                         side="SELL",
@@ -2154,6 +2177,9 @@ class PolyCopyBot:
                         size_usd=sim.gross_usd,
                         shares=sim.shares_sold,
                         order_type="FAK",
+                        tick_size=sell_tick,
+                        neg_risk=bool(book.get("neg_risk", False)),
+                        book_version=book.get("version"),
                         market_label=pos.market_question,
                     )
                     if sell_res.kill_switch_triggered:
