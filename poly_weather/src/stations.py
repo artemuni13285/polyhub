@@ -13,6 +13,146 @@ _WUNDERGROUND_ICAO_RE = re.compile(
 )
 _DESC_PAREN_ICAO_RE = re.compile(r"\(([A-Z]{4})\)")
 
+# Synoptic meteorological regions to prevent correlated same-day cluster bets
+SYNOPTIC_REGION_BY_CITY: dict[str, str] = {
+    # Texas
+    "dallas": "Texas",
+    "austin": "Texas",
+    "houston": "Texas",
+    # US-West
+    "los angeles": "US-West",
+    "seattle": "US-West",
+    "san francisco": "US-West",
+    # US-East/Midwest (incl. Great Lakes / Toronto)
+    "nyc": "US-East/Midwest",
+    "new york": "US-East/Midwest",
+    "new york city": "US-East/Midwest",
+    "chicago": "US-East/Midwest",
+    "atlanta": "US-East/Midwest",
+    "miami": "US-East/Midwest",
+    "denver": "US-East/Midwest",
+    "toronto": "US-East/Midwest",
+    # EU-West
+    "paris": "EU-West",
+    "madrid": "EU-West",
+    "london": "EU-West",
+    "amsterdam": "EU-West",
+    "milan": "EU-West",
+    "munich": "EU-West",
+    "warsaw": "EU-West",
+    # EU-North
+    "helsinki": "EU-North",
+    "moscow": "EU-North",
+    # China
+    "beijing": "China",
+    "wuhan": "China",
+    "shanghai": "China",
+    "chongqing": "China",
+    "chengdu": "China",
+    "qingdao": "China",
+    "shenzhen": "China",
+    "guangzhou": "China",
+    "jinan": "China",
+    "zhengzhou": "China",
+    # East-Asia
+    "tokyo": "East-Asia",
+    "seoul": "East-Asia",
+    "seoul (incheon)": "East-Asia",
+    "busan": "East-Asia",
+    "taipei": "East-Asia",
+    # SE-Asia
+    "singapore": "SE-Asia",
+    "kuala lumpur": "SE-Asia",
+    "manila": "SE-Asia",
+    # South-Asia
+    "lucknow": "South-Asia",
+    "karachi": "South-Asia",
+    # MENA
+    "tel aviv": "MENA",
+    "jeddah": "MENA",
+    "istanbul": "MENA",
+    "ankara": "MENA",
+    # LatAm
+    "mexico city": "LatAm",
+    "panama city": "LatAm",
+    "buenos aires": "LatAm",
+    "sao paulo": "LatAm",
+    "são paulo": "LatAm",
+    # Oceania
+    "wellington": "Oceania",
+    # Africa
+    "cape town": "Africa",
+}
+
+SYNOPTIC_REGION_BY_ICAO: dict[str, str] = {
+    "KDAL": "Texas",
+    "KAUS": "Texas",
+    "KHOU": "Texas",
+    "KLAX": "US-West",
+    "KSEA": "US-West",
+    "KSFO": "US-West",
+    "KLGA": "US-East/Midwest",
+    "KORD": "US-East/Midwest",
+    "KATL": "US-East/Midwest",
+    "KMIA": "US-East/Midwest",
+    "KDEN": "US-East/Midwest",
+    "CYYZ": "US-East/Midwest",
+    "LFPB": "EU-West",
+    "LEMD": "EU-West",
+    "EGLC": "EU-West",
+    "EGLL": "EU-West",
+    "EHAM": "EU-West",
+    "LIMC": "EU-West",
+    "EDDM": "EU-West",
+    "EPWA": "EU-West",
+    "EFHK": "EU-North",
+    "UUWW": "EU-North",
+    "ZBAA": "China",
+    "ZHHH": "China",
+    "ZSPD": "China",
+    "ZUCK": "China",
+    "ZUUU": "China",
+    "ZSQD": "China",
+    "ZGSZ": "China",
+    "ZGGG": "China",
+    "ZSJN": "China",
+    "ZHCC": "China",
+    "RJTT": "East-Asia",
+    "RKSI": "East-Asia",
+    "RKPK": "East-Asia",
+    "RCSS": "East-Asia",
+    "WSSS": "SE-Asia",
+    "WMKK": "SE-Asia",
+    "RPLL": "SE-Asia",
+    "VILK": "South-Asia",
+    "OPKC": "South-Asia",
+    "LLBG": "MENA",
+    "OEJN": "MENA",
+    "LTFM": "MENA",
+    "LTAC": "MENA",
+    "MMMX": "LatAm",
+    "MPMG": "LatAm",
+    "SAEZ": "LatAm",
+    "SBGR": "LatAm",
+    "NZWN": "Oceania",
+    "FACT": "Africa",
+}
+
+
+def get_synoptic_region(city: str | None, icao: str | None = None) -> str:
+    """Resolve synoptic meteorological cluster for a city/ICAO (fallback: normalized city name)."""
+    if icao:
+        reg = SYNOPTIC_REGION_BY_ICAO.get(icao.strip().upper())
+        if reg:
+            return reg
+    if city:
+        key = re.sub(r"\s+", " ", city.strip().lower())
+        reg = SYNOPTIC_REGION_BY_CITY.get(key)
+        if reg:
+            return reg
+        return city.strip()
+    return "Other"
+
 
 def extract_icao_from_metadata(resolution_source: str | None, description: str | None) -> str | None:
     """Extract the exact 4-char airport ICAO code from Polymarket resolution metadata."""
@@ -56,6 +196,10 @@ class Station:
     @property
     def tz(self) -> ZoneInfo:
         return ZoneInfo(self.timezone)
+
+    @property
+    def synoptic_region(self) -> str:
+        return get_synoptic_region(self.city, self.icao)
 
 
 class StationRegistry:

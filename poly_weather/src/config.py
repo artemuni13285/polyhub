@@ -28,7 +28,8 @@ class BotConfig:
     scan_interval_seconds: int = 900
     resolve_interval_seconds: int = 900
     kill_switch_interval_seconds: int = 60
-    forecast_cache_ttl_seconds: int = 5400
+    forecast_cache_ttl_seconds: int = 10800
+    forecast_cache_dir: str = ""
     calibration_ttl_seconds: int = 86400
     calibration_lookback_days: int = 21
     calibration_min_samples: int = 7
@@ -48,8 +49,9 @@ class BotConfig:
     nowcast_delta_min_f: float = -7.0
     nowcast_delta_max_f: float = 9.0
     nowcast_near_weight: float = 0.85
-    nowcast_far_weight: float = 0.40
+    nowcast_far_weight: float = 0.15
     nowcast_near_hours: int = 3
+    nowcast_min_local_hour: int = 11
 
     sigma_floor_0d_c: float = 0.8
     sigma_floor_0d_f: float = 1.4
@@ -57,28 +59,48 @@ class BotConfig:
     sigma_floor_1d_f: float = 2.2
     sigma_floor_2d_c: float = 1.6
     sigma_floor_2d_f: float = 2.9
+    sigma_tight_floor_0d_c: float = 0.8
+    sigma_tight_floor_0d_f: float = 1.4
+    sigma_tight_floor_1d_c: float = 1.0
+    sigma_tight_floor_1d_f: float = 1.8
+    sigma_tight_floor_2d_c: float = 1.2
+    sigma_tight_floor_2d_f: float = 2.2
     prob_sum_tolerance: float = 1e-4
 
     taker_fee_rate: float = 0.0125
     min_net_edge: float = 0.08
     max_net_edge_future: float = 0.25
-    max_net_edge_0d_metar: float = 0.40
+    max_net_edge_0d_metar: float = 0.25
     min_vwap_price: float = 0.15
     max_vwap_price: float = 0.82
+    min_no_vwap_price: float = 0.50
+    max_no_vwap_price: float = 0.70
     max_spread: float = 0.05
     max_ask_slippage_abs: float = 0.02
     min_hours_to_day_end: float = 1.0
     metar_decided_price_threshold: float = 0.85
 
     kelly_fraction: float = 0.25
+    sizing_mode: str = "fixed"  # "percent" (Auto-Compounding, no upper USD cap) | "fixed" (legacy)
+    min_position_pct: float = 0.025
+    max_position_pct: float = 0.03
+    max_event_exposure_pct: float = 0.03
+    max_city_total_exposure_pct: float = 0.06
+    max_total_exposure_pct: float = 0.60
+    min_cash_reserve_pct: float = 0.40
+    min_order_usd: float = 5.0
+    min_order_max_equity_pct: float = 0.05
+    hard_max_order_usd: float | None = None
     min_position_usd: float = 15.0
     max_position_usd: float = 60.0
     max_positions_per_event: int = 1
+    max_positions_per_region_day: int = 1
     max_event_exposure_usd: float = 60.0
-    max_city_total_exposure_usd: float = 0.0  # 0 = disabled (Paper); >0 caps total open USD across all dates for same city
+    max_city_total_exposure_usd: float = 0.0  # 0 = disabled (legacy fixed); in percent mode uses max_city_total_exposure_pct
     max_new_trades_per_cycle: int = 5
     max_total_exposure_usd: float = 1200.0
     min_cash_reserve_usd: float = 800.0
+    mtm_drawdown_stop_pct: float = 0.18
     skip_edge_log_threshold: float = 0.03
 
     # Execution mode & Live proxy
@@ -86,7 +108,7 @@ class BotConfig:
     proxy_url: str = ""
     live_order_type: str = "FOK"
     min_order_shares: float = 5.0
-    max_order_usd: float = 0.0
+    max_order_usd: float | None = None
 
     kill_switch: KillSwitchConfig = field(default_factory=KillSwitchConfig)
 
@@ -126,6 +148,15 @@ class BotConfig:
             return max(rmse, floor)
         floor = self.sigma_floor_2d_f if is_f else self.sigma_floor_2d_c
         return max(rmse * 1.25, floor)
+
+    def sigma_tight_floor_for_horizon(self, horizon_days: int, unit: str) -> float:
+        """Tighter calibrated floor used for conservative NO-side sigma estimation."""
+        is_f = unit.strip().upper() == "F"
+        if horizon_days <= 0:
+            return self.sigma_tight_floor_0d_f if is_f else self.sigma_tight_floor_0d_c
+        if horizon_days == 1:
+            return self.sigma_tight_floor_1d_f if is_f else self.sigma_tight_floor_1d_c
+        return self.sigma_tight_floor_2d_f if is_f else self.sigma_tight_floor_2d_c
 
     def max_edge_for_horizon(self, horizon_days: int, has_fresh_metar: bool) -> float:
         if horizon_days == 0 and has_fresh_metar:
@@ -179,6 +210,20 @@ def load_config(config_path: str | Path | None = None, env_path: str | Path | No
         or str(raw.get("proxy_url", ""))
     ).strip()
 
+    raw_hard_max = raw.get("hard_max_order_usd")
+    resolved_hard_max = float(raw_hard_max) if raw_hard_max is not None and float(raw_hard_max) > 0 else None
+    raw_max_order = raw.get("max_order_usd")
+    resolved_max_order = float(raw_max_order) if raw_max_order is not None and float(raw_max_order) > 0 else None
+    resolved_sizing_mode = os.getenv(
+        "SIZING_MODE", str(raw.get("sizing_mode", "fixed"))
+    ).strip().lower()
+    if resolved_sizing_mode not in ("percent", "fixed"):
+        resolved_sizing_mode = "fixed"
+
+    forecast_cache_dir = os.getenv(
+        "WEATHER_CACHE_DIR", str(raw.get("forecast_cache_dir", ""))
+    ).strip()
+
     return BotConfig(
         bot_id=os.getenv("BOT_ID", str(raw.get("bot_id", "poly_weather"))).strip(),
         initial_balance_usd=float(raw.get("initial_balance_usd", 2000.0)),
@@ -188,7 +233,8 @@ def load_config(config_path: str | Path | None = None, env_path: str | Path | No
         scan_interval_seconds=int(raw.get("scan_interval_seconds", 900)),
         resolve_interval_seconds=int(raw.get("resolve_interval_seconds", 900)),
         kill_switch_interval_seconds=int(raw.get("kill_switch_interval_seconds", 60)),
-        forecast_cache_ttl_seconds=int(raw.get("forecast_cache_ttl_seconds", 5400)),
+        forecast_cache_ttl_seconds=int(raw.get("forecast_cache_ttl_seconds", 10800)),
+        forecast_cache_dir=forecast_cache_dir,
         calibration_ttl_seconds=int(raw.get("calibration_ttl_seconds", 86400)),
         calibration_lookback_days=int(raw.get("calibration_lookback_days", 21)),
         calibration_min_samples=int(raw.get("calibration_min_samples", 7)),
@@ -207,40 +253,61 @@ def load_config(config_path: str | Path | None = None, env_path: str | Path | No
         nowcast_delta_min_f=float(raw.get("nowcast_delta_min_f", -7.0)),
         nowcast_delta_max_f=float(raw.get("nowcast_delta_max_f", 9.0)),
         nowcast_near_weight=float(raw.get("nowcast_near_weight", 0.85)),
-        nowcast_far_weight=float(raw.get("nowcast_far_weight", 0.40)),
+        nowcast_far_weight=float(raw.get("nowcast_far_weight", 0.15)),
         nowcast_near_hours=int(raw.get("nowcast_near_hours", 3)),
+        nowcast_min_local_hour=int(raw.get("nowcast_min_local_hour", 11)),
         sigma_floor_0d_c=float(raw.get("sigma_floor_0d_c", 0.8)),
         sigma_floor_0d_f=float(raw.get("sigma_floor_0d_f", 1.4)),
         sigma_floor_1d_c=float(raw.get("sigma_floor_1d_c", 1.2)),
         sigma_floor_1d_f=float(raw.get("sigma_floor_1d_f", 2.2)),
         sigma_floor_2d_c=float(raw.get("sigma_floor_2d_c", 1.6)),
         sigma_floor_2d_f=float(raw.get("sigma_floor_2d_f", 2.9)),
+        sigma_tight_floor_0d_c=float(raw.get("sigma_tight_floor_0d_c", 0.8)),
+        sigma_tight_floor_0d_f=float(raw.get("sigma_tight_floor_0d_f", 1.4)),
+        sigma_tight_floor_1d_c=float(raw.get("sigma_tight_floor_1d_c", 1.0)),
+        sigma_tight_floor_1d_f=float(raw.get("sigma_tight_floor_1d_f", 1.8)),
+        sigma_tight_floor_2d_c=float(raw.get("sigma_tight_floor_2d_c", 1.2)),
+        sigma_tight_floor_2d_f=float(raw.get("sigma_tight_floor_2d_f", 2.2)),
         prob_sum_tolerance=float(raw.get("prob_sum_tolerance", 1e-4)),
         taker_fee_rate=float(raw.get("taker_fee_rate", 0.0125)),
         min_net_edge=float(raw.get("min_net_edge", 0.08)),
         max_net_edge_future=float(raw.get("max_net_edge_future", 0.25)),
-        max_net_edge_0d_metar=float(raw.get("max_net_edge_0d_metar", 0.40)),
+        max_net_edge_0d_metar=float(raw.get("max_net_edge_0d_metar", 0.25)),
         min_vwap_price=float(raw.get("min_vwap_price", 0.15)),
         max_vwap_price=float(raw.get("max_vwap_price", 0.82)),
+        min_no_vwap_price=float(raw.get("min_no_vwap_price", 0.50)),
+        max_no_vwap_price=float(raw.get("max_no_vwap_price", 0.70)),
         max_spread=float(raw.get("max_spread", 0.05)),
         max_ask_slippage_abs=float(raw.get("max_ask_slippage_abs", 0.02)),
         min_hours_to_day_end=float(raw.get("min_hours_to_day_end", 1.0)),
         metar_decided_price_threshold=float(raw.get("metar_decided_price_threshold", 0.85)),
         kelly_fraction=float(raw.get("kelly_fraction", 0.25)),
+        sizing_mode=resolved_sizing_mode,
+        min_position_pct=float(raw.get("min_position_pct", 0.025)),
+        max_position_pct=float(raw.get("max_position_pct", 0.03)),
+        max_event_exposure_pct=float(raw.get("max_event_exposure_pct", 0.03)),
+        max_city_total_exposure_pct=float(raw.get("max_city_total_exposure_pct", 0.06)),
+        max_total_exposure_pct=float(raw.get("max_total_exposure_pct", 0.60)),
+        min_cash_reserve_pct=float(raw.get("min_cash_reserve_pct", 0.40)),
+        min_order_usd=float(raw.get("min_order_usd", 5.0)),
+        min_order_max_equity_pct=float(raw.get("min_order_max_equity_pct", 0.05)),
+        hard_max_order_usd=resolved_hard_max,
         min_position_usd=float(raw.get("min_position_usd", 15.0)),
         max_position_usd=float(raw.get("max_position_usd", 60.0)),
         max_positions_per_event=int(raw.get("max_positions_per_event", 1)),
+        max_positions_per_region_day=int(raw.get("max_positions_per_region_day", 1)),
         max_event_exposure_usd=float(raw.get("max_event_exposure_usd", 60.0)),
         max_city_total_exposure_usd=float(raw.get("max_city_total_exposure_usd", 0.0)),
         max_new_trades_per_cycle=int(raw.get("max_new_trades_per_cycle", 5)),
         max_total_exposure_usd=float(raw.get("max_total_exposure_usd", 1200.0)),
         min_cash_reserve_usd=float(raw.get("min_cash_reserve_usd", 800.0)),
+        mtm_drawdown_stop_pct=float(raw.get("mtm_drawdown_stop_pct", 0.18)),
         skip_edge_log_threshold=float(raw.get("skip_edge_log_threshold", 0.03)),
         execution_mode=raw_exec_mode,
         proxy_url=resolved_proxy_url,
         live_order_type=os.getenv("LIVE_ORDER_TYPE", str(raw.get("live_order_type", "FOK"))).strip().upper(),
         min_order_shares=float(raw.get("min_order_shares", 5.0)),
-        max_order_usd=float(raw.get("max_order_usd", 0.0)),
+        max_order_usd=resolved_max_order,
         kill_switch=ks,
         daily_summary_hour=int(raw.get("daily_summary_hour", 22)),
         daily_summary_minute=int(raw.get("daily_summary_minute", 0)),

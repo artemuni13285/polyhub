@@ -584,6 +584,9 @@ export interface TranslationDict {
       invalid_proxy_port: string;
       readiness_incomplete: string;
       credentials_incomplete: string;
+      invalid_max_trade_pct: string;
+      invalid_daily_stop_loss_pct: string;
+      invalid_max_utilization_pct: string;
       generic: string;
     };
   };

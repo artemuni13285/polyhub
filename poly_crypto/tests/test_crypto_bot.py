@@ -576,3 +576,262 @@ async def test_db_buy_resolve_and_accounting_invariant(tmp_path: Path) -> None:
         assert len(await db.get_open_positions("poly_crypto")) == 0
     finally:
         await db.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. Audit Upgrade Tests: Put-Skew, ONE_TOUCH Blend, % Sizing, Caps, Take-Profit
+# ---------------------------------------------------------------------------
+
+
+def test_put_skew_smile_slope_and_one_touch_iv_blend() -> None:
+    # Realistic Deribit Put-Skew: lower strikes have higher IV (d_sigma/dK < 0)
+    exp = NOW + timedelta(days=2)
+    fwd = 70000.0
+    quotes = [
+        OptionQuote(expiry_utc=exp, strike=60000.0, mark_iv=0.95, underlying_price=fwd),
+        OptionQuote(expiry_utc=exp, strike=65000.0, mark_iv=0.80, underlying_price=fwd),
+        OptionQuote(expiry_utc=exp, strike=70000.0, mark_iv=0.65, underlying_price=fwd),
+        OptionQuote(expiry_utc=exp, strike=75000.0, mark_iv=0.60, underlying_price=fwd),
+        OptionQuote(expiry_utc=exp, strike=80000.0, mark_iv=0.62, underlying_price=fwd),
+    ]
+    surface = IVSurface.from_quotes(asset="BTC", spot_price=fwd, quotes=quotes, now_utc=NOW)
+    t_years = 2.0 / 365.0
+
+    # 1) Direct Breeden-Litzenberger formula check: negative d_sigma/dK reduces P(S_T <= K) and raises P(S_T >= K)
+    slope = surface.interpolate_slope(strike=65000.0, t_years=t_years)
+    assert slope < 0.0
+    raw_below = prob_expiry_below(fwd, 65000.0, t_years, 0.80, d_sigma_dk=0.0)
+    skew_below = prob_expiry_below(fwd, 65000.0, t_years, 0.80, d_sigma_dk=slope)
+    skew_above = prob_expiry_above(fwd, 65000.0, t_years, 0.80, d_sigma_dk=slope)
+    assert skew_below < raw_below
+    assert skew_above + skew_below == pytest.approx(1.0, abs=1e-9)
+
+    # 2) price_parsed_market applies -Vega * d_sigma/dK automatically on EXPIRY_BELOW
+    parsed_exp = parse_crypto_market(
+        question="Will BTC close below $65,000 on Dec 15?",
+        end_date_raw=_iso_after(48),
+        now_utc=NOW,
+    ).parsed
+    assert parsed_exp is not None
+    res_exp = price_parsed_market(parsed_exp, surface, now_utc=NOW)
+    assert res_exp.ok and res_exp.prob_yes is not None and res_exp.d_sigma_dk is not None
+    assert res_exp.d_sigma_dk < 0.0
+    assert res_exp.prob_yes < raw_below
+
+    # 3) ONE_TOUCH_DOWN blends 0.5 * ATM_IV (0.65) + 0.5 * Barrier_IV (0.95) = 0.80 instead of raw 0.95
+    parsed_ot = parse_crypto_market(
+        question="Will BTC dip to $60,000 before Dec 15?",
+        end_date_raw=_iso_after(48),
+        now_utc=NOW,
+    ).parsed
+    assert parsed_ot is not None
+    res_ot = price_parsed_market(parsed_ot, surface, now_utc=NOW, one_touch_atm_iv_weight=0.50)
+    assert res_ot.ok and res_ot.iv_used is not None and res_ot.prob_yes is not None
+    assert res_ot.atm_iv_used == pytest.approx(0.65, abs=1e-4)
+    assert res_ot.barrier_iv_raw == pytest.approx(0.95, abs=1e-4)
+    assert res_ot.iv_used == pytest.approx(0.80, abs=1e-4)
+    raw_ot_prob = prob_one_touch_down(fwd, 60000.0, t_years, 0.95)
+    assert res_ot.prob_yes < raw_ot_prob
+
+
+def test_crypto_percent_sizing_directional_cap_and_horizon_3d() -> None:
+    from src.config import load_config
+    from src.sizing import classify_position_direction, resolve_crypto_sizing_limits
+
+    # Verify production config.json parameters
+    cfg_prod = load_config(Path(__file__).resolve().parent.parent / "config.json")
+    assert cfg_prod.sizing_mode == "percent"
+    assert cfg_prod.min_position_pct == pytest.approx(0.01)
+    assert cfg_prod.max_position_pct == pytest.approx(0.03)
+    assert cfg_prod.min_order_usd == pytest.approx(5.0)
+    assert cfg_prod.hard_max_order_usd is None
+    assert cfg_prod.max_total_exposure_pct == pytest.approx(0.50)
+    assert cfg_prod.max_days_to_expiry == pytest.approx(3.0)
+    assert cfg_prod.max_open_positions_per_asset_expiry == 1
+    assert cfg_prod.max_directional_exposure_share == pytest.approx(0.65)
+    assert cfg_prod.mtm_drawdown_stop_pct == pytest.approx(0.18)
+
+    # Horizon 3.0d: 4-day market rejected, 2.5-day market accepted
+    r_4d = parse_crypto_market(
+        question="Will BTC be above $80,000 on Dec 17?",
+        end_date_raw=_iso_after(96),
+        now_utc=NOW,
+        max_days_to_expiry=cfg_prod.max_days_to_expiry,
+    )
+    assert not r_4d.ok and r_4d.skip_action == "SKIP_HORIZON"
+    r_2d = parse_crypto_market(
+        question="Will BTC be above $80,000 on Dec 15?",
+        end_date_raw=_iso_after(60),
+        now_utc=NOW,
+        max_days_to_expiry=cfg_prod.max_days_to_expiry,
+    )
+    assert r_2d.ok
+
+    # Dynamic % sizing across $200, $400, $1000, $2000, $5000 with NO upper USD ceiling
+    cfg = CryptoBotConfig(
+        sizing_mode="percent",
+        min_position_pct=0.01,
+        max_position_pct=0.03,
+        min_order_usd=5.0,
+        min_order_max_equity_pct=0.05,
+        hard_max_order_usd=None,
+        kelly_fraction=0.50,
+        min_book_liquidity_usd=50.0,
+    )
+    deep_book = _make_book(0.48, 0.50, size_shares=20000.0)
+    for eq, exp_max in [(200.0, 6.0), (400.0, 12.0), (1000.0, 30.0), (2000.0, 60.0), (5000.0, 150.0)]:
+        lim = resolve_crypto_sizing_limits(asset="BTC", current_equity_usd=eq, cfg=cfg)
+        assert lim.ok
+        assert lim.max_trade_usd == pytest.approx(exp_max)
+        ev = evaluate_side_entry(
+            side="YES",
+            asset="BTC",
+            book=deep_book,
+            p_side=0.70,
+            current_equity_usd=eq,
+            cash_usd=eq,
+            current_asset_exposure_usd=0.0,
+            current_total_exposure_usd=0.0,
+            cfg=cfg,
+            market_type="EXPIRY_ABOVE",
+            current_direction_exposure_usd=0.0,
+        )
+        assert ev.eligible, ev.reason
+        assert ev.size_usd == pytest.approx(exp_max)
+
+    # Guard: $5.00 > 5% of $90 ($4.50) -> rejected
+    lim_90 = resolve_crypto_sizing_limits(asset="BTC", current_equity_usd=90.0, cfg=cfg)
+    assert not lim_90.ok
+
+    # Directional delta cap (<= 65% of max_total_exposure = 65% of $1000 = $650 across BTC+ETH+SOL)
+    assert classify_position_direction("ONE_TOUCH_DOWN", "YES") == "BEARISH"
+    assert classify_position_direction("EXPIRY_BELOW", "YES") == "BEARISH"
+    assert classify_position_direction("EXPIRY_ABOVE", "NO") == "BEARISH"
+    assert classify_position_direction("EXPIRY_ABOVE", "YES") == "BULLISH"
+
+    ev_bear_blocked = evaluate_side_entry(
+        side="YES",
+        asset="SOL",
+        book=deep_book,
+        p_side=0.70,
+        current_equity_usd=2000.0,
+        cash_usd=1350.0,
+        current_asset_exposure_usd=0.0,
+        current_total_exposure_usd=650.0,
+        cfg=cfg,
+        market_type="ONE_TOUCH_DOWN",
+        current_direction_exposure_usd=650.0,
+    )
+    assert not ev_bear_blocked.eligible
+    assert ev_bear_blocked.action == "SKIP_DIRECTION_CAP"
+
+    # Opposite BULLISH direction still allowed even when BEARISH cap is full
+    ev_bull_ok = evaluate_side_entry(
+        side="YES",
+        asset="SOL",
+        book=deep_book,
+        p_side=0.70,
+        current_equity_usd=2000.0,
+        cash_usd=1350.0,
+        current_asset_exposure_usd=0.0,
+        current_total_exposure_usd=650.0,
+        cfg=cfg,
+        market_type="EXPIRY_ABOVE",
+        current_direction_exposure_usd=0.0,
+    )
+    assert ev_bull_ok.eligible, ev_bull_ok.reason
+
+
+@pytest.mark.asyncio
+async def test_crypto_strike_cap_and_early_take_profit_accounting_ok(tmp_path: Path) -> None:
+    from bot_poly_crypto import PolyCryptoBot
+
+    cfg = CryptoBotConfig(
+        bot_id="poly_crypto",
+        initial_balance_usd=2000.0,
+        db_path=tmp_path / "sim_crypto.db",
+        sizing_mode="percent",
+        max_open_positions_per_asset_expiry=1,
+        take_profit_multiplier=2.2,
+        take_profit_min_bid=0.85,
+        take_profit_one_touch_min_hours=24.0,
+    )
+    bot = PolyCryptoBot(cfg)
+    await bot.db.connect()
+    try:
+        await bot.db.init_bot_state("poly_crypto", 2000.0)
+
+        # Open 3 positions:
+        # 1) EXPIRY_ABOVE BTC entry=0.30 (bid 0.68 >= 2.2*0.30=0.66 -> MUST trigger Take-Profit)
+        # 2) ONE_TOUCH_DOWN ETH with 36h left, entry=0.70 (bid 0.86 >= 0.85 -> MUST trigger Take-Profit)
+        # 3) ONE_TOUCH_DOWN SOL with 12h left, entry=0.30 (bid 0.88, but <= 24h left -> MUST NOT trigger TP)
+        now = datetime.now(timezone.utc)
+        end_36h = (now + timedelta(hours=36)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        end_12h = (now + timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        p1, _ = await bot.db.open_position_and_log_buy(
+            bot_id="poly_crypto", event_slug="btc-1", condition_id="cid_btc_1",
+            question="Will BTC be above $72k?", asset="BTC", market_type="EXPIRY_ABOVE",
+            strike_low=72000.0, strike_high=None, strike_label=">$72k", end_date=end_36h,
+            spot_at_entry=70000.0, forward_at_entry=70100.0, iv_at_entry=0.65,
+            side="YES", token_id="tok_btc_tp", shares=100.0, entry_vwap=0.30,
+            effective_price=0.30375, model_prob=0.42, edge_at_entry=0.116,
+            cost_usd=30.38, fee_usd=0.38,
+        )
+        p2, _ = await bot.db.open_position_and_log_buy(
+            bot_id="poly_crypto", event_slug="eth-1", condition_id="cid_eth_1",
+            question="Will ETH dip to $2,000?", asset="ETH", market_type="ONE_TOUCH_DOWN",
+            strike_low=2000.0, strike_high=None, strike_label="↓$2,000", end_date=end_36h,
+            spot_at_entry=2200.0, forward_at_entry=2205.0, iv_at_entry=0.70,
+            side="YES", token_id="tok_eth_tp", shares=50.0, entry_vwap=0.70,
+            effective_price=0.70875, model_prob=0.82, edge_at_entry=0.111,
+            cost_usd=35.44, fee_usd=0.44,
+        )
+        p3, _ = await bot.db.open_position_and_log_buy(
+            bot_id="poly_crypto", event_slug="sol-1", condition_id="cid_sol_1",
+            question="Will SOL dip to $100?", asset="SOL", market_type="ONE_TOUCH_DOWN",
+            strike_low=100.0, strike_high=None, strike_label="↓$100", end_date=end_12h,
+            spot_at_entry=110.0, forward_at_entry=110.2, iv_at_entry=0.80,
+            side="YES", token_id="tok_sol_hold", shares=60.0, entry_vwap=0.30,
+            effective_price=0.30375, model_prob=0.42, edge_at_entry=0.116,
+            cost_usd=18.23, fee_usd=0.23,
+        )
+
+        # Verify max 1 strike per (asset, expiry_date) risk map detects BTC on end_36h[:10]
+        open_pos = await bot.db.get_open_positions("poly_crypto")
+        _, ae_counts, dir_exp = bot._build_open_risk_maps(open_pos)
+        assert ae_counts[("BTC", end_36h[:10])] == 1
+        assert ae_counts[("ETH", end_36h[:10])] == 1
+        assert dir_exp["BULLISH"] == pytest.approx(30.38)
+        assert dir_exp["BEARISH"] == pytest.approx(35.44 + 18.23)
+
+        class _FakePolyTP:
+            async def get_clob_market(self, _cid: str):
+                return {"closed": False, "tokens": []}
+
+            async def get_gamma_market_for_resolution(self, _cid: str):
+                return {"closed": False}
+
+            async def get_orderbook(self, tid: str):
+                if tid == "tok_btc_tp":
+                    return _make_book(0.68, 0.70, size_shares=500.0)
+                if tid == "tok_eth_tp":
+                    return _make_book(0.86, 0.88, size_shares=500.0)
+                if tid == "tok_sol_hold":
+                    return _make_book(0.88, 0.90, size_shares=500.0)
+                return _make_book(0.50, 0.52, size_shares=500.0)
+
+        bot.poly = _FakePolyTP()  # type: ignore[assignment]
+        closed_cnt = await bot.run_resolve_check_once()
+        assert closed_cnt == 2
+
+        remaining_open = await bot.db.get_open_positions("poly_crypto")
+        assert [p["id"] for p in remaining_open] == [p3]
+
+        # Strict double-entry accounting MUST stay accounting_ok == True after early Take-Profit!
+        acc = await bot.db.check_accounting("poly_crypto")
+        assert acc["accounting_ok"] is True
+        assert acc["realized_pnl_usd"] > 0.0
+        assert await bot.db.get_meta("poly_crypto", "accounting_ok") == "1"
+    finally:
+        await bot.db.close()

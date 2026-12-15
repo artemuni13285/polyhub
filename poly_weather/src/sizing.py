@@ -1,10 +1,90 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Mapping
 
 from .config import BotConfig
 from .orderbook import BuyWalkResult, inspect_book_depth, simulate_buy_vwap
+
+
+def compute_effective_equity(
+    cash_usd: float,
+    open_cost_usd: float,
+    open_mtm_value_usd: float | None = None,
+) -> float:
+    """Compute conservative compounding capital base: min(realized_equity, mtm_equity)."""
+    realized = max(0.0, float(cash_usd) + float(open_cost_usd))
+    if open_mtm_value_usd is None or not math.isfinite(float(open_mtm_value_usd)):
+        return realized
+    mtm = max(0.0, float(cash_usd) + float(open_mtm_value_usd))
+    return min(realized, mtm)
+
+
+@dataclass(frozen=True, slots=True)
+class WeatherSizingLimits:
+    ok: bool
+    min_position_usd: float
+    max_position_usd: float
+    max_event_exposure_usd: float
+    max_city_total_exposure_usd: float
+    max_total_exposure_usd: float
+    min_cash_reserve_usd: float
+    reason: str = "ok"
+
+
+def resolve_weather_sizing_limits(current_equity_usd: float, cfg: BotConfig) -> WeatherSizingLimits:
+    """Resolve dynamic percentage limits (no upper USD cap) or legacy fixed USD limits."""
+    eq = max(0.0, float(current_equity_usd))
+    if str(getattr(cfg, "sizing_mode", "fixed")).strip().lower() == "percent":
+        floor_usd = max(0.0, float(getattr(cfg, "min_order_usd", 5.0)))
+        max_floor_pct = float(getattr(cfg, "min_order_max_equity_pct", 0.05))
+        if eq <= 0.0:
+            return WeatherSizingLimits(False, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, "non_positive_effective_equity")
+        if floor_usd > 0.0 and max_floor_pct > 0.0 and floor_usd > max_floor_pct * eq + 1e-9:
+            return WeatherSizingLimits(
+                ok=False,
+                min_position_usd=0.0,
+                max_position_usd=0.0,
+                max_event_exposure_usd=0.0,
+                max_city_total_exposure_usd=0.0,
+                max_total_exposure_usd=round(eq * cfg.max_total_exposure_pct, 2),
+                min_cash_reserve_usd=round(eq * cfg.min_cash_reserve_pct, 2),
+                reason=(
+                    f"min_order_exceeds_{max_floor_pct*100:.0f}pct_equity "
+                    f"(${floor_usd:.2f} > ${max_floor_pct*eq:.2f} at eq=${eq:.2f})"
+                ),
+            )
+        min_pos = max(floor_usd, eq * max(0.0, float(cfg.min_position_pct)))
+        max_pos = max(min_pos, eq * max(0.0, float(cfg.max_position_pct)))
+        hard_cap = getattr(cfg, "hard_max_order_usd", None)
+        if hard_cap is not None and float(hard_cap) > 0.0:
+            max_pos = min(max_pos, float(hard_cap))
+            min_pos = min(min_pos, max_pos)
+        max_event = max(max_pos, eq * max(0.0, float(cfg.max_event_exposure_pct)))
+        city_pct = float(getattr(cfg, "max_city_total_exposure_pct", 0.0) or 0.0)
+        max_city = round(eq * city_pct, 2) if city_pct > 0.0 else 0.0
+        return WeatherSizingLimits(
+            ok=True,
+            min_position_usd=round(min_pos, 2),
+            max_position_usd=round(max_pos, 2),
+            max_event_exposure_usd=round(max_event, 2),
+            max_city_total_exposure_usd=max_city,
+            max_total_exposure_usd=round(eq * cfg.max_total_exposure_pct, 2),
+            min_cash_reserve_usd=round(eq * cfg.min_cash_reserve_pct, 2),
+            reason="ok",
+        )
+
+    return WeatherSizingLimits(
+        ok=True,
+        min_position_usd=float(cfg.min_position_usd),
+        max_position_usd=float(cfg.max_position_usd),
+        max_event_exposure_usd=float(cfg.max_event_exposure_usd),
+        max_city_total_exposure_usd=float(getattr(cfg, "max_city_total_exposure_usd", 0.0) or 0.0),
+        max_total_exposure_usd=float(cfg.max_total_exposure_usd),
+        min_cash_reserve_usd=float(cfg.min_cash_reserve_usd),
+        reason="ok",
+    )
 
 
 def calc_effective_price(vwap: float, taker_fee_rate: float = 0.0125) -> float:
@@ -62,24 +142,35 @@ def evaluate_side_entry(
     horizon_days: int = 1,
     has_fresh_metar: bool = False,
     current_city_exposure_usd: float = 0.0,
+    side: str = "YES",
 ) -> TradeEvaluation:
-    """Evaluate a YES or NO side with strict execution discipline and suspect-edge guard.
-
-    Order of checks:
-      1) Spread filter: `best_ask - best_bid <= cfg.max_spread` (5¢) -> else SKIP_SPREAD.
-      2) Depth within `best_ask + 2¢` >= `min_position_usd` ($15) -> else SKIP_LIQUIDITY.
-      3) Probe VWAP at `min_position_usd` inside `best_ask + 2¢`:
-         - Price corridor: `0.15 <= vwap <= 0.82` -> else SKIP_FILTER
-         - Minimum net edge: `>= 0.08` -> else SKIP_EDGE
-         - Suspect edge ceiling: `<= 0.25` (+1d/+2d) or `<= 0.40` (0d + fresh METAR) -> else SKIP_SUSPECT_EDGE
-      4) Auto-size: `size_usd = min(kelly_size_usd, depth_within_2c_usd, event/portfolio/cash headroom)`
-         (clamped to `[$15, $60]`).
-      5) Re-walk asks strictly within `best_ask + 2¢` for final `size_usd`, re-verify corridor & edge.
-    """
+    """Evaluate a YES or NO side with strict execution discipline, NO-corridor, and dynamic % sizing."""
+    limits = resolve_weather_sizing_limits(current_equity_usd, cfg)
     depth = inspect_book_depth(book, max_ask_slippage_abs=cfg.max_ask_slippage_abs)
     ref_vwap = depth.best_ask
     ref_eff = calc_effective_price(ref_vwap, cfg.taker_fee_rate) if ref_vwap is not None else None
     ref_edge = calc_net_edge(p_side, ref_eff) if ref_eff is not None else None
+
+    if not limits.ok:
+        return TradeEvaluation(
+            eligible=False,
+            action="SKIP_FILTER",
+            reason=limits.reason,
+            p_side=p_side,
+            vwap=ref_vwap,
+            effective_price=ref_eff,
+            net_edge=ref_edge,
+            spread=depth.spread,
+            depth_within_2c_usd=depth.depth_within_cap_usd,
+            size_usd=0.0,
+            shares=0.0,
+            fee_usd=0.0,
+            available_usd=depth.depth_within_cap_usd,
+        )
+
+    is_no_side = str(side or "YES").strip().upper() == "NO"
+    price_lo = float(getattr(cfg, "min_no_vwap_price", 0.50)) if is_no_side else float(cfg.min_vwap_price)
+    price_hi = float(getattr(cfg, "max_no_vwap_price", 0.70)) if is_no_side else float(cfg.max_vwap_price)
 
     # 1. Spread check (<= 5¢)
     if depth.best_ask is None:
@@ -117,14 +208,14 @@ def evaluate_side_entry(
             available_usd=depth.depth_within_cap_usd,
         )
 
-    # 2. Minimum depth within best_ask + 2¢ (>= $15)
-    if depth.depth_within_cap_usd + 1e-6 < cfg.min_position_usd:
+    # 2. Minimum depth within best_ask + 2¢ (>= min_position_usd)
+    if depth.depth_within_cap_usd + 1e-6 < limits.min_position_usd:
         return TradeEvaluation(
             eligible=False,
             action="SKIP_LIQUIDITY",
             reason=(
                 f"shallow_depth_2c (avail=${depth.depth_within_cap_usd:.2f} < "
-                f"${cfg.min_position_usd:.2f} within ask+{cfg.max_ask_slippage_abs:.2f})"
+                f"${limits.min_position_usd:.2f} within ask+{cfg.max_ask_slippage_abs:.2f})"
             ),
             p_side=p_side,
             vwap=ref_vwap,
@@ -141,7 +232,7 @@ def evaluate_side_entry(
     # 3. Probe walk at min_position_usd strictly inside best_ask + 2¢
     probe: BuyWalkResult = simulate_buy_vwap(
         book,
-        size_usd=cfg.min_position_usd,
+        size_usd=limits.min_position_usd,
         fee_rate=cfg.taker_fee_rate,
         max_ask_slippage_abs=cfg.max_ask_slippage_abs,
     )
@@ -165,11 +256,12 @@ def evaluate_side_entry(
     probe_edge = calc_net_edge(p_side, probe.effective_price)
     max_edge_cap = cfg.max_edge_for_horizon(horizon_days, has_fresh_metar)
 
-    if probe.vwap < cfg.min_vwap_price or probe.vwap > cfg.max_vwap_price:
+    if probe.vwap < price_lo - 1e-9 or probe.vwap > price_hi + 1e-9:
+        tag = "no_price_corridor" if is_no_side else "price_corridor"
         return TradeEvaluation(
             eligible=False,
             action="SKIP_FILTER",
-            reason=f"price_corridor (vwap={probe.vwap:.4f} not in [{cfg.min_vwap_price:.2f}, {cfg.max_vwap_price:.2f}])",
+            reason=f"{tag} (vwap={probe.vwap:.4f} not in [{price_lo:.2f}, {price_hi:.2f}])",
             p_side=p_side,
             vwap=probe.vwap,
             effective_price=probe.effective_price,
@@ -216,29 +308,29 @@ def evaluate_side_entry(
             available_usd=depth.depth_within_cap_usd,
         )
 
-    # 4. Quarter-Kelly auto-sized to depth within best_ask + 2¢ & portfolio headroom
+    # 4. Quarter-Kelly auto-sized to depth within best_ask + 2¢ & dynamic portfolio headroom
     kelly_usd = calc_quarter_kelly_size_usd(
         p_side=p_side,
         effective_price=probe.effective_price,
         current_equity_usd=current_equity_usd,
         kelly_fraction=cfg.kelly_fraction,
-        min_position_usd=cfg.min_position_usd,
-        max_position_usd=cfg.max_position_usd,
+        min_position_usd=limits.min_position_usd,
+        max_position_usd=limits.max_position_usd,
     )
 
-    event_headroom = max(0.0, cfg.max_event_exposure_usd - current_event_exposure_usd)
-    total_headroom = max(0.0, cfg.max_total_exposure_usd - current_total_exposure_usd)
-    cash_headroom = max(0.0, cash_usd - cfg.min_cash_reserve_usd)
-    city_cap = float(getattr(cfg, "max_city_total_exposure_usd", 0.0) or 0.0)
+    event_headroom = max(0.0, limits.max_event_exposure_usd - current_event_exposure_usd)
+    total_headroom = max(0.0, limits.max_total_exposure_usd - current_total_exposure_usd)
+    cash_headroom = max(0.0, cash_usd - limits.min_cash_reserve_usd)
+    city_cap = limits.max_city_total_exposure_usd
     if city_cap > 0.0:
         city_headroom = max(0.0, city_cap - current_city_exposure_usd)
-        if city_headroom < cfg.min_position_usd - 1e-9:
+        if city_headroom < limits.min_position_usd - 1e-9:
             return TradeEvaluation(
                 eligible=False,
                 action="SKIP_FILTER",
                 reason=(
                     f"city_total_exposure_cap (city_exp=${current_city_exposure_usd:.2f}, "
-                    f"city_left=${city_headroom:.2f} < ${cfg.min_position_usd:.2f}, cap=${city_cap:.2f})"
+                    f"city_left=${city_headroom:.2f} < ${limits.min_position_usd:.2f}, cap=${city_cap:.2f})"
                 ),
                 p_side=p_side,
                 vwap=probe.vwap,
@@ -255,7 +347,7 @@ def evaluate_side_entry(
     else:
         portfolio_headroom = min(event_headroom, total_headroom, cash_headroom)
 
-    if portfolio_headroom < cfg.min_position_usd - 1e-9:
+    if portfolio_headroom < limits.min_position_usd - 1e-9:
         return TradeEvaluation(
             eligible=False,
             action="SKIP_FILTER",
@@ -278,13 +370,13 @@ def evaluate_side_entry(
     # Auto-size under available depth within +2¢ (floor down to cents so walk always succeeds)
     depth_capped_usd = int(depth.depth_within_cap_usd * 100.0) / 100.0
     final_size = round(min(kelly_usd, depth_capped_usd, portfolio_headroom), 2)
-    final_size = min(final_size, cfg.max_position_usd)
+    final_size = min(final_size, limits.max_position_usd)
 
-    if final_size < cfg.min_position_usd - 1e-9:
+    if final_size < limits.min_position_usd - 1e-9:
         return TradeEvaluation(
             eligible=False,
             action="SKIP_LIQUIDITY",
-            reason=f"sized_below_min (size=${final_size:.2f} < ${cfg.min_position_usd:.2f})",
+            reason=f"sized_below_min (size=${final_size:.2f} < ${limits.min_position_usd:.2f})",
             p_side=p_side,
             vwap=probe.vwap,
             effective_price=probe.effective_price,
@@ -327,11 +419,11 @@ def evaluate_side_entry(
         effective_price=walk.effective_price,
         current_equity_usd=current_equity_usd,
         kelly_fraction=cfg.kelly_fraction,
-        min_position_usd=cfg.min_position_usd,
-        max_position_usd=cfg.max_position_usd,
+        min_position_usd=limits.min_position_usd,
+        max_position_usd=limits.max_position_usd,
     )
-    refined_size = round(min(refined_kelly, depth_capped_usd, portfolio_headroom, cfg.max_position_usd), 2)
-    if refined_size >= cfg.min_position_usd and abs(refined_size - final_size) >= 0.50:
+    refined_size = round(min(refined_kelly, depth_capped_usd, portfolio_headroom, limits.max_position_usd), 2)
+    if refined_size >= limits.min_position_usd and abs(refined_size - final_size) >= 0.50:
         walk2 = simulate_buy_vwap(
             book,
             size_usd=refined_size,
@@ -344,11 +436,12 @@ def evaluate_side_entry(
 
     final_edge = calc_net_edge(p_side, walk.effective_price)
 
-    if walk.vwap < cfg.min_vwap_price or walk.vwap > cfg.max_vwap_price:
+    if walk.vwap < price_lo - 1e-9 or walk.vwap > price_hi + 1e-9:
+        tag = "no_price_corridor_at_size" if is_no_side else "price_corridor_at_size"
         return TradeEvaluation(
             eligible=False,
             action="SKIP_FILTER",
-            reason=f"price_corridor_at_size (vwap={walk.vwap:.4f} for ${final_size:.2f})",
+            reason=f"{tag} (vwap={walk.vwap:.4f} for ${final_size:.2f})",
             p_side=p_side,
             vwap=walk.vwap,
             effective_price=walk.effective_price,

@@ -84,10 +84,10 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
   const [proxyBusy, setProxyBusy] = useState<boolean>(false);
   const [proxyError, setProxyError] = useState<string | null>(null);
 
-  // Limits state
-  const [maxTrade, setMaxTrade] = useState<string>('15');
-  const [dailyStop, setDailyStop] = useState<string>('50');
-  const [maxUtil, setMaxUtil] = useState<string>('50');
+  // Limits state (percentage-based auto-compounding guardrails)
+  const [maxTrade, setMaxTrade] = useState<string>('3');
+  const [dailyStop, setDailyStop] = useState<string>('15');
+  const [maxUtil, setMaxUtil] = useState<string>('60');
   const [allowedStrats, setAllowedStrats] = useState<string[]>([
     'poly_weather',
     'poly_copy',
@@ -127,8 +127,8 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
       setStatus(next);
       onWalletUpdated(next);
       if (next.wallet_address) setAddressInput(next.wallet_address);
-      setMaxTrade(String(next.limits.max_trade_usd));
-      setDailyStop(String(next.limits.daily_stop_loss_usd));
+      setMaxTrade(String(next.limits.max_trade_pct));
+      setDailyStop(String(next.limits.daily_stop_loss_pct));
       setMaxUtil(String(next.limits.max_utilization_pct));
       setAllowedStrats(next.limits.allowed_strategies);
     },
@@ -311,8 +311,8 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
     setLimitsError(null);
     try {
       const res = await updateWalletLimitsApi({
-        max_trade_usd: Number(maxTrade),
-        daily_stop_loss_usd: Number(dailyStop),
+        max_trade_pct: Number(maxTrade),
+        daily_stop_loss_pct: Number(dailyStop),
         max_utilization_pct: Number(maxUtil),
         allowed_strategies: allowedStrats,
       });
@@ -937,9 +937,9 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
                 </label>
                 <input
                   type="number"
-                  min={1}
-                  max={10000}
-                  step="1"
+                  min={0.5}
+                  max={25}
+                  step="0.5"
                   required
                   value={maxTrade}
                   onChange={(e) => setMaxTrade(e.target.value)}
@@ -954,7 +954,7 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
                 <input
                   type="number"
                   min={1}
-                  max={50000}
+                  max={50}
                   step="1"
                   required
                   value={dailyStop}

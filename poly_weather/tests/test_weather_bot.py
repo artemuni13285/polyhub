@@ -128,12 +128,12 @@ class TestCalibrationAndUncertainty(unittest.TestCase):
 
 class TestNowcastAndMetar(unittest.TestCase):
     def test_nowcast_decay_weights(self) -> None:
-        # Within 3h -> 0.85, at 23:00 -> 0.40, strictly decreasing in between
+        # Within 3h -> 0.85, at 23:00 -> 0.15, strictly decreasing in between
         self.assertAlmostEqual(nowcast_decay_weight(11, 11), 0.85)
         self.assertAlmostEqual(nowcast_decay_weight(14, 11), 0.85)
-        self.assertAlmostEqual(nowcast_decay_weight(23, 11), 0.40)
+        self.assertAlmostEqual(nowcast_decay_weight(23, 11), 0.15)
         mid_w = nowcast_decay_weight(18, 11)
-        self.assertGreater(mid_w, 0.40)
+        self.assertGreater(mid_w, 0.15)
         self.assertLess(mid_w, 0.85)
 
     def test_0d_nowcast_shift_dallas_scenario(self) -> None:
@@ -304,15 +304,15 @@ class TestExecutionDisciplineAndFilters(unittest.TestCase):
         self.assertFalse(ev_0d_stale.eligible)
         self.assertEqual(ev_0d_stale.action, "SKIP_SUSPECT_EDGE")
 
-        # On 0d WITH fresh METAR (<= 40%) -> ALLOWED BUY
-        ev_0d_fresh = evaluate_side_entry(book, 0.72, 2000.0, 2000.0, 0.0, 0.0, cfg, horizon_days=0, has_fresh_metar=True)
-        self.assertTrue(ev_0d_fresh.eligible, ev_0d_fresh.reason)
-        self.assertEqual(ev_0d_fresh.action, "BUY")
+        # On 0d WITH fresh METAR: ceiling tightened from 40% to 25% -> 31.5% is SKIP_SUSPECT_EDGE
+        ev_0d_over = evaluate_side_entry(book, 0.72, 2000.0, 2000.0, 0.0, 0.0, cfg, horizon_days=0, has_fresh_metar=True)
+        self.assertFalse(ev_0d_over.eligible)
+        self.assertEqual(ev_0d_over.action, "SKIP_SUSPECT_EDGE")
 
-        # On 0d WITH fresh METAR but > 40% (p_side=0.85 -> edge 44.5%) -> SKIP_SUSPECT_EDGE
-        ev_0d_extreme = evaluate_side_entry(book, 0.85, 2000.0, 2000.0, 0.0, 0.0, cfg, horizon_days=0, has_fresh_metar=True)
-        self.assertFalse(ev_0d_extreme.eligible)
-        self.assertEqual(ev_0d_extreme.action, "SKIP_SUSPECT_EDGE")
+        # On 0d WITH fresh METAR and edge 20.5% (<= 25%) -> ALLOWED BUY
+        ev_0d_ok = evaluate_side_entry(book, 0.61, 2000.0, 2000.0, 0.0, 0.0, cfg, horizon_days=0, has_fresh_metar=True)
+        self.assertTrue(ev_0d_ok.eligible, ev_0d_ok.reason)
+        self.assertEqual(ev_0d_ok.action, "BUY")
 
     def test_price_corridor_min_015(self) -> None:
         cfg = BotConfig()
@@ -580,6 +580,346 @@ class TestTelegramFormattingAndSerialization(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(delivered), 2)
         self.assertIn("$1,950.00", delivered[0])
         self.assertIn("$1,890.00", delivered[1])
+
+
+class TestWeatherAuditV2Fixes(unittest.IsolatedAsyncioTestCase):
+    def test_uniform_station_bias_applied_to_global_and_highres_no_bimodality(self) -> None:
+        # Both global (65%) and high-res (35%) predict identical 10.0°C curve; station_bias = +3.0°C.
+        # Applying bias uniformly keeps ensemble_std == 0.0 instead of creating artificial 3°C bimodal split!
+        times = [f"2026-12-16T{h:02d}:00" for h in range(24)]
+        payload = {
+            "hourly": {
+                "time": times,
+                "temperature_2m_member01_ecmwf_ifs025": [10.0] * 24,
+                "temperature_2m_member02_ecmwf_ifs025": [10.0] * 24,
+            }
+        }
+        hr = {"icon_d2": {t: 10.0 for t in times}}
+        weighted, _, _, _, hr_used = extract_calibrated_daily_maxes(
+            open_meteo_payload=payload,
+            target_date=date(2026, 12, 16),
+            horizon_days=1,
+            station_bias=3.0,
+            highres_hourly=hr,
+            highres_blend_weight=0.35,
+        )
+        self.assertEqual(hr_used, ("icon_d2",))
+        buckets = [
+            parse_bucket_label("11°C or below"),
+            parse_bucket_label("12°C"),
+            parse_bucket_label("13°C"),
+            parse_bucket_label("14°C"),
+            parse_bucket_label("15°C or higher"),
+        ]
+        dist = compute_bucket_probabilities_from_weighted(
+            buckets=buckets,
+            weighted_members=weighted,
+            sigma_model=1.0,
+            station_bias_applied=3.0,
+        )
+        self.assertAlmostEqual(dist.ensemble_mean, 13.0, places=4)
+        self.assertAlmostEqual(dist.ensemble_std, 0.0, places=4)
+
+    def test_conservative_sigma_for_no_eliminates_sigma_inflation_paradox(self) -> None:
+        buckets = [
+            parse_bucket_label("10°C or below"),
+            parse_bucket_label("11°C"),
+            parse_bucket_label("12°C"),
+            parse_bucket_label("13°C"),
+            parse_bucket_label("14°C or higher"),
+        ]
+        # Artificially wide ensemble spread (9°C and 15°C -> mean 12°C, ens_std=3.0°C)
+        dist = compute_bucket_probabilities_from_weighted(
+            buckets=buckets,
+            weighted_members=[(9.0, 0.5), (15.0, 0.5)],
+            sigma_model=1.2,
+            station_rmse=0.9,
+            sigma_tight_floor=1.0,
+        )
+        self.assertGreater(dist.sigma_eff, 3.0)
+        self.assertAlmostEqual(dist.sigma_for_no, 1.0, places=4)
+        # On the central bucket (12°C), naive 1 - P_mix(YES) is inflated (> 0.85),
+        # while conservative bucket_probs_no uses tighter sigma=1.0 -> much lower P(NO)!
+        naive_p_no = 1.0 - dist.bucket_probs["12°C"]
+        cons_p_no = dist.bucket_probs_no["12°C"]
+        self.assertGreater(naive_p_no, 0.85)
+        self.assertLess(cons_p_no, 0.65)
+        self.assertLess(cons_p_no, naive_p_no - 0.20)
+
+    def test_no_against_model_center_and_no_vwap_corridor_050_070(self) -> None:
+        from src.probability import is_mean_inside_bucket
+
+        b_below = parse_bucket_label("10°C or below")
+        b_mid = parse_bucket_label("11°C")
+        b_above = parse_bucket_label("12°C or higher")
+
+        self.assertTrue(is_mean_inside_bucket(11.0, b_mid))
+        self.assertTrue(is_mean_inside_bucket(11.49, b_mid))
+        self.assertFalse(is_mean_inside_bucket(11.51, b_mid))
+        self.assertTrue(is_mean_inside_bucket(9.0, b_below))
+        self.assertTrue(is_mean_inside_bucket(12.2, b_above))
+
+        cfg = BotConfig(
+            sizing_mode="percent",
+            min_position_pct=0.025,
+            max_position_pct=0.03,
+            min_order_usd=5.0,
+            hard_max_order_usd=None,
+            min_no_vwap_price=0.50,
+            max_no_vwap_price=0.70,
+        )
+        # NO at 0.45 (< 0.50, betting against YES market favorite > 50%) -> BLOCKED
+        book_low = {"bids": [{"price": "0.43", "size": "500"}], "asks": [{"price": "0.45", "size": "500"}]}
+        ev_low = evaluate_side_entry(book_low, 0.65, 200.0, 200.0, 0.0, 0.0, cfg, horizon_days=1, side="NO")
+        self.assertFalse(ev_low.eligible)
+        self.assertEqual(ev_low.action, "SKIP_FILTER")
+        self.assertIn("no_price_corridor", ev_low.reason)
+
+        # NO at 0.75 (> 0.70 unfavorable tail) -> BLOCKED
+        book_high = {"bids": [{"price": "0.73", "size": "500"}], "asks": [{"price": "0.75", "size": "500"}]}
+        ev_high = evaluate_side_entry(book_high, 0.90, 200.0, 200.0, 0.0, 0.0, cfg, horizon_days=1, side="NO")
+        self.assertFalse(ev_high.eligible)
+        self.assertEqual(ev_high.action, "SKIP_FILTER")
+        self.assertIn("no_price_corridor", ev_high.reason)
+
+        # NO at 0.60 (inside [0.50, 0.70]) with +14% edge -> ALLOWED
+        book_ok = {"bids": [{"price": "0.58", "size": "500"}], "asks": [{"price": "0.60", "size": "500"}]}
+        ev_ok = evaluate_side_entry(book_ok, 0.75, 200.0, 200.0, 0.0, 0.0, cfg, horizon_days=1, side="NO")
+        self.assertTrue(ev_ok.eligible, ev_ok.reason)
+        self.assertEqual(ev_ok.action, "BUY")
+
+    def test_nighttime_nowcast_delta_regression_milan_0100(self) -> None:
+        # Regression test for Milan 01:00 METAR -1°C vs forecast +5°C at 01:00 and afternoon peak +12°C:
+        # Previously nighttime delta (-6°C * 0.40 = -2.4°C) dragged afternoon peak down and caused 99.9% tail bets.
+        # Now local_hour < 11 MUST disable nowcast_delta completely!
+        times = [f"2026-12-15T{h:02d}:00" for h in range(24)]
+        curve = [5.0] * 24
+        curve[14] = 12.0
+        curve[15] = 11.5
+        payload = {"hourly": {"time": times, "temperature_2m_ecmwf_ifs025": curve}}
+        now_local = datetime(2026, 12, 15, 1, 15, tzinfo=ZoneInfo("Europe/Rome"))
+        metar_local = datetime(2026, 12, 15, 1, 0, tzinfo=ZoneInfo("Europe/Rome"))
+
+        weighted, _, delta, _, _ = extract_calibrated_daily_maxes(
+            open_meteo_payload=payload,
+            target_date=date(2026, 12, 15),
+            horizon_days=0,
+            station_bias=0.0,
+            now_local=now_local,
+            observed_max_today=-1.0,
+            current_metar_temp=-1.0,
+            latest_metar_local=metar_local,
+            nowcast_min_local_hour=11,
+            nowcast_far_weight=0.15,
+        )
+        self.assertIsNone(delta)
+        self.assertAlmostEqual(weighted[0][0], 12.0, places=3)
+
+        buckets = [
+            parse_bucket_label("9°C or below"),
+            parse_bucket_label("10°C"),
+            parse_bucket_label("11°C"),
+            parse_bucket_label("12°C"),
+            parse_bucket_label("13°C or higher"),
+        ]
+        dist = compute_bucket_probabilities_from_weighted(
+            buckets=buckets,
+            weighted_members=weighted,
+            sigma_model=0.8,
+        )
+        # Afternoon peak remains centered at 12°C, nowhere near 99.9% on <=9°C!
+        self.assertLess(dist.bucket_probs["9°C or below"], 0.02)
+        self.assertGreater(dist.bucket_probs["12°C"], 0.40)
+
+    def test_percent_sizing_scales_without_upper_usd_ceiling(self) -> None:
+        from src.sizing import resolve_weather_sizing_limits
+
+        cfg = BotConfig(
+            sizing_mode="percent",
+            min_position_pct=0.025,
+            max_position_pct=0.03,
+            max_event_exposure_pct=0.03,
+            max_city_total_exposure_pct=0.06,
+            max_total_exposure_pct=0.60,
+            min_cash_reserve_pct=0.40,
+            min_order_usd=5.0,
+            min_order_max_equity_pct=0.05,
+            hard_max_order_usd=None,
+            kelly_fraction=0.50,
+        )
+        deep_book = {
+            "bids": [{"price": "0.48", "size": "10000"}],
+            "asks": [{"price": "0.50", "size": "10000"}],
+        }
+        for eq, exp_max in [(200.0, 6.0), (400.0, 12.0), (1000.0, 30.0), (2000.0, 60.0), (5000.0, 150.0)]:
+            lim = resolve_weather_sizing_limits(eq, cfg)
+            self.assertTrue(lim.ok)
+            self.assertAlmostEqual(lim.max_position_usd, exp_max, places=2)
+            ev = evaluate_side_entry(deep_book, 0.70, eq, eq, 0.0, 0.0, cfg, horizon_days=1, side="YES")
+            self.assertTrue(ev.eligible, f"eq={eq} failed: {ev.reason}")
+            self.assertAlmostEqual(ev.size_usd, exp_max, places=2)
+
+        # Guard: min_order_usd ($5) > 5% of $90 ($4.50) -> skip
+        lim_90 = resolve_weather_sizing_limits(90.0, cfg)
+        self.assertFalse(lim_90.ok)
+        self.assertIn("min_order_exceeds", lim_90.reason)
+
+    async def test_regional_cap_one_per_region_day(self) -> None:
+        from src.stations import get_synoptic_region
+
+        self.assertEqual(get_synoptic_region("Dallas", "KDAL"), "Texas")
+        self.assertEqual(get_synoptic_region("Austin", "KAUS"), "Texas")
+        self.assertEqual(get_synoptic_region("Houston", "KHOU"), "Texas")
+        self.assertEqual(get_synoptic_region("London", "EGLC"), "EU-West")
+
+        stations = StationRegistry.from_file(Path(__file__).resolve().parent.parent / "stations.json")
+        # Every station in stations.json must map to a non-empty synoptic region
+        for st in stations.all_stations():
+            self.assertTrue(st.synoptic_region, f"Missing synoptic_region for {st.city} ({st.icao})")
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = BotConfig(
+                db_path=str(Path(td) / "w.db"),
+                station_bias_path=str(Path(td) / "bias.json"),
+                max_positions_per_region_day=1,
+            )
+            bot = PolyWeatherBot(cfg=cfg, stations=stations)
+            counts = bot._build_region_day_counts(
+                [{"city": "Dallas", "station_icao": "KDAL", "target_date": "2026-12-16"}]
+            )
+            self.assertEqual(counts[("Texas", "2026-12-16")], 1)
+            self.assertEqual(counts[("Texas", "2026-12-17")], 0)
+            self.assertEqual(counts[("EU-West", "2026-12-16")], 0)
+
+    async def test_shared_disk_cache_and_stale_429_fallback(self) -> None:
+        from src.weather_api import WeatherAPIClient
+
+        stations = StationRegistry.from_file(Path(__file__).resolve().parent.parent / "stations.json")
+        st = stations.get_by_icao("EGLC")
+        assert st is not None
+        sample_payload = {
+            "hourly": {"time": ["2026-12-16T12:00"], "temperature_2m_ecmwf_ifs025": [10.0]}
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            c1 = WeatherAPIClient(forecast_cache_ttl_seconds=10800, cache_dir=td, open_meteo_pacing_seconds=0.0)
+            c2 = WeatherAPIClient(forecast_cache_ttl_seconds=10800, cache_dir=td, open_meteo_pacing_seconds=0.0)
+
+            class _Resp200:
+                status_code = 200
+                headers: dict[str, str] = {}
+                def json(self) -> dict:
+                    return sample_payload
+
+            class _Resp429:
+                status_code = 429
+                headers = {"Retry-After": "0"}
+                text = "rate limit"
+
+            calls_c1 = 0
+            calls_c2 = 0
+
+            class _Client1:
+                async def get(self, *_a, **_kw):
+                    nonlocal calls_c1
+                    calls_c1 += 1
+                    return _Resp200()
+
+            class _Client2:
+                async def get(self, *_a, **_kw):
+                    nonlocal calls_c2
+                    calls_c2 += 1
+                    return _Resp429()
+
+            c1._client = _Client1()  # type: ignore[assignment]
+            c2._client = _Client2()  # type: ignore[assignment]
+
+            # c1 fetches once and writes atomic shared disk cache
+            p1 = await c1.get_ensemble_forecast(st, ("ecmwf_ifs025",))
+            self.assertEqual(p1, sample_payload)
+            self.assertEqual(calls_c1, 1)
+
+            # c2 (separate container/process) reads shared disk cache with ZERO Open-Meteo HTTP calls!
+            p2 = await c2.get_ensemble_forecast(st, ("ecmwf_ifs025",))
+            self.assertEqual(p2, sample_payload)
+            self.assertEqual(calls_c2, 0)
+
+    async def test_separated_weather_and_poly_error_counters_and_mtm_stop(self) -> None:
+        from src.weather_api import WeatherAPIError
+
+        stations = StationRegistry.from_file(Path(__file__).resolve().parent.parent / "stations.json")
+        with tempfile.TemporaryDirectory() as td:
+            cfg = BotConfig(
+                bot_id="test_weather_err",
+                initial_balance_usd=200.0,
+                db_path=str(Path(td) / "err.db"),
+                station_bias_path=str(Path(td) / "bias.json"),
+                mtm_drawdown_stop_pct=0.18,
+            )
+            bot = PolyWeatherBot(cfg=cfg, stations=stations)
+            await bot.db.connect()
+            try:
+                await bot.db.init_bot_state(cfg.bot_id, 200.0)
+                # Simulate 3 consecutive Open-Meteo failures
+                for i in range(3):
+                    await bot._record_api_error(f"om_429_{i}", source="weather")
+                self.assertEqual(bot._consecutive_weather_api_errors, 3)
+
+                # Running resolve_loop successfully MUST NOT reset Open-Meteo error counter!
+                await bot.db.open_position_and_log_buy(
+                    bot_id=cfg.bot_id,
+                    event_slug="london-2026-12-16",
+                    condition_id="cid_open",
+                    city="London",
+                    station_icao="EGLC",
+                    target_date="2026-12-16",
+                    horizon_days=1,
+                    bucket_label="10°C",
+                    side="YES",
+                    token_id="tok_open",
+                    shares=100.0,
+                    entry_vwap=0.50,
+                    effective_price=0.50625,
+                    model_prob=0.65,
+                    edge_at_entry=0.14,
+                    cost_usd=50.0,
+                    fee_usd=0.62,
+                    ensemble_mean=10.0,
+                    ensemble_std=1.0,
+                )
+
+                class _PolyFake:
+                    async def get_market_for_resolution(self, _cid: str):
+                        return {"closed": False, "tokens": []}
+
+                    async def get_orderbook(self, _tid: str):
+                        # Mark position down from $50 cost to $10 value -> MTM DD = $40 / $200 = 20% >= 18%!
+                        return {
+                            "bids": [{"price": "0.09", "size": "500"}],
+                            "asks": [{"price": "0.11", "size": "500"}],
+                        }
+
+                bot.poly = _PolyFake()  # type: ignore[assignment]
+                await bot.run_resolve_check_once()
+                # Open-Meteo counter MUST still be 3 (NOT reset to 0!)
+                self.assertEqual(bot._consecutive_weather_api_errors, 3)
+                self.assertEqual(bot._consecutive_poly_api_errors, 0)
+
+                # Verify MTM snapshot detects 20% drawdown >= 18% soft stop while realized DD = 0%
+                snap = await bot.compute_portfolio_snapshot(fetch_mtm_mid=True)
+                self.assertAlmostEqual(snap["realized_drawdown_pct"], 0.0, places=2)
+                self.assertAlmostEqual(snap["mtm_drawdown_pct"], 20.0, places=2)
+                self.assertAlmostEqual(snap["effective_equity_usd"], 160.0, places=2)
+
+                # 2 more Open-Meteo errors (total 5) trip Kill-Switch!
+                await bot._record_api_error("om_429_3", source="weather")
+                await bot._record_api_error("om_429_4", source="weather")
+                st_after = await bot.db.get_bot_state(cfg.bot_id)
+                assert st_after is not None
+                self.assertEqual(st_after["is_active"], 0)
+                self.assertIn("weather_api_errors", str(st_after["pause_reason"]))
+            finally:
+                await bot.db.close()
 
 
 if __name__ == "__main__":

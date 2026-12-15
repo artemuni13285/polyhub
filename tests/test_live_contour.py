@@ -415,37 +415,71 @@ class TestWeatherCityTotalExposureCap(unittest.TestCase):
         raw = json.loads(cfg_path.read_text(encoding="utf-8"))
         self.assertEqual(raw["execution_mode"], "LIVE_DRY_RUN")
         self.assertEqual(raw["initial_balance_usd"], 200.0)
-        self.assertEqual(raw["min_position_usd"], 5.0)
-        self.assertEqual(raw["max_position_usd"], 6.0)
-        self.assertEqual(raw["max_event_exposure_usd"], 6.0)
-        self.assertEqual(raw["max_city_total_exposure_usd"], 12.0)
-        self.assertEqual(raw["horizons_days"], [0, 1, 2])
+        self.assertEqual(raw["sizing_mode"], "percent")
+        self.assertAlmostEqual(raw["min_position_pct"], 0.025)
+        self.assertAlmostEqual(raw["max_position_pct"], 0.03)
+        self.assertAlmostEqual(raw["max_event_exposure_pct"], 0.03)
+        self.assertAlmostEqual(raw["max_city_total_exposure_pct"], 0.06)
+        self.assertAlmostEqual(raw["max_total_exposure_pct"], 0.60)
+        self.assertAlmostEqual(raw["min_cash_reserve_pct"], 0.40)
+        self.assertEqual(raw["min_order_usd"], 5.0)
+        self.assertIsNone(raw["hard_max_order_usd"])
+        self.assertEqual(raw["horizons_days"], [1, 2])
+        self.assertAlmostEqual(raw["sigma_floor_0d_c"], 0.8)
+        self.assertAlmostEqual(raw["sigma_floor_0d_f"], 1.4)
+        self.assertAlmostEqual(raw["nowcast_far_weight"], 0.15)
+        self.assertEqual(raw["nowcast_min_local_hour"], 11)
+        self.assertAlmostEqual(raw["max_net_edge_0d_metar"], 0.25)
+        self.assertAlmostEqual(raw["min_no_vwap_price"], 0.50)
+        self.assertAlmostEqual(raw["max_no_vwap_price"], 0.70)
+        self.assertEqual(raw["max_positions_per_region_day"], 1)
+        self.assertEqual(raw["forecast_cache_ttl_seconds"], 10800)
+        self.assertAlmostEqual(raw["mtm_drawdown_stop_pct"], 0.18)
         self.assertEqual(raw["min_vwap_price"], 0.25)
         self.assertEqual(raw["max_vwap_price"], 0.82)
         self.assertEqual(raw["kill_switch"]["max_daily_loss_pct"], 0.15)
         self.assertEqual(raw["kill_switch"]["max_drawdown_pct"], 0.20)
 
-        # Verify live_poly_copy config guardrails ($200 bank, max 2d horizon, max price 0.82, daily loss 15%)
+        # Verify live_poly_copy config guardrails ($200 bank, 3% auto-compounding, no USD ceiling, 5 active whales)
         copy_cfg_path = REPO_ROOT / "live" / "config.copy.live.json"
         copy_raw = json.loads(copy_cfg_path.read_text(encoding="utf-8"))
         self.assertEqual(copy_raw["execution_mode"], "LIVE_DRY_RUN")
         self.assertEqual(copy_raw["initial_balance_usd"], 200.0)
-        self.assertEqual(copy_raw["trade_size_usd"], 5.0)
+        self.assertEqual(copy_raw["sizing_mode"], "percent")
+        self.assertAlmostEqual(copy_raw["trade_size_pct"], 0.03)
+        self.assertAlmostEqual(copy_raw["max_usd_per_market_pct"], 0.03)
+        self.assertEqual(copy_raw["max_buys_per_market"], 1)
+        self.assertEqual(copy_raw["max_open_positions_per_whale"], 4)
+        self.assertEqual(copy_raw["min_order_usd"], 5.0)
+        self.assertIsNone(copy_raw["hard_max_order_usd"])
+        self.assertAlmostEqual(copy_raw["max_total_open_pct"], 0.60)
+        self.assertAlmostEqual(copy_raw["min_cash_reserve_pct"], 0.40)
         self.assertEqual(copy_raw["max_days_to_resolution"], 2)
         self.assertEqual(copy_raw["max_whale_price"], 0.82)
         self.assertEqual(copy_raw["daily_loss_limit_pct"], 15.0)
         self.assertEqual(copy_raw["max_drawdown_pct"], 20.0)
+        active_labels = {
+            w["label"].split(" · ")[0]
+            for w in copy_raw["tracked_wallets"]
+            if w.get("is_active")
+        }
+        self.assertEqual(active_labels, {"Richidd", "LuckyLoo", "Limousin", "cornboy", "CORGII"})
+        gets = next(w for w in copy_raw["tracked_wallets"] if "GetsOnBase" in w["label"])
+        self.assertFalse(gets["is_active"])
 
-        # Worst-case upper bound price 0.82 with $5-$6 stake MUST still satisfy Polymarket CLOB >= 5 shares
+        # Worst-case upper bound price 0.82 with $5-$6 stake at $200 MUST still satisfy Polymarket CLOB >= 5 shares
         cfg = WeatherBotConfig(
             initial_balance_usd=raw["initial_balance_usd"],
             kelly_fraction=raw["kelly_fraction"],
-            min_position_usd=raw["min_position_usd"],
-            max_position_usd=raw["max_position_usd"],
-            max_event_exposure_usd=raw["max_event_exposure_usd"],
-            max_city_total_exposure_usd=raw["max_city_total_exposure_usd"],
-            max_total_exposure_usd=raw["max_total_exposure_usd"],
-            min_cash_reserve_usd=raw["min_cash_reserve_usd"],
+            sizing_mode=raw["sizing_mode"],
+            min_position_pct=raw["min_position_pct"],
+            max_position_pct=raw["max_position_pct"],
+            max_event_exposure_pct=raw["max_event_exposure_pct"],
+            max_city_total_exposure_pct=raw["max_city_total_exposure_pct"],
+            max_total_exposure_pct=raw["max_total_exposure_pct"],
+            min_cash_reserve_pct=raw["min_cash_reserve_pct"],
+            min_order_usd=raw["min_order_usd"],
+            hard_max_order_usd=raw["hard_max_order_usd"],
             min_vwap_price=raw["min_vwap_price"],
             max_vwap_price=raw["max_vwap_price"],
             taker_fee_rate=raw["taker_fee_rate"],
@@ -535,6 +569,92 @@ class TestWeatherCityTotalExposureCap(unittest.TestCase):
 
         city_map = asyncio.run(_run())
         self.assertAlmostEqual(city_map.get("london", 0.0), 12.0)
+
+
+class TestClobPercentGuardrails(unittest.TestCase):
+    def test_clob_executor_scales_with_percent_guardrail_without_usd_cap(self) -> None:
+        import sqlite3
+        from shared.clob_executor import load_wallet_guardrails
+
+        async def _ok_geo(_px: str | None) -> dict[str, Any]:
+            return {"blocked": False, "ip": "31.58.78.4", "country": "LV", "region": "RIX"}
+
+        # Verify load_wallet_guardrails reads % columns from users.db
+        with tempfile.TemporaryDirectory() as td:
+            db_p = Path(td) / "users.db"
+            conn = sqlite3.connect(str(db_p))
+            conn.execute(
+                """
+                CREATE TABLE wallet_configs (
+                    user_id INTEGER PRIMARY KEY,
+                    max_trade_pct REAL NOT NULL,
+                    daily_stop_loss_pct REAL NOT NULL,
+                    max_utilization_pct REAL NOT NULL
+                )
+                """
+            )
+            conn.execute("INSERT INTO wallet_configs VALUES (1, 3.0, 15.0, 60.0)")
+            conn.commit()
+            conn.close()
+
+            g = load_wallet_guardrails(vault_db_path=db_p)
+            self.assertEqual(g.source, "vault_db")
+            self.assertAlmostEqual(g.max_trade_pct, 3.0)
+            self.assertAlmostEqual(g.daily_stop_loss_pct, 15.0)
+            self.assertAlmostEqual(g.max_utilization_pct, 60.0)
+
+        ex = ClobExecutor(
+            ClobExecutorConfig(
+                execution_mode="LIVE_DRY_RUN",
+                proxy_url="http://user:pass@31.58.78.4:31280",
+                min_shares=5.0,
+                min_order_usd=5.0,
+                max_order_usd=None,
+                max_order_pct=3.0,
+                min_order_max_equity_pct=0.05,
+            ),
+            geoblock_fetcher=_ok_geo,
+        )
+
+        # $6 at $200, $12 at $400, $30 at $1000, $60 at $2000, $150 at $5000 all ALLOWED
+        for eq, stake in [(200.0, 6.0), (400.0, 12.0), (1000.0, 30.0), (2000.0, 60.0), (5000.0, 150.0)]:
+            res = asyncio.run(
+                ex.place_order(
+                    token_id="tok_scale",
+                    side="BUY",
+                    price=0.50,
+                    size_usd=stake,
+                    effective_equity_usd=eq,
+                )
+            )
+            self.assertTrue(res.ok, f"eq={eq} stake={stake} failed: {res.reason} {res.error}")
+            self.assertTrue(res.dry_run)
+
+        # Exceeding 3% at $200 ($8 > $6) rejected by % guardrail
+        over = asyncio.run(
+            ex.place_order(
+                token_id="tok_over",
+                side="BUY",
+                price=0.50,
+                size_usd=8.0,
+                effective_equity_usd=200.0,
+            )
+        )
+        self.assertFalse(over.ok)
+        self.assertEqual(over.reason, "SKIP_MAX_ORDER_PCT_GUARD")
+
+        # min_order_usd ($5) > 5% of $80 ($4) -> rejected by equity floor guard
+        low_eq = asyncio.run(
+            ex.place_order(
+                token_id="tok_low_eq",
+                side="BUY",
+                price=0.50,
+                size_usd=5.0,
+                effective_equity_usd=80.0,
+            )
+        )
+        self.assertFalse(low_eq.ok)
+        self.assertEqual(low_eq.reason, "SKIP_MIN_ORDER_EQUITY_GUARD")
 
 
 if __name__ == "__main__":

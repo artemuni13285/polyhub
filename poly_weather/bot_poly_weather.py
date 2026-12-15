@@ -28,10 +28,11 @@ from src.probability import (
     ProbabilityValidationError,
     compute_bucket_probabilities_from_weighted,
     extract_calibrated_daily_maxes,
+    is_mean_inside_bucket,
     round_half_up,
 )
-from src.sizing import TradeEvaluation, evaluate_side_entry
-from src.stations import StationRegistry
+from src.sizing import TradeEvaluation, compute_effective_equity, evaluate_side_entry
+from src.stations import StationRegistry, get_synoptic_region
 from src.telegram_bot import (
     TelegramWeatherBot,
     esc,
@@ -51,12 +52,22 @@ for _cand in (_HERE, _HERE.parent):
     if (_cand / "shared").is_dir() and str(_cand) not in sys.path:
         sys.path.insert(0, str(_cand))
 
-from shared.clob_executor import (  # noqa: E402
-    ClobExecutor,
-    ClobExecutorConfig,
-    load_live_credentials,
-    mask_proxy_url,
-)
+try:
+    from shared.clob_executor import (  # noqa: E402
+        ClobExecutor,
+        ClobExecutorConfig,
+        load_live_credentials,
+        load_wallet_guardrails,
+        mask_proxy_url,
+    )
+except ImportError:
+    ClobExecutor = None  # type: ignore[assignment,misc]
+    ClobExecutorConfig = None  # type: ignore[assignment,misc]
+    load_live_credentials = None  # type: ignore[assignment]
+    load_wallet_guardrails = None  # type: ignore[assignment]
+
+    def mask_proxy_url(raw: str | None) -> str:
+        return "***" if raw else ""
 
 logger = logging.getLogger("poly_weather")
 
@@ -89,18 +100,29 @@ class PolyWeatherBot:
         if executor is not None:
             self.executor: ClobExecutor | None = executor
         elif cfg.execution_mode in ("LIVE_DRY_RUN", "MICRO_LIVE"):
+            if ClobExecutor is None or ClobExecutorConfig is None or load_live_credentials is None:
+                raise RuntimeError("shared.clob_executor is required for LIVE_DRY_RUN / MICRO_LIVE")
             creds = load_live_credentials()
+            guardrails = load_wallet_guardrails() if load_wallet_guardrails is not None else None
             eff_proxy = cfg.proxy_url or creds.proxy_url
             if eff_proxy and not cfg.proxy_url:
                 cfg.proxy_url = eff_proxy
-            hard_cap = cfg.max_order_usd if cfg.max_order_usd > 0 else max(cfg.max_position_usd * 1.25, 10.0)
+            if cfg.sizing_mode == "percent":
+                hard_cap = cfg.hard_max_order_usd
+                max_order_pct = guardrails.max_trade_pct if guardrails is not None else (cfg.max_position_pct * 100.0)
+            else:
+                hard_cap = cfg.hard_max_order_usd if cfg.hard_max_order_usd is not None else cfg.max_order_usd
+                max_order_pct = None
             self.executor = ClobExecutor(
                 ClobExecutorConfig(
                     execution_mode=cfg.execution_mode,
                     proxy_url=eff_proxy,
                     require_proxy=True,
                     min_shares=max(5.0, cfg.min_order_shares),
+                    min_order_usd=max(1.0, cfg.min_order_usd),
                     max_order_usd=hard_cap,
+                    max_order_pct=max_order_pct,
+                    min_order_max_equity_pct=cfg.min_order_max_equity_pct,
                     fee_rate_bps=int(round(cfg.taker_fee_rate * 10_000)),
                     max_consecutive_errors=cfg.kill_switch.max_consecutive_api_errors,
                 ),
@@ -118,17 +140,48 @@ class PolyWeatherBot:
             timeout=cfg.http_timeout_seconds,
             forecast_cache_ttl_seconds=cfg.forecast_cache_ttl_seconds,
             open_meteo_concurrency=cfg.open_meteo_concurrency,
+            cache_dir=cfg.forecast_cache_dir or None,
         )
         self.tg = TelegramWeatherBot(cfg.telegram_bot_token, cfg.telegram_chat_id)
 
         self._trade_lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
-        self._consecutive_api_errors: int = 0
+        self._consecutive_weather_api_errors: int = 0
+        self._consecutive_poly_api_errors: int = 0
         self._last_scan_utc: datetime | None = None
         self._last_events_count: int = 0
         self._last_cities_count: int = 0
         self._last_buckets_count: int = 0
         self._geoblock: dict[str, Any] = {"blocked": True, "ip": "unknown", "country": "unknown", "region": ""}
+
+    @property
+    def _consecutive_api_errors(self) -> int:
+        return max(self._consecutive_weather_api_errors, self._consecutive_poly_api_errors)
+
+    @_consecutive_api_errors.setter
+    def _consecutive_api_errors(self, value: int) -> None:
+        val = max(0, int(value))
+        self._consecutive_weather_api_errors = val
+        self._consecutive_poly_api_errors = val
+
+    def _position_region(self, pos: dict[str, Any]) -> str:
+        icao = str(pos.get("station_icao") or "")
+        city = str(pos.get("city") or "")
+        st = self.stations.get_by_icao(icao) if icao else None
+        if st is None and city:
+            st = self.stations.get_by_city(city)
+        if st is not None:
+            return st.synoptic_region
+        return get_synoptic_region(city, icao)
+
+    def _build_region_day_counts(self, open_positions: list[dict[str, Any]]) -> Counter[tuple[str, str]]:
+        counts: Counter[tuple[str, str]] = Counter()
+        for p in open_positions:
+            reg = self._position_region(p)
+            tdate = str(p.get("target_date") or "")
+            if reg and tdate:
+                counts[(reg, tdate)] += 1
+        return counts
 
     @property
     def _execution_status_label(self) -> str:
@@ -230,6 +283,11 @@ class PolyWeatherBot:
 
         realized_equity_usd = cash_usd + positions_cost
         mtm_mid_equity_usd = cash_usd + positions_mid_value
+        effective_equity_usd = compute_effective_equity(
+            cash_usd,
+            positions_cost,
+            positions_mid_value if fetch_mtm_mid else None,
+        )
         unrealized_mid_pnl_usd = positions_mid_value - positions_cost
         unrealized_mid_pnl_pct = (unrealized_mid_pnl_usd / positions_cost * 100.0) if positions_cost > 0 else 0.0
 
@@ -244,7 +302,14 @@ class PolyWeatherBot:
         daily_realized_pnl_pct = (daily_realized_pnl_usd / daily_start * 100.0) if daily_start > 0 else 0.0
         total_realized_pnl_usd = realized_equity_usd - initial_bal
         total_realized_pnl_pct = (total_realized_pnl_usd / initial_bal * 100.0) if initial_bal > 0 else 0.0
-        realized_drawdown_pct = ((peak_equity - realized_equity_usd) / peak_equity * 100.0) if peak_equity > 0 else 0.0
+        realized_drawdown_pct = max(
+            0.0,
+            ((peak_equity - realized_equity_usd) / peak_equity * 100.0) if peak_equity > 0 else 0.0,
+        )
+        mtm_drawdown_pct = max(
+            0.0,
+            ((peak_equity - mtm_mid_equity_usd) / peak_equity * 100.0) if peak_equity > 0 else 0.0,
+        )
 
         return {
             "state": state,
@@ -255,6 +320,7 @@ class PolyWeatherBot:
             "positions_mid_value": positions_mid_value,
             "realized_equity_usd": realized_equity_usd,
             "mtm_mid_equity_usd": mtm_mid_equity_usd,
+            "effective_equity_usd": effective_equity_usd,
             "unrealized_mid_pnl_usd": unrealized_mid_pnl_usd,
             "unrealized_mid_pnl_pct": unrealized_mid_pnl_pct,
             "peak_equity_usd": peak_equity,
@@ -264,6 +330,7 @@ class PolyWeatherBot:
             "total_realized_pnl_usd": total_realized_pnl_usd,
             "total_realized_pnl_pct": total_realized_pnl_pct,
             "realized_drawdown_pct": realized_drawdown_pct,
+            "mtm_drawdown_pct": mtm_drawdown_pct,
         }
 
     # ------------------------------------------------------------------
@@ -280,6 +347,7 @@ class PolyWeatherBot:
         open_condition_ids: set[str],
         open_event_slugs: set[str],
         city_exposure_map: dict[str, float] | None = None,
+        open_region_day_counts: dict[tuple[str, str], int] | None = None,
         force_forecast_refresh: bool = False,
         save_calibration_cache: bool = True,
     ) -> tuple[list[TemperatureEvent], list[CandidateOpportunity], dict[str, Any]]:
@@ -402,6 +470,7 @@ class PolyWeatherBot:
                 nowcast_near_weight=self.cfg.nowcast_near_weight,
                 nowcast_far_weight=self.cfg.nowcast_far_weight,
                 nowcast_near_hours=self.cfg.nowcast_near_hours,
+                nowcast_min_local_hour=self.cfg.nowcast_min_local_hour,
             )
             if not weighted_maxes:
                 logger.warning("Нет ансамблевых данных для %s %s", ev.city, ev.target_date)
@@ -410,6 +479,10 @@ class PolyWeatherBot:
                 nowcast_events += 1
 
             try:
+                sigma_tight_floor = self.cfg.sigma_tight_floor_for_horizon(
+                    horizon_days=ev.horizon_days,
+                    unit=ev.station.unit,
+                )
                 dist = compute_bucket_probabilities_from_weighted(
                     buckets=[bm.bucket for bm in ev.markets],
                     weighted_members=weighted_maxes,
@@ -421,6 +494,8 @@ class PolyWeatherBot:
                     nowcast_delta=nowcast_delta,
                     observed_max_today=observed_max_unit,
                     remaining_ensemble_mean=rem_mean,
+                    station_rmse=bias_stats.rmse,
+                    sigma_tight_floor=sigma_tight_floor,
                 )
             except ProbabilityValidationError as exc:
                 logger.warning("Ошибка валидации вероятностей %s %s: %s", ev.city, ev.target_date, exc)
@@ -429,11 +504,21 @@ class PolyWeatherBot:
             max_prob_sum_err = max(max_prob_sum_err, abs(sum(dist.bucket_probs.values()) - 1.0))
 
             # Event-level entry guards
+            region_day_counts = open_region_day_counts or {}
+            region_day_key = (ev.station.synoptic_region, ev.target_date.isoformat())
             event_block_reason: str | None = None
             if ev.hours_to_day_end < self.cfg.min_hours_to_day_end:
                 event_block_reason = f"less_than_{self.cfg.min_hours_to_day_end:.1f}h_remaining ({ev.hours_to_day_end:.2f}h)"
             elif ev.event_slug in open_event_slugs and self.cfg.max_positions_per_event <= 1:
                 event_block_reason = "event_position_limit_1"
+            elif (
+                self.cfg.max_positions_per_region_day > 0
+                and region_day_counts.get(region_day_key, 0) >= self.cfg.max_positions_per_region_day
+            ):
+                event_block_reason = (
+                    f"region_day_cap ({ev.station.synoptic_region} {ev.target_date.isoformat()} "
+                    f">= {self.cfg.max_positions_per_region_day})"
+                )
             elif ev.horizon_days == 0 and observed_max_unit is not None:
                 max_yes_p = max((bm.gamma_yes_price or 0.0) for bm in ev.markets)
                 if max_yes_p > self.cfg.metar_decided_price_threshold and (
@@ -449,7 +534,7 @@ class PolyWeatherBot:
 
             for bm in ev.markets:
                 p_yes = dist.bucket_probs[bm.bucket.label]
-                p_no = 1.0 - p_yes
+                p_no = dist.bucket_probs_no.get(bm.bucket.label, max(0.0, 1.0 - p_yes))
 
                 for side, token_id, p_side, gamma_p in (
                     ("YES", bm.yes_token_id, p_yes, bm.gamma_yes_price),
@@ -469,6 +554,10 @@ class PolyWeatherBot:
                             block_reason = "duplicate_open_token"
                         elif bm.condition_id in open_condition_ids:
                             block_reason = "already_open_on_bucket"
+                        elif side == "NO" and is_mean_inside_bucket(dist.ensemble_mean, bm.bucket):
+                            block_reason = (
+                                f"no_against_model_center (ens_mean={dist.ensemble_mean:.2f} inside {bm.bucket.label})"
+                            )
                         elif (
                             side == "YES"
                             and obs_int is not None
@@ -511,6 +600,7 @@ class PolyWeatherBot:
                 horizon_days=ev.horizon_days,
                 has_fresh_metar=has_fresh_metar,
                 current_city_exposure_usd=c_exp,
+                side=side,
             )
             if block_reason is not None and evaluation.eligible:
                 evaluation = TradeEvaluation(
@@ -570,20 +660,21 @@ class PolyWeatherBot:
     async def run_scan_and_trade_once(self) -> None:
         try:
             async with self._trade_lock:
-                snap = await self.compute_portfolio_snapshot(fetch_mtm_mid=False)
+                snap = await self.compute_portfolio_snapshot(fetch_mtm_mid=True)
                 state = snap["state"]
                 open_positions = [m[0] for m in snap["marked_positions"]]
                 open_token_ids = {str(p["token_id"]) for p in open_positions}
                 open_condition_ids = {str(p["condition_id"]) for p in open_positions}
                 open_event_slugs = {str(p["event_slug"]) for p in open_positions}
+                open_region_day_counts = self._build_region_day_counts(open_positions)
                 total_exp, event_exp = await self.db.get_exposure_summary(self.cfg.bot_id)
                 city_exp = await self.db.get_city_exposure_summary(self.cfg.bot_id)
                 is_active = bool(state["is_active"])
                 cash_usd = float(snap["cash_usd"])
-                realized_equity_usd = float(snap["realized_equity_usd"])
+                effective_equity_usd = float(snap["effective_equity_usd"])
 
             events, opportunities, meta = await self.scan_opportunities(
-                current_equity_usd=realized_equity_usd,
+                current_equity_usd=effective_equity_usd,
                 cash_usd=cash_usd,
                 total_exposure_usd=total_exp,
                 event_exposure_map=event_exp,
@@ -591,18 +682,21 @@ class PolyWeatherBot:
                 open_condition_ids=open_condition_ids,
                 open_event_slugs=open_event_slugs,
                 city_exposure_map=city_exp,
+                open_region_day_counts=dict(open_region_day_counts),
                 force_forecast_refresh=False,
                 save_calibration_cache=True,
             )
 
-            self._consecutive_api_errors = 0
+            self._consecutive_poly_api_errors = 0
+            if meta["forecasts_ok"] > 0 or len(events) == 0:
+                self._consecutive_weather_api_errors = 0
             self._last_scan_utc = datetime.now(timezone.utc)
             await self.db.set_meta(self.cfg.bot_id, "last_scan_at", self._last_scan_utc.isoformat(timespec="seconds"))
 
             action_counts = Counter(c.evaluation.action for c in opportunities)
             logger.info(
                 "Скан завершён: событий=%d, городов=%d, калибр=%d/%d, highres=%d, nowcast=%d, "
-                "стаканов=%d, max_sum_err=%.2e | сигналы: %s",
+                "стаканов=%d, eff_eq=$%.2f, max_sum_err=%.2e | сигналы: %s",
                 len(events),
                 self._last_cities_count,
                 meta["calibrated_stations"],
@@ -610,6 +704,7 @@ class PolyWeatherBot:
                 meta["highres_stations"],
                 meta["nowcast_events"],
                 meta["books_fetched"],
+                effective_equity_usd,
                 meta["max_prob_sum_err"],
                 dict(action_counts),
             )
@@ -623,18 +718,33 @@ class PolyWeatherBot:
             skipped_logged = 0
 
             async with self._trade_lock:
-                snap = await self.compute_portfolio_snapshot(fetch_mtm_mid=False)
+                snap = await self.compute_portfolio_snapshot(fetch_mtm_mid=True)
                 state = snap["state"]
                 if not state["is_active"]:
                     return
                 cash_usd = float(snap["cash_usd"])
-                realized_equity_usd = float(snap["realized_equity_usd"])
+                effective_equity_usd = float(snap["effective_equity_usd"])
+                mtm_drawdown_pct = float(snap["mtm_drawdown_pct"])
+                mtm_stop_limit_pct = float(self.cfg.mtm_drawdown_stop_pct) * 100.0
+                if mtm_stop_limit_pct > 0.0 and mtm_drawdown_pct >= mtm_stop_limit_pct - 1e-9:
+                    logger.warning(
+                        "SOFT MTM STOP: плавающая просадка %.2f%% >= %.1f%% "
+                        "(mtm=$%.2f, peak=$%.2f, eff_eq=$%.2f) — новые входы временно заблокированы",
+                        mtm_drawdown_pct,
+                        mtm_stop_limit_pct,
+                        snap["mtm_mid_equity_usd"],
+                        snap["peak_equity_usd"],
+                        effective_equity_usd,
+                    )
+                    return
+
                 total_exp, event_exp = await self.db.get_exposure_summary(self.cfg.bot_id)
                 city_exp = await self.db.get_city_exposure_summary(self.cfg.bot_id)
-                open_positions = await self.db.get_open_positions(self.cfg.bot_id)
+                open_positions = [m[0] for m in snap["marked_positions"]]
                 open_token_ids = {str(p["token_id"]) for p in open_positions}
                 open_condition_ids = {str(p["condition_id"]) for p in open_positions}
                 open_event_slugs = {str(p["event_slug"]) for p in open_positions}
+                open_region_day_counts = self._build_region_day_counts(open_positions)
 
                 for cand in opportunities:
                     ev = cand.event
@@ -698,12 +808,44 @@ class PolyWeatherBot:
                             skipped_logged += 1
                         continue
 
-                    # Strict 1 open position per event (city + date) & no duplicate token/condition
+                    # Strict 1 open position per event (city + date), 1 per synoptic region-day, & no duplicate token/condition
                     if (
                         cand.token_id in open_token_ids
                         or bm.condition_id in open_condition_ids
                         or (self.cfg.max_positions_per_event <= 1 and ev.event_slug in open_event_slugs)
                     ):
+                        continue
+
+                    if cand.side == "NO" and is_mean_inside_bucket(dist.ensemble_mean, bm.bucket):
+                        continue
+
+                    region_day_key = (ev.station.synoptic_region, ev.target_date.isoformat())
+                    if (
+                        self.cfg.max_positions_per_region_day > 0
+                        and open_region_day_counts[region_day_key] >= self.cfg.max_positions_per_region_day
+                    ):
+                        if skipped_logged < 35:
+                            await self.db.log_skip(
+                                bot_id=self.cfg.bot_id,
+                                action="SKIP_FILTER",
+                                city=ev.city,
+                                target_date=ev.target_date.isoformat(),
+                                horizon_days=ev.horizon_days,
+                                bucket_label=bm.bucket.label,
+                                side=cand.side,
+                                token_id=cand.token_id,
+                                model_prob=eval_res.p_side,
+                                market_vwap=eval_res.vwap,
+                                net_edge=eval_res.net_edge,
+                                ensemble_mean=dist.ensemble_mean,
+                                ensemble_std=dist.sigma_eff,
+                                size_usd=eval_res.size_usd,
+                                note=(
+                                    f"region_day_cap ({ev.station.synoptic_region} "
+                                    f"{ev.target_date.isoformat()} >= {self.cfg.max_positions_per_region_day})"
+                                ),
+                            )
+                            skipped_logged += 1
                         continue
 
                     cur_ev_exp = event_exp.get(ev.event_slug, 0.0)
@@ -713,7 +855,7 @@ class PolyWeatherBot:
                     final_eval = evaluate_side_entry(
                         book=fresh_book,
                         p_side=eval_res.p_side,
-                        current_equity_usd=realized_equity_usd,
+                        current_equity_usd=effective_equity_usd,
                         cash_usd=cash_usd,
                         current_event_exposure_usd=cur_ev_exp,
                         current_total_exposure_usd=total_exp,
@@ -721,6 +863,7 @@ class PolyWeatherBot:
                         horizon_days=ev.horizon_days,
                         has_fresh_metar=cand.has_fresh_metar,
                         current_city_exposure_usd=cur_city_exp,
+                        side=cand.side,
                     )
                     if (
                         not final_eval.eligible
@@ -749,9 +892,14 @@ class PolyWeatherBot:
                             skipped_logged += 1
                         continue
 
+                    stake_pct = (final_eval.size_usd / effective_equity_usd * 100.0) if effective_equity_usd > 0 else 0.0
                     note_parts = [
+                        f"eff_eq=${effective_equity_usd:.2f}",
+                        f"size_pct={stake_pct:.2f}%",
+                        f"reg={ev.station.synoptic_region}",
                         f"bias={dist.station_bias_applied:+.2f}",
                         f"sig_eff={dist.sigma_eff:.2f}",
+                        f"sig_no={dist.sigma_for_no:.2f}",
                         f"spr={final_eval.spread:.3f}" if final_eval.spread is not None else "spr=-",
                         f"d2c=${final_eval.depth_within_2c_usd:.0f}",
                     ]
@@ -769,6 +917,9 @@ class PolyWeatherBot:
                     exec_fee_usd = final_eval.fee_usd
 
                     if self.executor is not None:
+                        if self.cfg.sizing_mode == "percent" and load_wallet_guardrails is not None:
+                            refreshed = load_wallet_guardrails()
+                            self.executor.cfg.max_order_pct = refreshed.max_trade_pct
                         order_res = await self.executor.place_order(
                             token_id=cand.token_id,
                             side="BUY",
@@ -776,6 +927,7 @@ class PolyWeatherBot:
                             size_usd=final_eval.size_usd,
                             order_type=self.cfg.live_order_type,
                             market_label=f"{ev.city} {ev.target_date} {bm.bucket.label} {cand.side}",
+                            effective_equity_usd=effective_equity_usd,
                         )
                         if order_res.kill_switch_triggered:
                             await self.db.set_bot_active(
@@ -848,22 +1000,25 @@ class PolyWeatherBot:
                     open_token_ids.add(cand.token_id)
                     open_condition_ids.add(bm.condition_id)
                     open_event_slugs.add(ev.event_slug)
+                    open_region_day_counts[region_day_key] += 1
                     bought_count += 1
                     bought_sides[cand.side] += 1
 
+                    exec_stake_pct = (exec_cost_usd / effective_equity_usd * 100.0) if effective_equity_usd > 0 else 0.0
                     logger.info(
-                        "BUY #%d | %s (%s) %s (+%dd) | %s %s | model=%.1f%% vwap=%.4f eff=%.4f spr=%.3f edge=+%.2f%% | "
-                        "ens=%.1f±%.1f°%s (bias=%+.1f%s) | size=$%.2f (d2c=$%.0f) shares=%.2f cash=$%.2f",
+                        "BUY #%d | %s (%s/%s) %s (+%dd) | %s %s | model=%.1f%% vwap=%.4f eff=%.4f spr=%.3f edge=+%.2f%% | "
+                        "ens=%.1f±%.1f°%s (bias=%+.1f%s) | eff_eq=$%.2f size=$%.2f (%.2f%%, d2c=$%.0f) shares=%.2f cash=$%.2f",
                         pos_id,
                         ev.city,
                         ev.station.icao,
+                        ev.station.synoptic_region,
                         ev.target_date,
                         ev.horizon_days,
                         bm.bucket.label,
                         cand.side,
                         final_eval.p_side * 100.0,
-                        final_eval.vwap,
-                        final_eval.effective_price,
+                        exec_vwap,
+                        exec_eff_price,
                         final_eval.spread or 0.0,
                         final_eval.net_edge * 100.0,
                         dist.ensemble_mean,
@@ -871,9 +1026,11 @@ class PolyWeatherBot:
                         ev.station.unit,
                         dist.station_bias_applied,
                         f", nc={dist.nowcast_delta:+.1f}" if dist.nowcast_delta is not None else "",
-                        final_eval.size_usd,
+                        effective_equity_usd,
+                        exec_cost_usd,
+                        exec_stake_pct,
                         final_eval.depth_within_2c_usd,
-                        final_eval.shares,
+                        exec_shares,
                         cash_after,
                     )
 
@@ -910,11 +1067,13 @@ class PolyWeatherBot:
                 cash_usd,
             )
 
-        except (PolymarketAPIError, WeatherAPIError) as exc:
-            await self._record_api_error(f"scan_error: {exc}")
+        except WeatherAPIError as exc:
+            await self._record_api_error(f"scan_weather_error: {exc}", source="weather")
+        except PolymarketAPIError as exc:
+            await self._record_api_error(f"scan_poly_error: {exc}", source="polymarket")
         except Exception as exc:
             logger.exception("Непредвиденная ошибка цикла сканирования: %s", exc)
-            await self._record_api_error(f"scan_unexpected: {exc}")
+            await self._record_api_error(f"scan_unexpected: {exc}", source="polymarket")
 
     # ------------------------------------------------------------------
     # Expiration / Resolution Checker (every 15 minutes)
@@ -986,9 +1145,9 @@ class PolyWeatherBot:
                         cash_after=cash_after,
                     )
 
-            self._consecutive_api_errors = 0
+            self._consecutive_poly_api_errors = 0
         except PolymarketAPIError as exc:
-            await self._record_api_error(f"resolve_error: {exc}")
+            await self._record_api_error(f"resolve_error: {exc}", source="polymarket")
         except Exception as exc:
             logger.exception("Непредвиденная ошибка проверки экспирации: %s", exc)
         return resolved_count
@@ -996,15 +1155,23 @@ class PolyWeatherBot:
     # ------------------------------------------------------------------
     # Realized Kill-Switch & Daily Summary (every 1 minute)
     # ------------------------------------------------------------------
-    async def _record_api_error(self, detail: str) -> None:
-        self._consecutive_api_errors += 1
+    async def _record_api_error(self, detail: str, *, source: str = "polymarket") -> None:
+        if source == "weather":
+            self._consecutive_weather_api_errors += 1
+            count = self._consecutive_weather_api_errors
+            label = "Open-Meteo"
+        else:
+            self._consecutive_poly_api_errors += 1
+            count = self._consecutive_poly_api_errors
+            label = "Polymarket"
         logger.error(
-            "Критическая ошибка API (%d/%d): %s",
-            self._consecutive_api_errors,
+            "Критическая ошибка API [%s] (%d/%d): %s",
+            label,
+            count,
             self.cfg.kill_switch.max_consecutive_api_errors,
             detail,
         )
-        if self._consecutive_api_errors >= self.cfg.kill_switch.max_consecutive_api_errors:
+        if count >= self.cfg.kill_switch.max_consecutive_api_errors:
             await self.run_kill_switch_check_once()
 
     async def run_kill_switch_check_once(self) -> None:
@@ -1043,8 +1210,14 @@ class PolyWeatherBot:
                         f"realized_max_drawdown (-{snap['realized_drawdown_pct']:.2f}% >= {dd_limit:.1f}% "
                         f"from peak ${snap['peak_equity_usd']:,.2f})"
                     )
-                elif self._consecutive_api_errors >= self.cfg.kill_switch.max_consecutive_api_errors:
-                    ks_reason = f"api_errors ({self._consecutive_api_errors} consecutive failures)"
+                elif self._consecutive_weather_api_errors >= self.cfg.kill_switch.max_consecutive_api_errors:
+                    ks_reason = (
+                        f"weather_api_errors ({self._consecutive_weather_api_errors} consecutive Open-Meteo failures)"
+                    )
+                elif self._consecutive_poly_api_errors >= self.cfg.kill_switch.max_consecutive_api_errors:
+                    ks_reason = (
+                        f"polymarket_api_errors ({self._consecutive_poly_api_errors} consecutive Polymarket failures)"
+                    )
 
                 if ks_reason is not None:
                     await self.db.set_bot_active(self.cfg.bot_id, False, ks_reason)
@@ -1138,7 +1311,8 @@ class PolyWeatherBot:
             f"<b>Рынки (0d–2d):</b> {self._last_events_count} событий / {self._last_cities_count} городов\n"
             f"<b>Калибровка станций:</b> {cal_ok}/{cal_tot}\n"
             f"<b>Последний скан ({esc(self.cfg.timezone_name)}):</b> <code>{esc(last_scan_str)}</code>\n"
-            f"<b>Ошибки API подряд:</b> {self._consecutive_api_errors}/{self.cfg.kill_switch.max_consecutive_api_errors}\n"
+            f"<b>Ошибки API подряд:</b> weather={self._consecutive_weather_api_errors}, "
+            f"poly={self._consecutive_poly_api_errors} / {self.cfg.kill_switch.max_consecutive_api_errors}\n"
             f"<b>Geoblock:</b> {geo_badge} ({esc(self._geoblock.get('country'))})"
         )
 
@@ -1219,21 +1393,25 @@ class PolyWeatherBot:
         return "\n".join(lines)
 
     async def _cmd_scan(self, _args: str) -> str:
-        snap = await self.compute_portfolio_snapshot(fetch_mtm_mid=False)
+        snap = await self.compute_portfolio_snapshot(fetch_mtm_mid=True)
         total_exp, event_exp = await self.db.get_exposure_summary(self.cfg.bot_id)
+        city_exp = await self.db.get_city_exposure_summary(self.cfg.bot_id)
         open_positions = [m[0] for m in snap["marked_positions"]]
         open_tids = {str(p["token_id"]) for p in open_positions}
         open_cids = {str(p["condition_id"]) for p in open_positions}
         open_events = {str(p["event_slug"]) for p in open_positions}
+        open_region_day_counts = self._build_region_day_counts(open_positions)
 
         events, opportunities, meta = await self.scan_opportunities(
-            current_equity_usd=snap["realized_equity_usd"],
+            current_equity_usd=snap["effective_equity_usd"],
             cash_usd=snap["cash_usd"],
             total_exposure_usd=total_exp,
             event_exposure_map=event_exp,
             open_token_ids=open_tids,
             open_condition_ids=open_cids,
             open_event_slugs=open_events,
+            city_exposure_map=city_exp,
+            open_region_day_counts=dict(open_region_day_counts),
             force_forecast_refresh=False,
             save_calibration_cache=True,
         )

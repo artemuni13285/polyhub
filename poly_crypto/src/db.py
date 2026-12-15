@@ -439,6 +439,87 @@ class CryptoDB:
         await self.conn.commit()
         return payout_usd, pnl_usd, cash_after
 
+    async def close_position_take_profit(
+        self,
+        *,
+        bot_id: str,
+        position: dict[str, Any],
+        exit_vwap: float,
+        net_payout_usd: float,
+        fee_usd: float,
+        note: str = "",
+    ) -> tuple[float, float, float]:
+        """Close an OPEN position early via live CLOB bid Take-Profit and log TAKE_PROFIT.
+
+        Preserves strict double-entry accounting:
+          - positions.cost_usd stays untouched (matches BUY.size_usd)
+          - cash_usd += net_payout_usd
+          - pnl_usd = net_payout_usd - cost_usd
+        """
+        now = utc_now_iso()
+        shares = float(position["shares"])
+        cost_usd = float(position["cost_usd"])
+        payout_usd = max(0.0, float(net_payout_usd))
+        pnl_usd = payout_usd - cost_usd
+
+        state = await self.get_bot_state(bot_id)
+        if state is None:
+            raise RuntimeError(f"Bot state not initialized for {bot_id}")
+        cash_after = float(state["cash_usd"]) + payout_usd
+
+        cur = await self.conn.execute(
+            """
+            UPDATE positions
+               SET status = 'CLOSED',
+                   exit_price = ?,
+                   payout_usd = ?,
+                   pnl_usd = ?,
+                   closed_at = ?
+             WHERE id = ? AND status = 'OPEN'
+            """,
+            (float(exit_vwap), payout_usd, pnl_usd, now, int(position["id"])),
+        )
+        if cur.rowcount == 0:
+            raise ValueError(f"Position #{position['id']} is not OPEN")
+
+        await self.conn.execute(
+            "UPDATE bots_state SET cash_usd = ?, updated_at = ? WHERE bot_id = ?",
+            (cash_after, now, bot_id),
+        )
+        await self.conn.execute(
+            """
+            INSERT INTO trades_log (
+                bot_id, timestamp, action, condition_id, question, asset, market_type,
+                strike_label, end_date, side, token_id, spot_price, iv_used,
+                model_prob, market_vwap, net_edge, size_usd, shares, fee_usd, pnl_usd, note
+            ) VALUES (?, ?, 'TAKE_PROFIT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                bot_id,
+                now,
+                position["condition_id"],
+                position["question"],
+                position["asset"],
+                position["market_type"],
+                position["strike_label"],
+                position["end_date"],
+                position["side"],
+                position["token_id"],
+                float(position["spot_at_entry"]),
+                float(position["iv_at_entry"]),
+                float(position["model_prob"]),
+                float(exit_vwap),
+                float(position["edge_at_entry"]),
+                payout_usd,
+                shares,
+                float(fee_usd),
+                pnl_usd,
+                note,
+            ),
+        )
+        await self.conn.commit()
+        return payout_usd, pnl_usd, cash_after
+
     async def log_skip(
         self,
         *,
@@ -522,7 +603,7 @@ class CryptoDB:
             """
             SELECT
                 COALESCE(SUM(CASE WHEN action = 'BUY' THEN size_usd ELSE 0.0 END), 0.0) AS buy_sum,
-                COALESCE(SUM(CASE WHEN action = 'RESOLVE' THEN pnl_usd ELSE 0.0 END), 0.0) AS realized_pnl
+                COALESCE(SUM(CASE WHEN action IN ('RESOLVE', 'TAKE_PROFIT', 'SELL') THEN pnl_usd ELSE 0.0 END), 0.0) AS realized_pnl
               FROM trades_log
              WHERE bot_id = ?
             """,

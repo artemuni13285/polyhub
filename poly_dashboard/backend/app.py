@@ -65,8 +65,8 @@ class WalletProxyCheckRequest(BaseModel):
 
 
 class WalletLimitsRequest(BaseModel):
-    max_trade_usd: float | None = None
-    daily_stop_loss_usd: float | None = None
+    max_trade_pct: float | None = None
+    daily_stop_loss_pct: float | None = None
     max_utilization_pct: float | None = None
     allowed_strategies: list[str] | None = None
     trading_mode: str | None = None
@@ -495,8 +495,8 @@ def create_app(
         try:
             data = await wallet.update_limits_and_mode(
                 user["id"],
-                max_trade_usd=body.max_trade_usd,
-                daily_stop_loss_usd=body.daily_stop_loss_usd,
+                max_trade_pct=body.max_trade_pct,
+                daily_stop_loss_pct=body.daily_stop_loss_pct,
                 max_utilization_pct=body.max_utilization_pct,
                 allowed_strategies=body.allowed_strategies,
                 trading_mode=body.trading_mode,

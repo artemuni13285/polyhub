@@ -7,10 +7,13 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    environment:
+      - WEATHER_CACHE_DIR=/app/weather_cache
     volumes:
       - ./data:/app/data
       - ./config.json:/app/config.json:ro
       - ./stations.json:/app/stations.json:ro
+      - /root/shared_weather_cache:/app/weather_cache
     logging:
       driver: "json-file"
       options:

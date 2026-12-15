@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
+import os
+import random
 import re
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 import httpx
@@ -149,25 +154,88 @@ def summarize_metar_for_station(
 
 
 class WeatherAPIClient:
-    """Async client for Open-Meteo Ensemble, Regional High-Res, NWS, and AviationWeather METAR."""
+    """Async client for Open-Meteo Ensemble, Regional High-Res, NWS, and AviationWeather METAR.
+
+    Supports an atomic shared disk cache (`cache_dir`) so `sim_poly_weather` and `live_poly_weather`
+    share 3-hour Open-Meteo forecasts without duplicating quota consumption or hitting HTTP 429.
+    """
 
     def __init__(
         self,
         timeout: float = 25.0,
         max_retries: int = 3,
-        forecast_cache_ttl_seconds: int = 5400,
-        open_meteo_concurrency: int = 2,
+        forecast_cache_ttl_seconds: int = 10800,
+        open_meteo_concurrency: int = 1,
+        cache_dir: str | Path | None = None,
+        open_meteo_pacing_seconds: float = 0.35,
     ) -> None:
         self._timeout = timeout
         self._max_retries = max_retries
         self._cache_ttl = forecast_cache_ttl_seconds
+        self._stale_fallback_ttl = max(forecast_cache_ttl_seconds * 4, 43200)
         self._om_sem = asyncio.Semaphore(max(1, open_meteo_concurrency))
         self._nws_sem = asyncio.Semaphore(4)
+        self._om_pacing = max(0.0, float(open_meteo_pacing_seconds))
+        self._last_om_call_mono: float = 0.0
+        self._cache_dir: Path | None = Path(cache_dir) if cache_dir else None
+        if self._cache_dir is not None:
+            try:
+                self._cache_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                logger.warning("Не удалось создать директорию кэша %s: %s", self._cache_dir, exc)
+                self._cache_dir = None
         self._client: httpx.AsyncClient | None = None
         self._forecast_cache: dict[tuple[str, str, tuple[str, ...]], tuple[float, dict[str, Any]]] = {}
         self._highres_cache: dict[tuple[str, str, tuple[str, ...]], tuple[float, dict[str, dict[str, float]]]] = {}
         self._nws_url_cache: dict[str, str] = {}
         self._nws_forecast_cache: dict[str, tuple[float, dict[str, float]]] = {}
+
+    def _disk_cache_path(self, namespace: str, key_str: str) -> Path | None:
+        if self._cache_dir is None:
+            return None
+        digest = hashlib.sha256(f"{namespace}:{key_str}".encode("utf-8")).hexdigest()[:20]
+        safe_ns = re.sub(r"[^a-zA-Z0-9_-]", "_", namespace)
+        return self._cache_dir / f"{safe_ns}_{digest}.json"
+
+    def _read_disk_cache(self, namespace: str, key_str: str, *, max_age_sec: float) -> Any | None:
+        p = self._disk_cache_path(namespace, key_str)
+        if p is None or not p.exists():
+            return None
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            ts = float(raw.get("fetched_at_epoch", 0.0))
+            age = time.time() - ts
+            if 0.0 <= age < max_age_sec:
+                return raw.get("payload")
+        except Exception:
+            return None
+        return None
+
+    def _write_disk_cache(self, namespace: str, key_str: str, payload: Any) -> None:
+        p = self._disk_cache_path(namespace, key_str)
+        if p is None:
+            return
+        tmp = p.with_name(f"{p.name}.tmp.{os.getpid()}.{random.randint(10000, 99999)}")
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            data = json.dumps({"fetched_at_epoch": time.time(), "key": key_str, "payload": payload})
+            tmp.write_text(data, encoding="utf-8")
+            os.replace(tmp, p)
+        except OSError as exc:
+            logger.debug("Ошибка записи дискового кэша %s: %s", p, exc)
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    async def _pace_open_meteo(self) -> None:
+        if self._om_pacing <= 0.0:
+            return
+        now = time.monotonic()
+        wait = self._om_pacing - (now - self._last_om_call_mono)
+        if wait > 0.0:
+            await asyncio.sleep(wait)
+        self._last_om_call_mono = time.monotonic()
 
     async def __aenter__(self) -> WeatherAPIClient:
         await self.start()
@@ -212,10 +280,15 @@ class WeatherAPIClient:
                 if resp.status_code == 204 and allow_204:
                     return []
                 if resp.status_code == 429:
-                    retry_after = float(resp.headers.get("Retry-After", 5.0 * (attempt + 1)))
+                    base_backoff = 6.0 * (2 ** attempt)
+                    try:
+                        retry_after = float(resp.headers.get("Retry-After", base_backoff))
+                    except (TypeError, ValueError):
+                        retry_after = base_backoff
                     if attempt < self._max_retries:
-                        wait_sec = min(retry_after + 1.0, 65.0)
-                        logger.warning("HTTP 429 от %s — ждём %.1fs перед повтором", url, wait_sec)
+                        jitter = random.uniform(0.5, 2.5)
+                        wait_sec = min(max(retry_after, base_backoff) + jitter, 90.0)
+                        logger.warning("HTTP 429 от %s — ждём %.1fs перед повтором (%d/%d)", url, wait_sec, attempt + 1, self._max_retries)
                         await asyncio.sleep(wait_sec)
                         continue
                     raise WeatherAPIError(f"HTTP 429 rate-limited on {url}")
@@ -244,15 +317,22 @@ class WeatherAPIClient:
         forecast_days: int = 3,
         force_refresh: bool = False,
     ) -> dict[str, Any]:
-        """Fetch hourly temperature_2m ensemble members from Open-Meteo with TTL caching."""
+        """Fetch hourly temperature_2m ensemble members from Open-Meteo with memory + atomic shared disk TTL cache."""
         models_tuple = tuple(models)
         cache_key = (station.icao.upper(), station.unit.upper(), models_tuple)
+        disk_key = f"{station.icao.upper()}:{station.unit.upper()}:{','.join(models_tuple)}:d{forecast_days}"
         now_mono = time.monotonic()
 
         if not force_refresh and cache_key in self._forecast_cache:
             ts_cached, cached_payload = self._forecast_cache[cache_key]
             if now_mono - ts_cached < self._cache_ttl:
                 return cached_payload
+
+        if not force_refresh:
+            disk_hit = self._read_disk_cache("ensemble", disk_key, max_age_sec=self._cache_ttl)
+            if isinstance(disk_hit, dict) and "hourly" in disk_hit:
+                self._forecast_cache[cache_key] = (now_mono, disk_hit)
+                return disk_hit
 
         temp_unit = "fahrenheit" if station.unit.upper() == "F" else "celsius"
         params = {
@@ -265,13 +345,34 @@ class WeatherAPIClient:
             "forecast_days": forecast_days,
         }
 
-        async with self._om_sem:
-            payload = await self._get_json(OPEN_METEO_ENSEMBLE_URL, params=params)
+        try:
+            async with self._om_sem:
+                # Re-check shared disk cache after acquiring semaphore in case sibling process just populated it
+                if not force_refresh:
+                    disk_hit2 = self._read_disk_cache("ensemble", disk_key, max_age_sec=self._cache_ttl)
+                    if isinstance(disk_hit2, dict) and "hourly" in disk_hit2:
+                        self._forecast_cache[cache_key] = (time.monotonic(), disk_hit2)
+                        return disk_hit2
+                await self._pace_open_meteo()
+                payload = await self._get_json(OPEN_METEO_ENSEMBLE_URL, params=params)
+        except WeatherAPIError as exc:
+            stale_hit = self._read_disk_cache("ensemble", disk_key, max_age_sec=self._stale_fallback_ttl)
+            if isinstance(stale_hit, dict) and "hourly" in stale_hit:
+                logger.warning(
+                    "Open-Meteo fallback на кэш для %s (%s): %s",
+                    station.icao,
+                    disk_key,
+                    exc,
+                )
+                self._forecast_cache[cache_key] = (time.monotonic(), stale_hit)
+                return stale_hit
+            raise
 
         if not isinstance(payload, dict) or "hourly" not in payload:
             raise WeatherAPIError(f"Unexpected Open-Meteo response for {station.icao}: {str(payload)[:200]}")
 
         self._forecast_cache[cache_key] = (time.monotonic(), payload)
+        self._write_disk_cache("ensemble", disk_key, payload)
         return payload
 
     async def get_regional_highres_hourly(
@@ -308,12 +409,19 @@ class WeatherAPIClient:
         if not models_tuple:
             return {}
         cache_key = (station.icao.upper(), station.unit.upper(), models_tuple)
+        disk_key = f"{station.icao.upper()}:{station.unit.upper()}:{','.join(models_tuple)}:d{forecast_days}"
         now_mono = time.monotonic()
 
         if not force_refresh and cache_key in self._highres_cache:
             ts_cached, cached = self._highres_cache[cache_key]
             if now_mono - ts_cached < self._cache_ttl:
                 return cached
+
+        if not force_refresh:
+            disk_hit = self._read_disk_cache("highres", disk_key, max_age_sec=self._cache_ttl)
+            if isinstance(disk_hit, dict):
+                self._highres_cache[cache_key] = (now_mono, disk_hit)
+                return disk_hit
 
         temp_unit = "fahrenheit" if station.unit.upper() == "F" else "celsius"
         params = {
@@ -327,8 +435,18 @@ class WeatherAPIClient:
         }
         try:
             async with self._om_sem:
+                if not force_refresh:
+                    disk_hit2 = self._read_disk_cache("highres", disk_key, max_age_sec=self._cache_ttl)
+                    if isinstance(disk_hit2, dict):
+                        self._highres_cache[cache_key] = (time.monotonic(), disk_hit2)
+                        return disk_hit2
+                await self._pace_open_meteo()
                 payload = await self._get_json(OPEN_METEO_FORECAST_URL, params=params)
         except WeatherAPIError as exc:
+            stale_hit = self._read_disk_cache("highres", disk_key, max_age_sec=self._stale_fallback_ttl)
+            if isinstance(stale_hit, dict):
+                self._highres_cache[cache_key] = (time.monotonic(), stale_hit)
+                return stale_hit
             logger.debug("High-res Open-Meteo недоступен для %s: %s", station.icao, exc)
             return {}
 
@@ -349,6 +467,7 @@ class WeatherAPIClient:
                 result[model_name] = curve
 
         self._highres_cache[cache_key] = (time.monotonic(), result)
+        self._write_disk_cache("highres", disk_key, result)
         return result
 
     async def _get_nws_hourly(

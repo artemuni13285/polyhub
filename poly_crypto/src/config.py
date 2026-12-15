@@ -43,12 +43,13 @@ class CryptoBotConfig:
 
     max_feed_divergence_pct: float = 0.006
     min_hours_to_expiry: float = 6.0
-    max_days_to_expiry: float = 14.0
+    max_days_to_expiry: float = 3.0
     already_touched_buffer_pct: float = 0.0025
 
     min_iv: float = 0.15
     max_iv: float = 2.50
     max_front_expiry_fallback_days: float = 7.0
+    one_touch_atm_iv_weight: float = 0.50
 
     taker_fee_rate: float = 0.0125
     max_spread: float = 0.05
@@ -61,13 +62,28 @@ class CryptoBotConfig:
     max_suspect_edge: float = 0.35
 
     kelly_fraction: float = 0.25
+    sizing_mode: str = "fixed"  # "percent" (Auto-Compounding, no upper USD cap) | "fixed" (legacy)
+    min_position_pct: float = 0.01
+    max_position_pct: float = 0.03
+    min_order_usd: float = 5.0
+    min_order_max_equity_pct: float = 0.05
+    hard_max_order_usd: float | None = None
     min_trade_usd: float = 10.0
     max_trade_usd: float = 45.0
+    max_exposure_per_asset_pct: dict[str, float] = field(
+        default_factory=lambda: {"BTC": 0.16, "ETH": 0.16, "SOL": 0.10}
+    )
     max_exposure_per_asset_usd: dict[str, float] = field(
         default_factory=lambda: {"BTC": 320.0, "ETH": 320.0, "SOL": 200.0}
     )
     max_total_exposure_pct: float = 0.50
+    max_open_positions_per_asset_expiry: int = 1
+    max_directional_exposure_share: float = 0.65
     max_new_trades_per_cycle: int = 5
+    take_profit_multiplier: float = 2.2
+    take_profit_min_bid: float = 0.85
+    take_profit_one_touch_min_hours: float = 24.0
+    mtm_drawdown_stop_pct: float = 0.18
 
     skip_edge_log_threshold: float = 0.02
     skip_log_cooldown_seconds: int = 7200
@@ -86,7 +102,10 @@ class CryptoBotConfig:
     def tz(self) -> ZoneInfo:
         return ZoneInfo(self.timezone_name)
 
-    def asset_cap_usd(self, asset: str) -> float:
+    def asset_cap_usd(self, asset: str, current_equity_usd: float | None = None) -> float:
+        if self.sizing_mode == "percent" and current_equity_usd is not None and current_equity_usd > 0.0:
+            pct = float(self.max_exposure_per_asset_pct.get(asset.upper(), 0.10))
+            return round(float(current_equity_usd) * max(0.0, pct), 2)
         return float(self.max_exposure_per_asset_usd.get(asset.upper(), 200.0))
 
 
@@ -129,6 +148,21 @@ def load_config(
     else:
         caps = {"BTC": 320.0, "ETH": 320.0, "SOL": 200.0}
 
+    raw_caps_pct = raw.get("max_exposure_per_asset_pct")
+    if isinstance(raw_caps_pct, dict) and raw_caps_pct:
+        caps_pct = {str(k).upper(): float(v) for k, v in raw_caps_pct.items()}
+    else:
+        caps_pct = {"BTC": 0.16, "ETH": 0.16, "SOL": 0.10}
+
+    resolved_sizing_mode = os.getenv(
+        "SIZING_MODE", str(raw.get("sizing_mode", "fixed"))
+    ).strip().lower()
+    if resolved_sizing_mode not in ("percent", "fixed"):
+        resolved_sizing_mode = "fixed"
+
+    raw_hard_max = raw.get("hard_max_order_usd")
+    resolved_hard_max = float(raw_hard_max) if raw_hard_max is not None and float(raw_hard_max) > 0 else None
+
     raw_assets = raw.get("assets")
     if isinstance(raw_assets, list) and raw_assets:
         assets = tuple(str(a).upper() for a in raw_assets)
@@ -150,11 +184,12 @@ def load_config(
         deribit_cache_ttl_seconds=int(raw.get("deribit_cache_ttl_seconds", 75)),
         max_feed_divergence_pct=float(raw.get("max_feed_divergence_pct", 0.006)),
         min_hours_to_expiry=float(raw.get("min_hours_to_expiry", 6.0)),
-        max_days_to_expiry=float(raw.get("max_days_to_expiry", 14.0)),
+        max_days_to_expiry=float(raw.get("max_days_to_expiry", 3.0)),
         already_touched_buffer_pct=float(raw.get("already_touched_buffer_pct", 0.0025)),
         min_iv=float(raw.get("min_iv", 0.15)),
         max_iv=float(raw.get("max_iv", 2.50)),
         max_front_expiry_fallback_days=float(raw.get("max_front_expiry_fallback_days", 7.0)),
+        one_touch_atm_iv_weight=float(raw.get("one_touch_atm_iv_weight", 0.50)),
         taker_fee_rate=float(raw.get("taker_fee_rate", 0.0125)),
         max_spread=float(raw.get("max_spread", 0.05)),
         max_ask_slippage_abs=float(raw.get("max_ask_slippage_abs", 0.03)),
@@ -164,11 +199,24 @@ def load_config(
         min_edge=float(raw.get("min_edge", 0.07)),
         max_suspect_edge=float(raw.get("max_suspect_edge", 0.35)),
         kelly_fraction=float(raw.get("kelly_fraction", 0.25)),
+        sizing_mode=resolved_sizing_mode,
+        min_position_pct=float(raw.get("min_position_pct", 0.01)),
+        max_position_pct=float(raw.get("max_position_pct", 0.03)),
+        min_order_usd=float(raw.get("min_order_usd", 5.0)),
+        min_order_max_equity_pct=float(raw.get("min_order_max_equity_pct", 0.05)),
+        hard_max_order_usd=resolved_hard_max,
         min_trade_usd=float(raw.get("min_trade_usd", 10.0)),
         max_trade_usd=float(raw.get("max_trade_usd", 45.0)),
+        max_exposure_per_asset_pct=caps_pct,
         max_exposure_per_asset_usd=caps,
         max_total_exposure_pct=float(raw.get("max_total_exposure_pct", 0.50)),
+        max_open_positions_per_asset_expiry=int(raw.get("max_open_positions_per_asset_expiry", 1)),
+        max_directional_exposure_share=float(raw.get("max_directional_exposure_share", 0.65)),
         max_new_trades_per_cycle=int(raw.get("max_new_trades_per_cycle", 5)),
+        take_profit_multiplier=float(raw.get("take_profit_multiplier", 2.2)),
+        take_profit_min_bid=float(raw.get("take_profit_min_bid", 0.85)),
+        take_profit_one_touch_min_hours=float(raw.get("take_profit_one_touch_min_hours", 24.0)),
+        mtm_drawdown_stop_pct=float(raw.get("mtm_drawdown_stop_pct", 0.18)),
         skip_edge_log_threshold=float(raw.get("skip_edge_log_threshold", 0.02)),
         skip_log_cooldown_seconds=int(raw.get("skip_log_cooldown_seconds", 7200)),
         max_skip_logs_per_cycle=int(raw.get("max_skip_logs_per_cycle", 50)),

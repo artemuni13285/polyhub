@@ -202,15 +202,17 @@ def test_wallet_api_lifecycle_secrets_masking_and_live_guardrails(tmp_path: Path
         login = client.post("/api/auth/demo")
         assert login.status_code == 200
 
-        # Initial default state: paper mode, disconnected, default limits ready (1/5)
+        # Initial default state: paper mode, disconnected, default percentage guardrails ready (1/5)
         st0 = client.get("/api/wallet/status")
         assert st0.status_code == 200
         d0 = st0.json()["wallet"]
         assert d0["trading_mode"] == "paper"
         assert d0["wallet_address"] is None
-        assert d0["limits"]["max_trade_usd"] == 15.0
-        assert d0["limits"]["daily_stop_loss_usd"] == 50.0
-        assert d0["limits"]["max_utilization_pct"] == 50.0
+        assert d0["limits"]["max_trade_pct"] == 3.0
+        assert d0["limits"]["daily_stop_loss_pct"] == 15.0
+        assert d0["limits"]["max_utilization_pct"] == 60.0
+        assert "max_trade_usd" not in d0["limits"]
+        assert "daily_stop_loss_usd" not in d0["limits"]
         assert d0["readiness"]["can_enable_live"] is False
         assert d0["readiness"]["completed_count"] == 1
 
@@ -315,24 +317,32 @@ def test_wallet_api_lifecycle_secrets_masking_and_live_guardrails(tmp_path: Path
         assert go_micro.status_code == 200
         assert go_micro.json()["wallet"]["trading_mode"] == "micro_live"
 
-        # Updating limits while staying in micro_live persists cleanly without error
+        # Updating percentage guardrails while staying in micro_live persists cleanly without error
         upd_limits = client.patch(
             "/api/wallet/limits",
             json={
-                "max_trade_usd": 20.0,
-                "daily_stop_loss_usd": 65.0,
-                "max_utilization_pct": 40.0,
+                "max_trade_pct": 4.5,
+                "daily_stop_loss_pct": 12.0,
+                "max_utilization_pct": 55.0,
                 "allowed_strategies": ["poly_weather", "poly_copy"],
             },
         )
         assert upd_limits.status_code == 200
         upd_w = upd_limits.json()["wallet"]
         lim = upd_w["limits"]
-        assert lim["max_trade_usd"] == 20.0
-        assert lim["daily_stop_loss_usd"] == 65.0
-        assert lim["max_utilization_pct"] == 40.0
+        assert lim["max_trade_pct"] == 4.5
+        assert lim["daily_stop_loss_pct"] == 12.0
+        assert lim["max_utilization_pct"] == 55.0
         assert lim["allowed_strategies"] == ["poly_weather", "poly_copy"]
         assert upd_w["trading_mode"] == "micro_live"
+
+        # Invalid percentage bounds rejected cleanly
+        bad_pct = client.patch("/api/wallet/limits", json={"max_trade_pct": 0.1})
+        assert bad_pct.status_code == 400
+        assert bad_pct.json()["detail"] == "invalid_max_trade_pct"
+        bad_sl = client.patch("/api/wallet/limits", json={"daily_stop_loss_pct": 80.0})
+        assert bad_sl.status_code == 400
+        assert bad_sl.json()["detail"] == "invalid_daily_stop_loss_pct"
 
         # Delete CLOB credentials cleanly
         del_creds = client.delete("/api/wallet/credentials")
@@ -449,3 +459,49 @@ def test_wallet_server_geoblock_checker_uses_vps_proxy(tmp_path: Path) -> None:
         assert px.json()["check"]["status"] == "ALLOWED"
         assert px.json()["check"]["country"] == "LV"
         assert any("--action geoblock --proxy-stdin" in c for c in ssh_cmds)
+
+
+def test_wallet_store_migrates_legacy_usd_columns_to_percent_guardrails(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy_users.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE wallet_configs (
+            user_id INTEGER PRIMARY KEY,
+            wallet_address TEXT,
+            connection_mode TEXT NOT NULL DEFAULT 'watch_only',
+            trading_mode TEXT NOT NULL DEFAULT 'paper',
+            max_trade_usd REAL NOT NULL DEFAULT 6.0,
+            daily_stop_loss_usd REAL NOT NULL DEFAULT 60.0,
+            max_utilization_pct REAL NOT NULL DEFAULT 60.0,
+            allowed_strategies_json TEXT NOT NULL DEFAULT '["poly_weather","poly_copy"]',
+            proxy_url_enc TEXT,
+            last_geoblock_status TEXT,
+            last_geoblock_ip TEXT,
+            last_geoblock_country TEXT,
+            last_geoblock_region TEXT,
+            last_geoblock_checked_at TEXT,
+            clob_api_key_enc TEXT,
+            clob_api_secret_enc TEXT,
+            clob_api_passphrase_enc TEXT,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO wallet_configs (
+            user_id, max_trade_usd, daily_stop_loss_usd, max_utilization_pct, updated_at
+        ) VALUES (1, 6.0, 60.0, 60.0, '2026-12-14T00:00:00Z')
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = WalletStore(db_path=db_path, vault=SecretVault(tmp_path / ".vault_key"))
+    status = asyncio.run(store.get_status(1))
+    assert status["limits"]["max_trade_pct"] == 3.0
+    assert status["limits"]["daily_stop_loss_pct"] == 15.0
+    assert status["limits"]["max_utilization_pct"] == 60.0
+    assert "max_trade_usd" not in status["limits"]
+    assert "daily_stop_loss_usd" not in status["limits"]

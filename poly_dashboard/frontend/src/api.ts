@@ -182,8 +182,8 @@ export function checkWalletProxyApi(payload: {
 }
 
 export function updateWalletLimitsApi(payload: {
-  max_trade_usd?: number;
-  daily_stop_loss_usd?: number;
+  max_trade_pct?: number;
+  daily_stop_loss_pct?: number;
   max_utilization_pct?: number;
   allowed_strategies?: string[];
   trading_mode?: 'paper' | 'micro_live' | 'live';

@@ -5,14 +5,18 @@
   "db_path": "data/live_copy.db",
   "sibling_sport_db_path": "",
   "initial_balance_usd": 200.0,
-  "trade_size_usd": 5.0,
-  "max_market_exposure_usd": 10.0,
-  "max_buys_per_market": 2,
-  "max_usd_per_market": 10.0,
+  "sizing_mode": "percent",
+  "trade_size_pct": 0.03,
+  "max_usd_per_market_pct": 0.03,
+  "max_buys_per_market": 1,
+  "min_order_usd": 5.0,
+  "min_order_max_equity_pct": 0.05,
+  "hard_max_order_usd": null,
+  "max_total_open_pct": 0.60,
+  "min_cash_reserve_pct": 0.40,
   "market_dedup_cooldown_sec": 90,
-  "max_total_open_usd": 120.0,
-  "min_cash_reserve_usd": 80.0,
-  "max_open_positions_per_whale": 5,
+  "max_open_positions_per_whale": 4,
+  "whale_cap_log_throttle_sec": 1200,
   "min_whale_trade_usd": 200.0,
   "min_whale_price": 0.10,
   "max_whale_price": 0.82,
@@ -23,7 +27,6 @@
   "min_sell_shares": 5.0,
   "max_sell_slippage_pct": 5.0,
   "block_sell_on_high_slippage": false,
-  "max_order_usd": 10.0,
   "fee_rate": 0.0125,
   "poll_interval_sec": 18.0,
   "wallet_poll_delay_sec": 0.4,
@@ -44,9 +47,15 @@
       "is_active": true
     },
     {
-      "address": "0x79ae097215202b5d01f98e4479fb219102469a4a",
-      "label": "CORGII · Киберспорт",
-      "category": "Киберспорт",
+      "address": "0x52d93dcf81444f793dda7fedc370f7a35101fb1a",
+      "label": "LuckyLoo · Спорт",
+      "category": "Спорт",
+      "is_active": true
+    },
+    {
+      "address": "0x32bb3f0f842da76d3c3bba7d6d76376334733c1a",
+      "label": "Limousin · Спорт",
+      "category": "Спорт",
       "is_active": true
     },
     {
@@ -56,20 +65,14 @@
       "is_active": true
     },
     {
+      "address": "0x79ae097215202b5d01f98e4479fb219102469a4a",
+      "label": "CORGII · Киберспорт",
+      "category": "Киберспорт",
+      "is_active": true
+    },
+    {
       "address": "0x018d6c652ca2f1d428a1186faafcf03b537eac8a",
       "label": "GetsOnBase · Спорт",
-      "category": "Спорт",
-      "is_active": true
-    },
-    {
-      "address": "0x52d93dcf81444f793dda7fedc370f7a35101fb1a",
-      "label": "LuckyLoo · Спорт",
-      "category": "Спорт",
-      "is_active": true
-    },
-    {
-      "address": "0x32bb3f0f842da76d3c3bba7d6d76376334733c1a",
-      "label": "Limousin · Спорт",
       "category": "Спорт",
       "is_active": false
     },

@@ -212,7 +212,11 @@ class TestSQLiteAccounting(unittest.IsolatedAsyncioTestCase):
 
         cfg = load_config("config.json")
         self.assertEqual(len(cfg.tracked_wallets), 20)
-        self.assertEqual(cfg.trade_size_usd, 40.0)
+        self.assertEqual(cfg.sizing_mode, "percent")
+        self.assertAlmostEqual(cfg.trade_size_pct, 0.03)
+        self.assertIsNone(cfg.hard_max_order_usd)
+        self.assertEqual(cfg.min_order_usd, 5.0)
+        self.assertEqual(cfg.max_days_to_resolution, 30.0)
         self.assertEqual(cfg.max_open_positions_per_whale, 5)
         labels = [w.label for w in cfg.tracked_wallets]
         self.assertEqual(
@@ -242,8 +246,10 @@ class TestSQLiteAccounting(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(all(w.category for w in cfg.tracked_wallets))
         self.assertEqual(sum(1 for w in cfg.tracked_wallets if w.is_active), 19)
+        tickle = next(w for w in cfg.tracked_wallets if "Ticklepickles4444" in w.label)
+        self.assertFalse(tickle.is_active)
         limousin = next(w for w in cfg.tracked_wallets if "Limousin" in w.label)
-        self.assertFalse(limousin.is_active)
+        self.assertTrue(limousin.is_active)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             db = SimDatabase(Path(tmpdir) / "sim_bots.db")
@@ -1209,6 +1215,81 @@ class TestWhaleOpenCapProtection(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await bot.db.get_stats("poly_copy"))["buys"], 8)
             finally:
                 await bot.db.close()
+
+
+class TestPercentAutoCompoundingAndWhaleThrottle(unittest.IsolatedAsyncioTestCase):
+    def test_percent_sizing_scales_without_upper_usd_ceiling(self) -> None:
+        from bot_poly_copy import compute_copy_sizing
+        from shared.sizing_core import compute_effective_equity
+        from src.config import BotConfig
+
+        cfg = BotConfig(
+            sizing_mode="percent",
+            trade_size_pct=0.03,
+            max_usd_per_market_pct=0.03,
+            max_total_open_pct=0.60,
+            min_cash_reserve_pct=0.40,
+            min_order_usd=5.0,
+            min_order_max_equity_pct=0.05,
+            hard_max_order_usd=None,
+            max_order_usd=None,
+        )
+
+        # Auto-compounding across $200, $400, $1000, $2000, $5000 with NO fixed USD ceiling
+        expected = [
+            (200.0, 6.0),
+            (400.0, 12.0),
+            (1000.0, 30.0),
+            (2000.0, 60.0),
+            (5000.0, 150.0),
+        ]
+        for eq, exp_usd in expected:
+            plan = compute_copy_sizing(eq, cfg)
+            self.assertTrue(plan.ok, f"eq={eq} failed: {plan.reason}")
+            self.assertAlmostEqual(plan.order_usd, exp_usd, places=2)
+            self.assertAlmostEqual(plan.max_total_open_usd, eq * 0.60, places=2)
+            self.assertAlmostEqual(plan.min_cash_reserve_usd, eq * 0.40, places=2)
+
+        # Technical floor $5.00 applies at $150 (3% = $4.50 -> $5.00 <= 5% * $150 = $7.50)
+        plan_150 = compute_copy_sizing(150.0, cfg)
+        self.assertTrue(plan_150.ok)
+        self.assertAlmostEqual(plan_150.order_usd, 5.0, places=2)
+
+        # Guard skips entry if $5.00 > 5% * effective_equity (e.g. $90 -> 5% = $4.50)
+        plan_90 = compute_copy_sizing(90.0, cfg)
+        self.assertFalse(plan_90.ok)
+        self.assertIn("min_order_exceeds", plan_90.reason)
+
+        # effective_equity = min(realized_equity, mtm_equity)
+        self.assertAlmostEqual(compute_effective_equity(120.0, 80.0, 110.0), 200.0)  # ignores MTM spike
+        self.assertAlmostEqual(compute_effective_equity(120.0, 80.0, 50.0), 170.0)   # shrinks on MTM DD
+
+    def test_whale_cap_log_throttle_per_whale_and_condition(self) -> None:
+        from bot_poly_copy import PolyCopyBot
+        from src.config import BotConfig
+
+        bot = PolyCopyBot(BotConfig(whale_cap_log_throttle_sec=1200.0))
+        ok1, sup1 = bot._should_log_whale_cap("0xCornboy", "0xCond1", now_mono=1000.0)
+        self.assertTrue(ok1)
+        self.assertEqual(sup1, 0)
+
+        # Repeated spam within 20 min window is suppressed (counts preserved)
+        ok2, sup2 = bot._should_log_whale_cap("0xCornboy", "0xCond1", now_mono=1005.0)
+        ok3, sup3 = bot._should_log_whale_cap("0xCornboy", "0xCond1", now_mono=1010.0)
+        self.assertFalse(ok2)
+        self.assertEqual(sup2, 1)
+        self.assertFalse(ok3)
+        self.assertEqual(sup3, 2)
+
+        # Different condition_id logs independently
+        ok_other, sup_other = bot._should_log_whale_cap("0xCornboy", "0xCond2", now_mono=1010.0)
+        self.assertTrue(ok_other)
+        self.assertEqual(sup_other, 0)
+
+        # After throttle window expires, logs again and reports suppressed count
+        ok4, sup4 = bot._should_log_whale_cap("0xCornboy", "0xCond1", now_mono=2201.0)
+        self.assertTrue(ok4)
+        self.assertEqual(sup4, 2)
 
 
 if __name__ == "__main__":

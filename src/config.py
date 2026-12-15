@@ -12,6 +12,7 @@ DEFAULT_MAX_DAYS_TO_RESOLUTION = 30.0
 DEFAULT_MAX_OPEN_POSITIONS_PER_WHALE = 5
 DEFAULT_MAX_BUYS_PER_MARKET = 2
 DEFAULT_MARKET_DEDUP_COOLDOWN_SEC = 90.0
+DEFAULT_WHALE_CAP_LOG_THROTTLE_SEC = 1200.0  # 20 minutes per (whale, condition_id)
 
 
 @dataclass(slots=True)
@@ -32,6 +33,14 @@ class BotConfig:
 
     # Bankroll & sizing
     initial_balance_usd: float = 2000.0
+    sizing_mode: str = "fixed"  # "percent" (Auto-Compounding, no upper USD cap) | "fixed" (legacy)
+    trade_size_pct: float = 0.03
+    max_usd_per_market_pct: float = 0.03
+    max_total_open_pct: float = 0.60
+    min_cash_reserve_pct: float = 0.40
+    min_order_usd: float = 5.0
+    min_order_max_equity_pct: float = 0.05
+    hard_max_order_usd: float | None = None
     trade_size_usd: float = 40.0
     max_market_exposure_usd: float = 80.0
     max_buys_per_market: int = DEFAULT_MAX_BUYS_PER_MARKET
@@ -40,6 +49,7 @@ class BotConfig:
     max_total_open_usd: float = 1400.0
     min_cash_reserve_usd: float = 600.0
     max_open_positions_per_whale: int = DEFAULT_MAX_OPEN_POSITIONS_PER_WHALE
+    whale_cap_log_throttle_sec: float = DEFAULT_WHALE_CAP_LOG_THROTTLE_SEC
 
     # Whale signal filters
     min_whale_trade_usd: float = 200.0
@@ -54,7 +64,7 @@ class BotConfig:
     min_sell_shares: float = 5.0
     max_sell_slippage_pct: float = 5.0
     block_sell_on_high_slippage: bool = False
-    max_order_usd: float = 0.0
+    max_order_usd: float | None = None
     reaction_delay_sec: float = 8.0
     max_slippage_pct: float = 4.0
     max_slippage_abs: float = 0.03
@@ -192,6 +202,38 @@ def load_config(config_path: str | None = None) -> BotConfig:
         or str(raw_cfg.get("proxy_url", ""))
     ).strip()
 
+    raw_hard_max = raw_cfg.get("hard_max_order_usd")
+    env_hard_max = os.getenv("HARD_MAX_ORDER_USD", "").strip()
+    if env_hard_max:
+        resolved_hard_max: float | None = float(env_hard_max) if float(env_hard_max) > 0 else None
+    elif raw_hard_max is not None and float(raw_hard_max) > 0:
+        resolved_hard_max = float(raw_hard_max)
+    else:
+        resolved_hard_max = None
+
+    raw_max_order = raw_cfg.get("max_order_usd")
+    env_max_order = os.getenv("MAX_ORDER_USD", "").strip()
+    if env_max_order:
+        resolved_max_order: float | None = float(env_max_order) if float(env_max_order) > 0 else None
+    elif raw_max_order is not None and float(raw_max_order) > 0:
+        resolved_max_order = float(raw_max_order)
+    else:
+        resolved_max_order = None
+
+    resolved_sizing_mode = os.getenv(
+        "SIZING_MODE", str(raw_cfg.get("sizing_mode", "fixed"))
+    ).strip().lower()
+    if resolved_sizing_mode not in ("percent", "fixed"):
+        resolved_sizing_mode = "fixed"
+
+    resolved_trade_size_pct = _env_float(
+        "TRADE_SIZE_PCT", float(raw_cfg.get("trade_size_pct", 0.03))
+    )
+    resolved_max_usd_per_market_pct = _env_float(
+        "MAX_USD_PER_MARKET_PCT",
+        float(raw_cfg.get("max_usd_per_market_pct", resolved_trade_size_pct)),
+    )
+
     return BotConfig(
         bot_id=os.getenv("BOT_ID", str(raw_cfg.get("bot_id", "poly_copy"))).strip(),
         config_path=str(resolved_path),
@@ -215,12 +257,26 @@ def load_config(config_path: str | None = None) -> BotConfig:
         block_sell_on_high_slippage=bool(
             raw_cfg.get("block_sell_on_high_slippage", False)
         ),
-        max_order_usd=_env_float(
-            "MAX_ORDER_USD", float(raw_cfg.get("max_order_usd", 0.0))
-        ),
+        max_order_usd=resolved_max_order,
         initial_balance_usd=_env_float(
             "INITIAL_BALANCE_USD", float(raw_cfg.get("initial_balance_usd", 2000.0))
         ),
+        sizing_mode=resolved_sizing_mode,
+        trade_size_pct=resolved_trade_size_pct,
+        max_usd_per_market_pct=resolved_max_usd_per_market_pct,
+        max_total_open_pct=_env_float(
+            "MAX_TOTAL_OPEN_PCT", float(raw_cfg.get("max_total_open_pct", 0.60))
+        ),
+        min_cash_reserve_pct=_env_float(
+            "MIN_CASH_RESERVE_PCT", float(raw_cfg.get("min_cash_reserve_pct", 0.40))
+        ),
+        min_order_usd=_env_float(
+            "MIN_ORDER_USD", float(raw_cfg.get("min_order_usd", 5.0))
+        ),
+        min_order_max_equity_pct=_env_float(
+            "MIN_ORDER_MAX_EQUITY_PCT", float(raw_cfg.get("min_order_max_equity_pct", 0.05))
+        ),
+        hard_max_order_usd=resolved_hard_max,
         trade_size_usd=resolved_trade_size,
         max_market_exposure_usd=_env_float(
             "MAX_MARKET_EXPOSURE_USD",
@@ -244,6 +300,10 @@ def load_config(config_path: str | None = None) -> BotConfig:
         max_open_positions_per_whale=_env_int(
             "MAX_OPEN_POSITIONS_PER_WHALE",
             int(raw_cfg.get("max_open_positions_per_whale", DEFAULT_MAX_OPEN_POSITIONS_PER_WHALE)),
+        ),
+        whale_cap_log_throttle_sec=_env_float(
+            "WHALE_CAP_LOG_THROTTLE_SEC",
+            float(raw_cfg.get("whale_cap_log_throttle_sec", DEFAULT_WHALE_CAP_LOG_THROTTLE_SEC)),
         ),
         min_whale_trade_usd=_env_float(
             "MIN_WHALE_TRADE_USD", float(raw_cfg.get("min_whale_trade_usd", 200.0))

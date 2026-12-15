@@ -397,7 +397,9 @@ class WalletStore:
                     trading_mode TEXT NOT NULL DEFAULT 'paper',
                     max_trade_usd REAL NOT NULL DEFAULT 15.0,
                     daily_stop_loss_usd REAL NOT NULL DEFAULT 50.0,
-                    max_utilization_pct REAL NOT NULL DEFAULT 50.0,
+                    max_trade_pct REAL NOT NULL DEFAULT 3.0,
+                    daily_stop_loss_pct REAL NOT NULL DEFAULT 15.0,
+                    max_utilization_pct REAL NOT NULL DEFAULT 60.0,
                     allowed_strategies_json TEXT NOT NULL DEFAULT '["poly_weather","poly_copy","poly_crypto"]',
                     proxy_url_enc TEXT,
                     last_geoblock_status TEXT,
@@ -412,6 +414,11 @@ class WalletStore:
                 );
                 """
             )
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(wallet_configs)").fetchall()}
+            if "max_trade_pct" not in cols:
+                conn.execute("ALTER TABLE wallet_configs ADD COLUMN max_trade_pct REAL NOT NULL DEFAULT 3.0;")
+            if "daily_stop_loss_pct" not in cols:
+                conn.execute("ALTER TABLE wallet_configs ADD COLUMN daily_stop_loss_pct REAL NOT NULL DEFAULT 15.0;")
             conn.commit()
         finally:
             conn.close()
@@ -458,8 +465,8 @@ class WalletStore:
         proxy_ready = str(row["last_geoblock_status"] or "").upper() == "ALLOWED"
         strategies = self._parse_strategies(row["allowed_strategies_json"])
         limits_ready = bool(
-            float(row["max_trade_usd"]) > 0
-            and float(row["daily_stop_loss_usd"]) > 0
+            float(row["max_trade_pct"]) > 0
+            and float(row["daily_stop_loss_pct"]) > 0
             and float(row["max_utilization_pct"]) > 0
             and len(strategies) > 0
         )
@@ -508,8 +515,8 @@ class WalletStore:
                 "checked_at": row["last_geoblock_checked_at"],
             },
             "limits": {
-                "max_trade_usd": round(float(row["max_trade_usd"]), 2),
-                "daily_stop_loss_usd": round(float(row["daily_stop_loss_usd"]), 2),
+                "max_trade_pct": round(float(row["max_trade_pct"]), 2),
+                "daily_stop_loss_pct": round(float(row["daily_stop_loss_pct"]), 1),
                 "max_utilization_pct": round(float(row["max_utilization_pct"]), 1),
                 "allowed_strategies": self._parse_strategies(row["allowed_strategies_json"]),
             },
@@ -729,8 +736,8 @@ class WalletStore:
         self,
         user_id: int,
         *,
-        max_trade_usd: float | None = None,
-        daily_stop_loss_usd: float | None = None,
+        max_trade_pct: float | None = None,
+        daily_stop_loss_pct: float | None = None,
         max_utilization_pct: float | None = None,
         allowed_strategies: list[str] | None = None,
         trading_mode: str | None = None,
@@ -739,9 +746,9 @@ class WalletStore:
         current_status = await self.get_status(user_id, force_refresh=False)
         cur_limits = current_status["limits"]
 
-        new_max_trade = cur_limits["max_trade_usd"] if max_trade_usd is None else float(max_trade_usd)
-        new_stop_loss = (
-            cur_limits["daily_stop_loss_usd"] if daily_stop_loss_usd is None else float(daily_stop_loss_usd)
+        new_max_trade_pct = cur_limits["max_trade_pct"] if max_trade_pct is None else float(max_trade_pct)
+        new_stop_loss_pct = (
+            cur_limits["daily_stop_loss_pct"] if daily_stop_loss_pct is None else float(daily_stop_loss_pct)
         )
         new_util = (
             cur_limits["max_utilization_pct"] if max_utilization_pct is None else float(max_utilization_pct)
@@ -753,10 +760,10 @@ class WalletStore:
         )
         new_mode = current_status["trading_mode"] if trading_mode is None else trading_mode.strip().lower()
 
-        if not (1.0 <= new_max_trade <= 10_000.0):
-            raise ValueError("invalid_max_trade_usd")
-        if not (1.0 <= new_stop_loss <= 50_000.0):
-            raise ValueError("invalid_daily_stop_loss_usd")
+        if not (0.5 <= new_max_trade_pct <= 25.0):
+            raise ValueError("invalid_max_trade_pct")
+        if not (1.0 <= new_stop_loss_pct <= 50.0):
+            raise ValueError("invalid_daily_stop_loss_pct")
         if not (5.0 <= new_util <= 100.0):
             raise ValueError("invalid_max_utilization_pct")
         if new_mode not in ALLOWED_TRADING_MODES:
@@ -777,8 +784,8 @@ class WalletStore:
             conn.execute(
                 """
                 UPDATE wallet_configs
-                   SET max_trade_usd = ?,
-                       daily_stop_loss_usd = ?,
+                   SET max_trade_pct = ?,
+                       daily_stop_loss_pct = ?,
                        max_utilization_pct = ?,
                        allowed_strategies_json = ?,
                        trading_mode = ?,
@@ -786,8 +793,8 @@ class WalletStore:
                  WHERE user_id = ?
                 """,
                 (
-                    round(new_max_trade, 2),
-                    round(new_stop_loss, 2),
+                    round(new_max_trade_pct, 2),
+                    round(new_stop_loss_pct, 1),
                     round(new_util, 1),
                     json.dumps(new_strats, ensure_ascii=False),
                     new_mode,

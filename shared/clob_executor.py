@@ -365,13 +365,65 @@ def load_live_credentials(
 
 
 @dataclass(slots=True)
+class WalletSafetyGuardrails:
+    """Percentage-based Wallet Safety Guardrails loaded from PolyHub wallet_configs."""
+
+    max_trade_pct: float = 3.0  # % of bot effective_equity (e.g. 3.0 -> 3.0%)
+    daily_stop_loss_pct: float = 15.0  # % daily stop-loss
+    max_utilization_pct: float = 60.0  # % max capital utilization
+    source: str = "default"
+
+
+def load_wallet_guardrails(
+    *,
+    vault_db_path: str | Path | None = None,
+) -> WalletSafetyGuardrails:
+    """Read percentage-based Wallet Safety Guardrails from PolyHub users.db (read-only)."""
+    v_db_p = Path(
+        vault_db_path
+        or os.getenv("POLY_VAULT_DB_PATH")
+        or "/vault_ro/users.db"
+    )
+    if not v_db_p.exists():
+        return WalletSafetyGuardrails()
+    try:
+        conn = sqlite3.connect(f"file:{v_db_p}?mode=ro", uri=True, timeout=2.0)
+        conn.row_factory = sqlite3.Row
+        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(wallet_configs)").fetchall()}
+        if "max_trade_pct" in cols and "daily_stop_loss_pct" in cols:
+            row = conn.execute(
+                """
+                SELECT max_trade_pct, daily_stop_loss_pct, max_utilization_pct
+                  FROM wallet_configs
+                 ORDER BY user_id ASC
+                 LIMIT 1
+                """
+            ).fetchone()
+            conn.close()
+            if row is not None:
+                return WalletSafetyGuardrails(
+                    max_trade_pct=float(row["max_trade_pct"]),
+                    daily_stop_loss_pct=float(row["daily_stop_loss_pct"]),
+                    max_utilization_pct=float(row["max_utilization_pct"]),
+                    source="vault_db",
+                )
+        else:
+            conn.close()
+    except Exception as exc:
+        logger.debug("Wallet guardrails read skipped (%s): %s", v_db_p, exc)
+    return WalletSafetyGuardrails()
+
+
+@dataclass(slots=True)
 class ClobExecutorConfig:
     execution_mode: str = "LIVE_DRY_RUN"  # PAPER | LIVE_DRY_RUN | MICRO_LIVE
     proxy_url: str = ""
     require_proxy: bool = True
     min_shares: float = MIN_CLOB_SHARES
     min_order_usd: float = MIN_CLOB_ORDER_USD
-    max_order_usd: float = 25.0
+    max_order_usd: float | None = None  # None = no fixed USD ceiling (pure dynamic %)
+    max_order_pct: float | None = None  # Optional % of effective_equity guardrail (e.g. 3.0 -> 3.0%)
+    min_order_max_equity_pct: float = 0.05  # Skip if min_order_usd > 5% of effective_equity
     default_tick_size: float = DEFAULT_TICK_SIZE
     fee_rate_bps: int = 125
     max_consecutive_errors: int = 5
@@ -718,6 +770,7 @@ class ClobExecutor:
         tick_size: float | None = None,
         neg_risk: bool = False,
         market_label: str = "",
+        effective_equity_usd: float | None = None,
     ) -> OrderResult:
         """Validate and execute (or dry-run validate) a Polymarket CLOB order."""
         mode = self.cfg.execution_mode
@@ -809,7 +862,12 @@ class ClobExecutor:
                 error=f"size_usd=${calc_usd:.2f} < CLOB min ${self.cfg.min_order_usd:.2f}",
             )
 
-        if norm_side == "BUY" and self.cfg.max_order_usd > 0 and calc_usd > self.cfg.max_order_usd + 1e-6:
+        if (
+            norm_side == "BUY"
+            and self.cfg.max_order_usd is not None
+            and self.cfg.max_order_usd > 0
+            and calc_usd > self.cfg.max_order_usd + 1e-6
+        ):
             return OrderResult(
                 ok=False,
                 mode=mode,
@@ -824,6 +882,52 @@ class ClobExecutor:
                 reason="SKIP_MAX_ORDER_GUARD",
                 error=f"size_usd=${calc_usd:.2f} > hard cap ${self.cfg.max_order_usd:.2f}",
             )
+
+        if norm_side == "BUY" and effective_equity_usd is not None and effective_equity_usd > 0.0:
+            if (
+                self.cfg.min_order_usd > 0.0
+                and self.cfg.min_order_max_equity_pct > 0.0
+                and self.cfg.min_order_usd > self.cfg.min_order_max_equity_pct * effective_equity_usd + 1e-9
+            ):
+                return OrderResult(
+                    ok=False,
+                    mode=mode,
+                    dry_run=dry_run,
+                    status="REJECTED",
+                    token_id=tid,
+                    side=norm_side,
+                    order_type=norm_type,
+                    limit_price=limit_price,
+                    requested_usd=calc_usd,
+                    shares=calc_shares,
+                    reason="SKIP_MIN_ORDER_EQUITY_GUARD",
+                    error=(
+                        f"min_order_usd=${self.cfg.min_order_usd:.2f} > "
+                        f"{self.cfg.min_order_max_equity_pct * 100:.1f}% of eq=${effective_equity_usd:.2f}"
+                    ),
+                )
+            if self.cfg.max_order_pct is not None and self.cfg.max_order_pct > 0.0:
+                pct_cap_usd = effective_equity_usd * (self.cfg.max_order_pct / 100.0)
+                # Allow technical CLOB floor min_order_usd when still <= min_order_max_equity_pct (5%)
+                allowed_usd = max(pct_cap_usd, self.cfg.min_order_usd)
+                if calc_usd > allowed_usd + 0.01:
+                    return OrderResult(
+                        ok=False,
+                        mode=mode,
+                        dry_run=dry_run,
+                        status="REJECTED",
+                        token_id=tid,
+                        side=norm_side,
+                        order_type=norm_type,
+                        limit_price=limit_price,
+                        requested_usd=calc_usd,
+                        shares=calc_shares,
+                        reason="SKIP_MAX_ORDER_PCT_GUARD",
+                        error=(
+                            f"size_usd=${calc_usd:.2f} > {self.cfg.max_order_pct:.1f}% "
+                            f"of eq=${effective_equity_usd:.2f} (cap=${allowed_usd:.2f})"
+                        ),
+                    )
 
         # Proxy requirement check for live contour
         if self.cfg.require_proxy and not self.proxy_url:

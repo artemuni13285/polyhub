@@ -23,7 +23,7 @@ from src.market_parser import (
     check_already_touched,
     parse_crypto_market,
 )
-from src.orderbook import get_mid_price
+from src.orderbook import get_mid_price, simulate_sell_vwap
 from src.polymarket_api import (
     PolymarketAPIError,
     PolymarketCryptoClient,
@@ -32,7 +32,13 @@ from src.polymarket_api import (
     resolve_position_from_sources,
 )
 from src.pricing_engine import PricingResult, price_parsed_market
-from src.sizing import SideEvaluation, evaluate_side_entry, pick_best_side
+from src.sizing import (
+    SideEvaluation,
+    classify_position_direction,
+    compute_effective_equity,
+    evaluate_side_entry,
+    pick_best_side,
+)
 from src.telegram_bot import TelegramCryptoNotifier
 
 logger = logging.getLogger("poly_crypto")
@@ -102,6 +108,43 @@ class PolyCryptoBot:
             self._skip_cooldown = {k: ts for k, ts in self._skip_cooldown.items() if ts >= cutoff}
         return True
 
+    @staticmethod
+    def _asset_expiry_key(asset: str, end_date_str: str) -> tuple[str, str]:
+        return (str(asset or "").strip().upper(), str(end_date_str or "").strip()[:10])
+
+    @staticmethod
+    def _parse_end_date_utc(end_date_str: str | None) -> datetime | None:
+        raw = str(end_date_str or "").strip()
+        if not raw:
+            return None
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+        except ValueError:
+            return None
+
+    @classmethod
+    def _build_open_risk_maps(
+        cls,
+        open_positions: list[dict[str, Any]],
+    ) -> tuple[set[str], Counter[tuple[str, str]], dict[str, float]]:
+        open_cids: set[str] = set()
+        asset_expiry_counts: Counter[tuple[str, str]] = Counter()
+        direction_exp: dict[str, float] = {"BULLISH": 0.0, "BEARISH": 0.0}
+        for p in open_positions:
+            cid = str(p.get("condition_id") or "").lower()
+            if cid:
+                open_cids.add(cid)
+            ae_key = cls._asset_expiry_key(str(p.get("asset") or ""), str(p.get("end_date") or ""))
+            if ae_key[0] and ae_key[1]:
+                asset_expiry_counts[ae_key] += 1
+            direction = classify_position_direction(str(p.get("market_type") or ""), str(p.get("side") or ""))
+            if direction in direction_exp:
+                direction_exp[direction] += float(p.get("cost_usd") or 0.0)
+        return open_cids, asset_expiry_counts, direction_exp
+
     async def compute_portfolio_snapshot(self, fetch_mtm_mid: bool = False) -> dict[str, Any]:
         state = await self.db.get_bot_state(self.cfg.bot_id)
         if state is None:
@@ -125,6 +168,12 @@ class PolyCryptoBot:
 
         cash_usd = float(state["cash_usd"])
         realized_equity = cash_usd + positions_cost
+        mtm_mid_equity = cash_usd + positions_mid
+        effective_equity = compute_effective_equity(
+            cash_usd,
+            positions_cost,
+            positions_mid if fetch_mtm_mid else None,
+        )
         initial_bal = float(state["initial_balance_usd"])
         peak_equity = max(float(state["peak_equity_usd"]), realized_equity)
         daily_start = float(state["daily_start_equity_usd"])
@@ -135,21 +184,32 @@ class PolyCryptoBot:
         daily_realized_pnl = realized_equity - daily_start
         daily_realized_pnl_pct = (daily_realized_pnl / daily_start * 100.0) if daily_start > 0 else 0.0
         total_realized_pnl = realized_equity - initial_bal
-        realized_drawdown_pct = ((peak_equity - realized_equity) / peak_equity * 100.0) if peak_equity > 0 else 0.0
+        realized_drawdown_pct = max(
+            0.0,
+            ((peak_equity - realized_equity) / peak_equity * 100.0) if peak_equity > 0 else 0.0,
+        )
+        mtm_drawdown_pct = max(
+            0.0,
+            ((peak_equity - mtm_mid_equity) / peak_equity * 100.0) if peak_equity > 0 else 0.0,
+        )
 
         return {
             "state": state,
+            "open_positions": open_positions,
             "cash_usd": cash_usd,
             "positions_count": len(open_positions),
             "positions_cost": positions_cost,
             "positions_mid_value": positions_mid,
             "realized_equity_usd": realized_equity,
+            "mtm_mid_equity_usd": mtm_mid_equity,
+            "effective_equity_usd": effective_equity,
             "peak_equity_usd": peak_equity,
             "daily_start_equity_usd": daily_start,
             "daily_realized_pnl_usd": daily_realized_pnl,
             "daily_realized_pnl_pct": daily_realized_pnl_pct,
             "total_realized_pnl_usd": total_realized_pnl,
             "realized_drawdown_pct": realized_drawdown_pct,
+            "mtm_drawdown_pct": mtm_drawdown_pct,
         }
 
     # ------------------------------------------------------------------
@@ -212,18 +272,20 @@ class PolyCryptoBot:
 
         # Current portfolio state & open positions
         if dry_run:
-            realized_equity = self.cfg.initial_balance_usd
+            effective_equity = self.cfg.initial_balance_usd
             cash_usd = self.cfg.initial_balance_usd
             total_exp = 0.0
             asset_exp: dict[str, float] = {}
             open_cids: set[str] = set()
+            open_asset_expiry_counts: Counter[tuple[str, str]] = Counter()
+            direction_exp: dict[str, float] = {"BULLISH": 0.0, "BEARISH": 0.0}
         else:
-            snap = await self.compute_portfolio_snapshot(fetch_mtm_mid=False)
-            realized_equity = float(snap["realized_equity_usd"])
+            snap = await self.compute_portfolio_snapshot(fetch_mtm_mid=True)
+            effective_equity = float(snap["effective_equity_usd"])
             cash_usd = float(snap["cash_usd"])
             total_exp, asset_exp = await self.db.get_exposure_summary(self.cfg.bot_id)
-            open_positions = await self.db.get_open_positions(self.cfg.bot_id)
-            open_cids = {str(p["condition_id"]).lower() for p in open_positions}
+            open_positions = snap["open_positions"]
+            open_cids, open_asset_expiry_counts, direction_exp = self._build_open_risk_maps(open_positions)
 
         # 3. Parse markets, apply feed-divergence / already-touched / Deribit IV pricing
         clob_candidates: list[PricedCandidate] = []
@@ -272,6 +334,31 @@ class PolyCryptoBot:
             parsed = outcome.parsed
             parsed_by_type[parsed.market_type.value] += 1
             parsed_by_asset[parsed.asset] += 1
+
+            # Max 1 open strike per (asset, expiry_date) to eliminate correlated strike ladders
+            ae_key = self._asset_expiry_key(parsed.asset, parsed.end_date_utc.strftime("%Y-%m-%d"))
+            if (
+                self.cfg.max_open_positions_per_asset_expiry > 0
+                and open_asset_expiry_counts.get(ae_key, 0) >= self.cfg.max_open_positions_per_asset_expiry
+            ):
+                skip_counts["SKIP_STRIKE_CAP"] += 1
+                pending_skips.append(
+                    {
+                        "priority": 5,
+                        "action": "SKIP_STRIKE_CAP",
+                        "condition_id": rm.condition_id,
+                        "question": rm.question,
+                        "asset": parsed.asset,
+                        "market_type": parsed.market_type.value,
+                        "strike_label": parsed.strike_label,
+                        "end_date": parsed.end_date_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "note": (
+                            f"asset_expiry_strike_cap ({ae_key[0]} {ae_key[1]} "
+                            f">= {self.cfg.max_open_positions_per_asset_expiry})"
+                        ),
+                    }
+                )
+                continue
 
             ad = asset_data_map.get(parsed.asset)
             if ad is None or not ad.feed_ok:
@@ -323,6 +410,7 @@ class PolyCryptoBot:
                 min_iv=self.cfg.min_iv,
                 max_iv=self.cfg.max_iv,
                 max_front_expiry_fallback_days=self.cfg.max_front_expiry_fallback_days,
+                one_touch_atm_iv_weight=self.cfg.one_touch_atm_iv_weight,
             )
             if not pricing.ok or pricing.prob_yes is None or pricing.prob_no is None or pricing.iv_used is None:
                 act = pricing.skip_action or "SKIP_IV_UNAVAILABLE"
@@ -388,27 +476,34 @@ class PolyCryptoBot:
         for cand in clob_candidates:
             assert cand.pricing.prob_yes is not None and cand.pricing.prob_no is not None
             cur_asset_exp = asset_exp.get(cand.parsed.asset, 0.0)
+            mtype_str = cand.parsed.market_type.value
+            yes_dir = classify_position_direction(mtype_str, "YES")
+            no_dir = classify_position_direction(mtype_str, "NO")
             yes_eval = evaluate_side_entry(
                 side="YES",
                 asset=cand.parsed.asset,
                 book=books_by_token.get(cand.raw.yes_token_id),
                 p_side=cand.pricing.prob_yes,
-                current_equity_usd=realized_equity,
+                current_equity_usd=effective_equity,
                 cash_usd=cash_usd,
                 current_asset_exposure_usd=cur_asset_exp,
                 current_total_exposure_usd=total_exp,
                 cfg=self.cfg,
+                market_type=mtype_str,
+                current_direction_exposure_usd=direction_exp.get(yes_dir, 0.0),
             )
             no_eval = evaluate_side_entry(
                 side="NO",
                 asset=cand.parsed.asset,
                 book=books_by_token.get(cand.raw.no_token_id),
                 p_side=cand.pricing.prob_no,
-                current_equity_usd=realized_equity,
+                current_equity_usd=effective_equity,
                 cash_usd=cash_usd,
                 current_asset_exposure_usd=cur_asset_exp,
                 current_total_exposure_usd=total_exp,
                 cfg=self.cfg,
+                market_type=mtype_str,
+                current_direction_exposure_usd=direction_exp.get(no_dir, 0.0),
             )
             best = pick_best_side(yes_eval, no_eval)
             cand.best_eval = best
@@ -424,6 +519,7 @@ class PolyCryptoBot:
                 )
                 if should_queue:
                     prio_map = {
+                        "SKIP_DIRECTION_CAP": 6,
                         "SKIP_ASSET_CAP": 6,
                         "SKIP_SUSPECT_EDGE": 6,
                         "SKIP_SPREAD": 5,
@@ -464,31 +560,84 @@ class PolyCryptoBot:
             async with self._trade_lock:
                 state = await self.db.get_bot_state(self.cfg.bot_id)
                 if state and bool(state["is_active"]):
-                    snap_now = await self.compute_portfolio_snapshot(fetch_mtm_mid=False)
-                    realized_equity = float(snap_now["realized_equity_usd"])
+                    snap_now = await self.compute_portfolio_snapshot(fetch_mtm_mid=True)
+                    effective_equity = float(snap_now["effective_equity_usd"])
+                    mtm_drawdown_pct = float(snap_now["mtm_drawdown_pct"])
                     cash_usd = float(snap_now["cash_usd"])
                     total_exp, asset_exp = await self.db.get_exposure_summary(self.cfg.bot_id)
+                    _, open_asset_expiry_counts, direction_exp = self._build_open_risk_maps(
+                        snap_now["open_positions"]
+                    )
 
-                    for cand in eligible_candidates:
+                    mtm_stop_limit_pct = float(self.cfg.mtm_drawdown_stop_pct) * 100.0
+                    mtm_blocked = mtm_stop_limit_pct > 0.0 and mtm_drawdown_pct >= mtm_stop_limit_pct - 1e-9
+                    if mtm_blocked:
+                        logger.warning(
+                            "SOFT MTM STOP: плавающая просадка %.2f%% >= %.1f%% "
+                            "(mtm=$%.2f, peak=$%.2f, eff_eq=$%.2f) — новые входы временно заблокированы",
+                            mtm_drawdown_pct,
+                            mtm_stop_limit_pct,
+                            snap_now["mtm_mid_equity_usd"],
+                            snap_now["peak_equity_usd"],
+                            effective_equity,
+                        )
+                        skip_counts["SKIP_MTM_STOP"] += len(eligible_candidates)
+
+                    for cand in ([] if mtm_blocked else eligible_candidates):
                         if len(opened_trades) >= self.cfg.max_new_trades_per_cycle:
                             break
                         if await self.db.has_open_position_for_condition(self.cfg.bot_id, cand.raw.condition_id):
                             continue
                         assert cand.best_eval is not None and cand.pricing.iv_used is not None and cand.pricing.forward_used is not None
 
+                        ae_key = self._asset_expiry_key(
+                            cand.parsed.asset, cand.parsed.end_date_utc.strftime("%Y-%m-%d")
+                        )
+                        if (
+                            self.cfg.max_open_positions_per_asset_expiry > 0
+                            and open_asset_expiry_counts.get(ae_key, 0)
+                            >= self.cfg.max_open_positions_per_asset_expiry
+                        ):
+                            skip_counts["SKIP_STRIKE_CAP"] += 1
+                            pending_skips.append(
+                                {
+                                    "priority": 6,
+                                    "action": "SKIP_STRIKE_CAP",
+                                    "condition_id": cand.raw.condition_id,
+                                    "question": cand.raw.question,
+                                    "asset": cand.parsed.asset,
+                                    "market_type": cand.parsed.market_type.value,
+                                    "strike_label": cand.parsed.strike_label,
+                                    "end_date": cand.parsed.end_date_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                    "side": cand.best_eval.side,
+                                    "token_id": cand.best_token_id,
+                                    "spot_price": cand.asset_data.deribit_spot,
+                                    "iv_used": cand.pricing.iv_used,
+                                    "model_prob": cand.best_eval.p_side,
+                                    "market_vwap": cand.best_eval.vwap,
+                                    "net_edge": cand.best_eval.net_edge,
+                                    "note": f"recheck:asset_expiry_strike_cap ({ae_key[0]} {ae_key[1]})",
+                                }
+                            )
+                            continue
+
                         # Fresh CLOB book re-check before paper execution
                         fresh_book = await self.poly.get_orderbook(cand.best_token_id)
                         cur_asset_exp = asset_exp.get(cand.parsed.asset, 0.0)
+                        mtype_str = cand.parsed.market_type.value
+                        cand_dir = classify_position_direction(mtype_str, cand.best_eval.side)
                         final_eval = evaluate_side_entry(
                             side=cand.best_eval.side,
                             asset=cand.parsed.asset,
                             book=fresh_book,
                             p_side=cand.best_eval.p_side,
-                            current_equity_usd=realized_equity,
+                            current_equity_usd=effective_equity,
                             cash_usd=cash_usd,
                             current_asset_exposure_usd=cur_asset_exp,
                             current_total_exposure_usd=total_exp,
                             cfg=self.cfg,
+                            market_type=mtype_str,
+                            current_direction_exposure_usd=direction_exp.get(cand_dir, 0.0),
                         )
                         if (
                             not final_eval.eligible
@@ -519,7 +668,11 @@ class PolyCryptoBot:
                             )
                             continue
 
+                        stake_pct = (final_eval.size_usd / effective_equity * 100.0) if effective_equity > 0 else 0.0
                         note_parts = [
+                            f"eff_eq=${effective_equity:.2f}",
+                            f"size_pct={stake_pct:.2f}%",
+                            f"dir={final_eval.direction}",
                             f"spot={cand.asset_data.deribit_spot:.2f}",
                             f"fwd={cand.pricing.forward_used:.2f}",
                             f"iv={cand.pricing.iv_used*100:.1f}%",
@@ -527,6 +680,12 @@ class PolyCryptoBot:
                             f"depth=${final_eval.depth_usd:.0f}",
                             f"t={cand.parsed.hours_to_expiry:.1f}h",
                         ]
+                        if cand.pricing.d_sigma_dk is not None:
+                            note_parts.append(f"skew={cand.pricing.d_sigma_dk:.2e}")
+                        if cand.pricing.atm_iv_used is not None and cand.pricing.barrier_iv_raw is not None:
+                            note_parts.append(
+                                f"iv_blend={cand.pricing.atm_iv_used*100:.1f}%/{cand.pricing.barrier_iv_raw*100:.1f}%"
+                            )
 
                         pos_id, cash_after = await self.db.open_position_and_log_buy(
                             bot_id=self.cfg.bot_id,
@@ -557,6 +716,9 @@ class PolyCryptoBot:
                         cash_usd = cash_after
                         total_exp += final_eval.size_usd
                         asset_exp[cand.parsed.asset] = cur_asset_exp + final_eval.size_usd
+                        open_asset_expiry_counts[ae_key] += 1
+                        if final_eval.direction in direction_exp:
+                            direction_exp[final_eval.direction] += final_eval.size_usd
 
                         trade_info = {
                             "position_id": pos_id,
@@ -564,29 +726,36 @@ class PolyCryptoBot:
                             "market_type": cand.parsed.market_type.value,
                             "strike_label": cand.parsed.strike_label,
                             "side": final_eval.side,
+                            "direction": final_eval.direction,
                             "model_prob": round(final_eval.p_side, 4),
                             "vwap": round(final_eval.vwap, 4),
                             "net_edge": round(final_eval.net_edge, 4),
                             "iv": round(cand.pricing.iv_used, 4),
+                            "effective_equity_usd": round(effective_equity, 2),
                             "size_usd": round(final_eval.size_usd, 2),
+                            "size_pct": round(stake_pct, 2),
                             "shares": round(final_eval.shares, 4),
                         }
                         opened_trades.append(trade_info)
 
                         logger.info(
-                            "BUY #%d | %s %s %s [%s] | spot=$%.2f iv=%.1f%% | model=%.1f%% vs vwap=%.3f (eff=%.3f) edge=+%.2f%% | size=$%.2f shares=%.2f cash=$%.2f",
+                            "BUY #%d | %s %s %s [%s/%s] | spot=$%.2f iv=%.1f%% | model=%.1f%% vs vwap=%.3f (eff=%.3f) edge=+%.2f%% | "
+                            "eff_eq=$%.2f size=$%.2f (%.2f%%) shares=%.2f cash=$%.2f",
                             pos_id,
                             cand.parsed.asset,
                             cand.parsed.market_type.value,
                             cand.parsed.strike_label,
                             final_eval.side,
+                            final_eval.direction,
                             cand.asset_data.deribit_spot,
                             cand.pricing.iv_used * 100.0,
                             final_eval.p_side * 100.0,
                             final_eval.vwap,
                             final_eval.effective_price,
                             final_eval.net_edge * 100.0,
+                            effective_equity,
                             final_eval.size_usd,
+                            stake_pct,
                             final_eval.shares,
                             cash_after,
                         )
@@ -696,10 +865,107 @@ class PolyCryptoBot:
         return summary
 
     # ------------------------------------------------------------------
-    # Two-Circuit Resolver (every 180s: CLOB /markets/{cid} + Gamma closed=true)
+    # Two-Circuit Resolver & Early Take-Profit (every 180s)
     # ------------------------------------------------------------------
+    async def _maybe_take_profit_position(
+        self,
+        pos: dict[str, Any],
+        now_utc: datetime,
+    ) -> bool:
+        """Close eligible open position early into live CLOB bid if Take-Profit threshold is met.
+
+        Rules:
+          - EXPIRY_ABOVE / EXPIRY_BELOW: always eligible prior to resolution.
+          - ONE_TOUCH_UP / ONE_TOUCH_DOWN: eligible strictly when hours_to_expiry > take_profit_one_touch_min_hours (24h).
+          - Trigger: sell_vwap >= 2.2 * entry_vwap OR sell_vwap >= 0.85, and net_payout_usd > cost_usd.
+        """
+        mtype = str(pos.get("market_type") or "").strip().upper()
+        if mtype in ("ONE_TOUCH_UP", "ONE_TOUCH_DOWN"):
+            end_dt = self._parse_end_date_utc(pos.get("end_date"))
+            if end_dt is None:
+                return False
+            hours_left = (end_dt - now_utc).total_seconds() / 3600.0
+            if hours_left <= float(self.cfg.take_profit_one_touch_min_hours):
+                return False
+        elif mtype not in ("EXPIRY_ABOVE", "EXPIRY_BELOW"):
+            return False
+
+        tid = str(pos["token_id"])
+        shares = float(pos["shares"])
+        entry_vwap = float(pos["entry_vwap"])
+        cost_usd = float(pos["cost_usd"])
+        if shares <= 0.0:
+            return False
+
+        try:
+            book = await self.poly.get_orderbook(tid)
+        except PolymarketAPIError as exc:
+            logger.debug("Take-Profit /book error for %s: %s", tid[:16], exc)
+            return False
+
+        sell = simulate_sell_vwap(book, shares=shares, fee_rate=self.cfg.taker_fee_rate)
+        if not sell.ok or sell.vwap is None:
+            return False
+
+        hit_mult = entry_vwap > 0.0 and sell.vwap >= self.cfg.take_profit_multiplier * entry_vwap - 1e-9
+        hit_min_bid = sell.vwap >= self.cfg.take_profit_min_bid - 1e-9
+        if not (hit_mult or hit_min_bid):
+            return False
+        if sell.net_payout_usd <= cost_usd + 1e-6:
+            return False
+
+        trigger_tag = (
+            f"bid_mult ({sell.vwap:.3f} >= {self.cfg.take_profit_multiplier:.1f}x {entry_vwap:.3f})"
+            if hit_mult
+            else f"bid_floor ({sell.vwap:.3f} >= {self.cfg.take_profit_min_bid:.2f})"
+        )
+        note = f"early_take_profit:{trigger_tag};best_bid={sell.best_bid:.3f};fee=${sell.fee_usd:.2f}"
+
+        async with self._trade_lock:
+            current_open = await self.db.get_open_positions(self.cfg.bot_id)
+            if not any(int(p["id"]) == int(pos["id"]) for p in current_open):
+                return False
+            payout_usd, pnl_usd, cash_after = await self.db.close_position_take_profit(
+                bot_id=self.cfg.bot_id,
+                position=pos,
+                exit_vwap=sell.vwap,
+                net_payout_usd=sell.net_payout_usd,
+                fee_usd=sell.fee_usd,
+                note=note,
+            )
+            acc = await self.db.check_accounting(self.cfg.bot_id)
+            await self.db.set_meta(self.cfg.bot_id, "accounting_ok", "1" if acc["accounting_ok"] else "0")
+
+            logger.info(
+                "TAKE_PROFIT #%s | %s %s %s [%s] | entry=%.3f exit_bid_vwap=%.3f (%s) | "
+                "payout=$%.2f pnl=%+.2f$ | cash=$%.2f | accounting_ok=%s",
+                pos["id"],
+                pos["asset"],
+                mtype,
+                pos["strike_label"],
+                pos["side"],
+                entry_vwap,
+                sell.vwap,
+                trigger_tag,
+                payout_usd,
+                pnl_usd,
+                cash_after,
+                acc["accounting_ok"],
+            )
+            await self.tg.notify_resolve(
+                asset=str(pos["asset"]),
+                strike_label=f"{pos['strike_label']} [TP]",
+                side=str(pos["side"]),
+                settlement_price=sell.vwap,
+                payout_usd=payout_usd,
+                pnl_usd=pnl_usd,
+                cash_after=cash_after,
+            )
+        return True
+
     async def run_resolve_check_once(self) -> int:
         resolved_count = 0
+        now_utc = datetime.now(timezone.utc)
         try:
             open_positions = await self.db.get_open_positions(self.cfg.bot_id)
             if not open_positions:
@@ -728,6 +994,8 @@ class PolyCryptoBot:
                     )
 
                 if not is_res or settlement is None:
+                    if await self._maybe_take_profit_position(pos, now_utc):
+                        resolved_count += 1
                     continue
 
                 async with self._trade_lock:
@@ -885,16 +1153,24 @@ class PolyCryptoBot:
             except Exception as exc:
                 logger.warning("Geoblock check failed: %s", exc)
 
+            sizing_desc = (
+                f"percent {self.cfg.min_position_pct*100:.1f}%..{self.cfg.max_position_pct*100:.1f}% (no USD cap)"
+                if self.cfg.sizing_mode == "percent"
+                else f"fixed ${self.cfg.min_trade_usd:.0f}..${self.cfg.max_trade_usd:.0f}"
+            )
             logger.info(
-                "Запуск sim_poly_crypto (Paper Mode, deposit=$%.0f, scan=%ds, resolve=%ds, horizon=%.0fh..%.0fd, min_edge=%.1f%%, max_trade=$%.0f, caps=%s)",
+                "Запуск sim_poly_crypto (Paper Mode, deposit=$%.0f, scan=%ds, resolve=%ds, horizon=%.0fh..%.1fd, "
+                "min_edge=%.1f%%, sizing=%s, strike_cap=%d, dir_cap=%.0f%%, mtm_stop=%.0f%%)",
                 self.cfg.initial_balance_usd,
                 self.cfg.scan_interval_seconds,
                 self.cfg.resolve_interval_seconds,
                 self.cfg.min_hours_to_expiry,
                 self.cfg.max_days_to_expiry,
                 self.cfg.min_edge * 100.0,
-                self.cfg.max_trade_usd,
-                self.cfg.max_exposure_per_asset_usd,
+                sizing_desc,
+                self.cfg.max_open_positions_per_asset_expiry,
+                self.cfg.max_directional_exposure_share * 100.0,
+                self.cfg.mtm_drawdown_stop_pct * 100.0,
             )
 
             tasks = [

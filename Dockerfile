@@ -11,6 +11,7 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy application code
+COPY shared ./shared
 COPY src ./src
 COPY bot_poly_copy.py scanner.py config.json ./
 

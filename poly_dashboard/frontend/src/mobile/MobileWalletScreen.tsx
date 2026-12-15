@@ -56,9 +56,9 @@ export const MobileWalletScreen: React.FC<MobileWalletScreenProps> = ({
   const [proxyErr, setProxyErr] = useState<string | null>(null);
   const [showProxyEdit, setShowProxyEdit] = useState(false);
 
-  const [maxTrade, setMaxTrade] = useState(String(walletData?.limits.max_trade_usd ?? 15));
-  const [dailyStop, setDailyStop] = useState(String(walletData?.limits.daily_stop_loss_usd ?? 50));
-  const [maxUtil, setMaxUtil] = useState(String(walletData?.limits.max_utilization_pct ?? 50));
+  const [maxTrade, setMaxTrade] = useState(String(walletData?.limits.max_trade_pct ?? 3));
+  const [dailyStop, setDailyStop] = useState(String(walletData?.limits.daily_stop_loss_pct ?? 15));
+  const [maxUtil, setMaxUtil] = useState(String(walletData?.limits.max_utilization_pct ?? 60));
   const [allowedStrats, setAllowedStrats] = useState<string[]>(
     walletData?.limits.allowed_strategies ?? ['poly_weather', 'poly_copy']
   );
@@ -79,8 +79,8 @@ export const MobileWalletScreen: React.FC<MobileWalletScreenProps> = ({
       setStatus(next);
       onWalletUpdated(next);
       if (next.wallet_address) setAddressInput(next.wallet_address);
-      setMaxTrade(String(next.limits.max_trade_usd));
-      setDailyStop(String(next.limits.daily_stop_loss_usd));
+      setMaxTrade(String(next.limits.max_trade_pct));
+      setDailyStop(String(next.limits.daily_stop_loss_pct));
       setMaxUtil(String(next.limits.max_utilization_pct));
       setAllowedStrats(next.limits.allowed_strategies);
     },
@@ -166,8 +166,8 @@ export const MobileWalletScreen: React.FC<MobileWalletScreenProps> = ({
     setLimitsErr(null);
     try {
       const res = await updateWalletLimitsApi({
-        max_trade_usd: Number(maxTrade),
-        daily_stop_loss_usd: Number(dailyStop),
+        max_trade_pct: Number(maxTrade),
+        daily_stop_loss_pct: Number(dailyStop),
         max_utilization_pct: Number(maxUtil),
         allowed_strategies: allowedStrats,
       });
@@ -503,11 +503,14 @@ export const MobileWalletScreen: React.FC<MobileWalletScreenProps> = ({
           <div className="grid grid-cols-2 gap-2.5">
             <div>
               <label className="block text-[11.5px] font-medium m-text-muted mb-1">
-                {w.maxTradeLabel} ($)
+                {w.maxTradeLabel}
               </label>
               <input
                 type="number"
                 inputMode="decimal"
+                min={0.5}
+                max={25}
+                step="0.5"
                 value={maxTrade}
                 onChange={(e) => setMaxTrade(e.target.value)}
                 className="m-input tabular-nums font-semibold"
@@ -515,11 +518,14 @@ export const MobileWalletScreen: React.FC<MobileWalletScreenProps> = ({
             </div>
             <div>
               <label className="block text-[11.5px] font-medium m-text-muted mb-1">
-                {w.dailyStopLabel} ($)
+                {w.dailyStopLabel}
               </label>
               <input
                 type="number"
                 inputMode="decimal"
+                min={1}
+                max={50}
+                step="1"
                 value={dailyStop}
                 onChange={(e) => setDailyStop(e.target.value)}
                 className="m-input tabular-nums font-semibold"
@@ -529,11 +535,14 @@ export const MobileWalletScreen: React.FC<MobileWalletScreenProps> = ({
 
           <div>
             <label className="block text-[11.5px] font-medium m-text-muted mb-1">
-              {w.maxUtilLabel} (%)
+              {w.maxUtilLabel}
             </label>
             <input
               type="number"
               inputMode="decimal"
+              min={5}
+              max={100}
+              step="5"
               value={maxUtil}
               onChange={(e) => setMaxUtil(e.target.value)}
               className="m-input tabular-nums font-semibold"

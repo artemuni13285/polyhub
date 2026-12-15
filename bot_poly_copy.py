@@ -45,17 +45,66 @@ from src.telegram_bot import (
     short_addr,
 )
 
-# Ensure shared/clob_executor is importable both in Docker (/app/shared) and local repo root
+# Ensure shared modules are importable both in Docker (/app/shared) and local repo root
 _REPO_ROOT = Path(__file__).resolve().parent
 if (_REPO_ROOT / "shared").is_dir() and str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from shared.clob_executor import (  # noqa: E402
-    ClobExecutor,
-    ClobExecutorConfig,
-    load_live_credentials,
-    mask_proxy_url,
-)
+try:
+    from shared.clob_executor import (  # noqa: E402
+        ClobExecutor,
+        ClobExecutorConfig,
+        load_live_credentials,
+        load_wallet_guardrails,
+        mask_proxy_url,
+    )
+    from shared.sizing_core import (  # noqa: E402
+        compute_effective_equity,
+        resolve_percent_order_usd,
+    )
+except ImportError:  # pragma: no cover - fallback for standalone Paper Docker builds without shared/
+    ClobExecutor = None  # type: ignore[assignment,misc]
+    ClobExecutorConfig = None  # type: ignore[assignment,misc]
+    load_live_credentials = None  # type: ignore[assignment]
+    load_wallet_guardrails = None  # type: ignore[assignment]
+
+    def mask_proxy_url(raw: str | None) -> str:  # type: ignore[misc]
+        return "***" if raw else ""
+
+    def compute_effective_equity(  # type: ignore[misc]
+        cash_usd: float, open_cost_usd: float, open_mtm_value_usd: float | None = None
+    ) -> float:
+        realized = max(0.0, float(cash_usd) + float(open_cost_usd))
+        if open_mtm_value_usd is None:
+            return realized
+        return min(realized, max(0.0, float(cash_usd) + float(open_mtm_value_usd)))
+
+    @dataclass(frozen=True, slots=True)
+    class _FallbackPctRes:
+        ok: bool
+        order_usd: float
+        effective_equity_usd: float
+        stake_pct: float
+        reason: str = "ok"
+
+    def resolve_percent_order_usd(  # type: ignore[misc]
+        *,
+        effective_equity_usd: float,
+        target_pct: float,
+        min_order_usd: float = 5.0,
+        min_order_max_equity_pct: float = 0.05,
+        hard_max_order_usd: float | None = None,
+    ) -> _FallbackPctRes:
+        eq = float(effective_equity_usd)
+        if eq <= 0.0:
+            return _FallbackPctRes(False, 0.0, 0.0, 0.0, "non_positive_effective_equity")
+        if min_order_usd > 0.0 and min_order_max_equity_pct > 0.0 and min_order_usd > min_order_max_equity_pct * eq + 1e-9:
+            return _FallbackPctRes(False, 0.0, eq, 0.0, "min_order_exceeds_5pct_equity")
+        order = max(min_order_usd, eq * target_pct)
+        if hard_max_order_usd is not None and hard_max_order_usd > 0:
+            order = min(order, hard_max_order_usd)
+        order = round(order, 2)
+        return _FallbackPctRes(order > 0, order, eq, order / eq if eq > 0 else 0.0, "ok")
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -191,6 +240,69 @@ def evaluate_sell_slippage(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class CopySizingPlan:
+    ok: bool
+    effective_equity_usd: float
+    order_usd: float
+    stake_pct: float
+    max_usd_per_market: float
+    max_total_open_usd: float
+    min_cash_reserve_usd: float
+    reason: str = "ok"
+
+
+def compute_copy_sizing(effective_equity_usd: float, cfg: BotConfig) -> CopySizingPlan:
+    """Compute order size & portfolio caps dynamically (% mode) or statically (legacy fixed mode)."""
+    eq = max(0.0, float(effective_equity_usd))
+    if str(getattr(cfg, "sizing_mode", "fixed")).strip().lower() == "percent":
+        hard_cap = cfg.hard_max_order_usd
+        if hard_cap is None and cfg.max_order_usd is not None and cfg.max_order_usd > 0:
+            hard_cap = cfg.max_order_usd
+        res = resolve_percent_order_usd(
+            effective_equity_usd=eq,
+            target_pct=cfg.trade_size_pct,
+            min_order_usd=cfg.min_order_usd,
+            min_order_max_equity_pct=cfg.min_order_max_equity_pct,
+            hard_max_order_usd=hard_cap,
+        )
+        if not res.ok:
+            return CopySizingPlan(
+                ok=False,
+                effective_equity_usd=eq,
+                order_usd=0.0,
+                stake_pct=0.0,
+                max_usd_per_market=0.0,
+                max_total_open_usd=round(eq * cfg.max_total_open_pct, 2),
+                min_cash_reserve_usd=round(eq * cfg.min_cash_reserve_pct, 2),
+                reason=res.reason,
+            )
+        mkt_cap = round(max(res.order_usd, eq * cfg.max_usd_per_market_pct), 2)
+        return CopySizingPlan(
+            ok=True,
+            effective_equity_usd=eq,
+            order_usd=res.order_usd,
+            stake_pct=res.stake_pct,
+            max_usd_per_market=mkt_cap,
+            max_total_open_usd=round(eq * cfg.max_total_open_pct, 2),
+            min_cash_reserve_usd=round(eq * cfg.min_cash_reserve_pct, 2),
+            reason="ok",
+        )
+
+    order_usd = round(float(cfg.trade_size_usd), 2)
+    stake_pct = (order_usd / eq) if eq > 0.0 else 0.0
+    return CopySizingPlan(
+        ok=order_usd > 0.0,
+        effective_equity_usd=eq,
+        order_usd=order_usd,
+        stake_pct=stake_pct,
+        max_usd_per_market=float(cfg.effective_max_usd_per_market),
+        max_total_open_usd=float(cfg.max_total_open_usd),
+        min_cash_reserve_usd=float(cfg.min_cash_reserve_usd),
+        reason="ok" if order_usd > 0.0 else "zero_order_size",
+    )
+
+
 @dataclass(slots=True)
 class PositionValuation:
     position: Position
@@ -232,19 +344,34 @@ class PolyCopyBot:
         if executor is not None:
             self.executor: ClobExecutor | None = executor
         elif cfg.execution_mode in ("LIVE_DRY_RUN", "MICRO_LIVE"):
+            if ClobExecutor is None or ClobExecutorConfig is None or load_live_credentials is None:
+                raise RuntimeError("shared.clob_executor is required for Live execution mode")
             creds = load_live_credentials()
+            guardrails = load_wallet_guardrails() if load_wallet_guardrails is not None else None
             eff_proxy = cfg.proxy_url or creds.proxy_url
             if eff_proxy and not cfg.proxy_url:
                 cfg.proxy_url = eff_proxy
                 self.api = PolymarketClient(timeout=15.0, max_retries=2, proxy_url=eff_proxy)
-            hard_cap = cfg.max_order_usd if cfg.max_order_usd > 0 else max(cfg.trade_size_usd * 1.5, 10.0)
+            # No fixed upper dollar cap in percent mode (hard_max_order_usd is None)
+            hard_cap: float | None = None
+            if cfg.sizing_mode != "percent":
+                if cfg.hard_max_order_usd is not None and cfg.hard_max_order_usd > 0:
+                    hard_cap = cfg.hard_max_order_usd
+                elif cfg.max_order_usd is not None and cfg.max_order_usd > 0:
+                    hard_cap = cfg.max_order_usd
+            elif cfg.hard_max_order_usd is not None and cfg.hard_max_order_usd > 0:
+                hard_cap = cfg.hard_max_order_usd
+
             self.executor = ClobExecutor(
                 ClobExecutorConfig(
                     execution_mode=cfg.execution_mode,
                     proxy_url=eff_proxy,
                     require_proxy=True,
                     min_shares=max(5.0, cfg.min_sell_shares),
+                    min_order_usd=cfg.min_order_usd,
                     max_order_usd=hard_cap,
+                    max_order_pct=guardrails.max_trade_pct if guardrails is not None else 3.0,
+                    min_order_max_equity_pct=cfg.min_order_max_equity_pct,
                     fee_rate_bps=int(round(cfg.fee_rate * 10_000)),
                     max_consecutive_errors=cfg.max_consecutive_api_errors,
                 ),
@@ -260,6 +387,8 @@ class PolyCopyBot:
         self._in_flight_market_buys: dict[str, int] = {}
         self._in_flight_market_usd: dict[str, float] = {}
         self._last_buy_monotonic: dict[tuple[str, str], float] = {}
+        self._whale_cap_log_state: dict[tuple[str, str], tuple[float, int]] = {}
+        self._mtm_bid_cache: dict[str, tuple[float, float]] = {}
         self._config_mtime: float | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._consecutive_api_errors: int = 0
@@ -314,9 +443,16 @@ class PolyCopyBot:
         except OSError:
             self._config_mtime = None
 
+        sizing_desc = (
+            f"percent ({self.cfg.trade_size_pct*100:.1f}%, mkt={self.cfg.max_usd_per_market_pct*100:.1f}%, "
+            f"open={self.cfg.max_total_open_pct*100:.0f}%, cash_res={self.cfg.min_cash_reserve_pct*100:.0f}%, "
+            f"floor=${self.cfg.min_order_usd:.2f}, hard_cap={self.cfg.hard_max_order_usd})"
+            if self.cfg.sizing_mode == "percent"
+            else f"fixed (${self.cfg.trade_size_usd:.2f}, max_mkt=${self.cfg.effective_max_usd_per_market:.2f})"
+        )
         logger.info(
             "Инициализировано состояние бота %s [mode=%s, proxy=%s]: cash=$%.2f, peak=$%.2f, active=%s, wallets=%d, "
-            "trade_size=$%.2f, max_per_market=%dx/$%.2f, dedup=%.0fs, max_open_per_whale=%d, poll=%.1fs (step=%.2fs)",
+            "sizing=%s, max_buys_per_mkt=%dx, dedup=%.0fs, max_open_per_whale=%d, poll=%.1fs (step=%.2fs)",
             state.bot_id,
             self.cfg.execution_mode,
             mask_proxy_url(self.cfg.proxy_url) or "direct",
@@ -324,9 +460,8 @@ class PolyCopyBot:
             state.peak_equity_usd,
             state.is_active,
             len(wallets),
-            self.cfg.trade_size_usd,
+            sizing_desc,
             self.cfg.max_buys_per_market,
-            self.cfg.effective_max_usd_per_market,
             self.cfg.market_dedup_cooldown_sec,
             self.cfg.max_open_positions_per_whale,
             self.cfg.poll_interval_sec,
@@ -769,16 +904,97 @@ class PolyCopyBot:
 
         return True, "ok"
 
+    async def _compute_effective_equity_usd(self, *, cache_ttl_sec: float = 30.0) -> float:
+        """Compute conservative effective_equity = min(realized_equity, mtm_equity).
+
+        Uses a short-TTL bid cache + concurrent orderbook fetches so whale copy latency stays low.
+        In legacy fixed mode, returns realized_equity without issuing extra orderbook calls.
+        """
+        state = await self.db.get_bot_state(self.cfg.bot_id)
+        if state is None:
+            return 0.0
+        open_positions = await self.db.get_open_positions(self.cfg.bot_id)
+        if not open_positions:
+            return max(0.0, float(state.cash_usd))
+
+        open_cost = sum(float(p.cost_usd) for p in open_positions)
+        if str(getattr(self.cfg, "sizing_mode", "fixed")).strip().lower() != "percent":
+            return max(0.0, float(state.cash_usd) + open_cost)
+
+        now = time.monotonic()
+        missing_tokens: list[str] = []
+        unique_tokens = {p.token_id for p in open_positions}
+        for tid in unique_tokens:
+            cached = self._mtm_bid_cache.get(tid)
+            if cached is None or (now - cached[0]) >= cache_ttl_sec:
+                missing_tokens.append(tid)
+
+        if missing_tokens:
+            async def _fetch_bid(tid: str) -> tuple[str, float | None]:
+                try:
+                    book = await self.api.get_orderbook(tid)
+                    return tid, get_best_bid(book)
+                except Exception:
+                    return tid, None
+
+            results = await asyncio.gather(*(_fetch_bid(t) for t in missing_tokens))
+            for tid, bid in results:
+                if bid is not None:
+                    self._mtm_bid_cache[tid] = (now, bid)
+
+        open_mtm = 0.0
+        for pos in open_positions:
+            cached = self._mtm_bid_cache.get(pos.token_id)
+            mark_px = cached[1] if cached is not None else float(pos.avg_entry_price)
+            open_mtm += float(pos.shares) * mark_px
+
+        return compute_effective_equity(state.cash_usd, open_cost, open_mtm)
+
+    def _should_log_whale_cap(
+        self,
+        wallet_addr: str,
+        condition_id: str,
+        *,
+        now_mono: float | None = None,
+    ) -> tuple[bool, int]:
+        """Throttle noisy SKIP_WHALE_CAP Docker logs per (whale, condition_id) while preserving counts.
+
+        Returns (should_emit_log, suppressed_count_since_last_log).
+        """
+        throttle = float(getattr(self.cfg, "whale_cap_log_throttle_sec", 1200.0) or 0.0)
+        if throttle <= 0.0:
+            return True, 0
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        key = (wallet_addr.strip().lower(), str(condition_id).strip().lower())
+        entry = self._whale_cap_log_state.get(key)
+        if entry is None:
+            self._whale_cap_log_state[key] = (now, 0)
+            if len(self._whale_cap_log_state) > 2000:
+                cutoff = now - throttle * 2.0
+                self._whale_cap_log_state = {
+                    k: v for k, v in self._whale_cap_log_state.items() if v[0] >= cutoff
+                }
+            return True, 0
+
+        last_ts, suppressed = entry
+        if (now - last_ts) >= throttle:
+            self._whale_cap_log_state[key] = (now, 0)
+            return True, suppressed
+
+        self._whale_cap_log_state[key] = (last_ts, suppressed + 1)
+        return False, suppressed + 1
+
     async def _check_market_cap(
         self,
         condition_id: str,
         order_usd: float,
         *,
         include_in_flight: bool = True,
+        max_usd_override: float | None = None,
     ) -> tuple[bool, str]:
         """Enforce hard per-market limits: max_buys_per_market and max_usd_per_market."""
         max_buys = int(self.cfg.max_buys_per_market or 0)
-        max_usd = float(self.cfg.effective_max_usd_per_market)
+        max_usd = float(max_usd_override) if max_usd_override is not None else float(self.cfg.effective_max_usd_per_market)
 
         db_buys = await self.db.get_market_open_buy_count(self.cfg.bot_id, condition_id)
         db_cost = await self.db.get_market_open_cost(self.cfg.bot_id, condition_id)
@@ -805,6 +1021,8 @@ class PolyCopyBot:
         condition_id: str,
         wallet_price: float,
         whale_usdc: float,
+        *,
+        sizing: CopySizingPlan | None = None,
     ) -> tuple[bool, str]:
         state = await self.db.get_bot_state(self.cfg.bot_id)
         if state is None or not state.is_active:
@@ -821,19 +1039,26 @@ class PolyCopyBot:
                 f"[${self.cfg.min_whale_price:.2f}, ${self.cfg.max_whale_price:.2f}])",
             )
 
+        plan = sizing
+        if plan is None:
+            eff_eq = await self._compute_effective_equity_usd()
+            plan = compute_copy_sizing(eff_eq, self.cfg)
+        if not plan.ok:
+            return False, plan.reason
+
         total_open = await self.db.get_total_open_cost(self.cfg.bot_id)
-        if total_open + self.cfg.trade_size_usd > self.cfg.max_total_open_usd + 1e-9:
+        if total_open + plan.order_usd > plan.max_total_open_usd + 1e-9:
             return (
                 False,
-                f"max_open_limit (${total_open:.2f} + ${self.cfg.trade_size_usd:.2f} > "
-                f"${self.cfg.max_total_open_usd:.2f})",
+                f"max_open_limit (${total_open:.2f} + ${plan.order_usd:.2f} > "
+                f"${plan.max_total_open_usd:.2f})",
             )
 
-        if state.cash_usd - self.cfg.trade_size_usd < self.cfg.min_cash_reserve_usd - 1e-9:
+        if state.cash_usd - plan.order_usd < plan.min_cash_reserve_usd - 1e-9:
             return (
                 False,
-                f"cash_reserve_limit (cash=${state.cash_usd:.2f} - ${self.cfg.trade_size_usd:.2f} < "
-                f"${self.cfg.min_cash_reserve_usd:.2f})",
+                f"cash_reserve_limit (cash=${state.cash_usd:.2f} - ${plan.order_usd:.2f} < "
+                f"${plan.min_cash_reserve_usd:.2f})",
             )
 
         return True, "ok"
@@ -970,18 +1195,27 @@ class PolyCopyBot:
                 note=cap_reason,
             )
             if inserted:
-                logger.info(
-                    "SKIP_WHALE_CAP [%s] %s (%s) @ $%.4f ($%.0f): %s",
-                    wallet.label,
-                    question[:50],
-                    outcome,
-                    wallet_price,
-                    whale_usdc,
-                    cap_reason,
-                )
+                should_log, suppressed = self._should_log_whale_cap(wallet.address, condition_id)
+                if should_log:
+                    sup_txt = f" (+{suppressed} suppressed)" if suppressed > 0 else ""
+                    logger.info(
+                        "SKIP_WHALE_CAP [%s] %s (%s) @ $%.4f ($%.0f): %s%s",
+                        wallet.label,
+                        question[:50],
+                        outcome,
+                        wallet_price,
+                        whale_usdc,
+                        cap_reason,
+                        sup_txt,
+                    )
             return
 
-        passed, reason = await self._check_buy_filters(condition_id, wallet_price, whale_usdc)
+        eff_eq = await self._compute_effective_equity_usd()
+        sizing = compute_copy_sizing(eff_eq, self.cfg)
+
+        passed, reason = await self._check_buy_filters(
+            condition_id, wallet_price, whale_usdc, sizing=sizing
+        )
         if not passed:
             inserted = await self.db.record_skip(
                 bot_id=self.cfg.bot_id,
@@ -1040,7 +1274,10 @@ class PolyCopyBot:
             return
 
         mkt_ok, mkt_reason = await self._check_market_cap(
-            condition_id, self.cfg.trade_size_usd, include_in_flight=True
+            condition_id,
+            sizing.order_usd,
+            include_in_flight=True,
+            max_usd_override=sizing.max_usd_per_market,
         )
         if not mkt_ok:
             inserted = await self.db.record_skip(
@@ -1119,7 +1356,10 @@ class PolyCopyBot:
             return
 
         mkt_ok2, mkt_reason2 = await self._check_market_cap(
-            condition_id, self.cfg.trade_size_usd, include_in_flight=True
+            condition_id,
+            sizing.order_usd,
+            include_in_flight=True,
+            max_usd_override=sizing.max_usd_per_market,
         )
         if not mkt_ok2:
             await self.db.record_skip(
@@ -1138,20 +1378,24 @@ class PolyCopyBot:
             )
             return
 
+        reserved_usd = sizing.order_usd
         wt_key = (wallet.address.lower(), str(token_id))
         self._in_flight_txs.add(tx_hash)
         self._in_flight_wallet_tokens[wt_key] = time.monotonic()
         self._in_flight_market_buys[condition_id] = self._in_flight_market_buys.get(condition_id, 0) + 1
         self._in_flight_market_usd[condition_id] = (
-            self._in_flight_market_usd.get(condition_id, 0.0) + self.cfg.trade_size_usd
+            self._in_flight_market_usd.get(condition_id, 0.0) + reserved_usd
         )
         logger.info(
-            "Сигнал BUY от %s: %s [%s] whale=$%.0f @ $%.4f — ждём %.1f сек...",
+            "Сигнал BUY от %s: %s [%s] whale=$%.0f @ $%.4f | eq=$%.2f stake=$%.2f (%.2f%%) — ждём %.1f сек...",
             wallet.label,
             question[:55],
             outcome,
             whale_usdc,
             wallet_price,
+            sizing.effective_equity_usd,
+            sizing.order_usd,
+            sizing.stake_pct * 100.0,
             self.cfg.reaction_delay_sec,
         )
         self._spawn_bg_task(
@@ -1165,6 +1409,7 @@ class PolyCopyBot:
                 wallet_price=wallet_price,
                 whale_usdc=whale_usdc,
                 reserved_in_flight=True,
+                reserved_order_usd=reserved_usd,
             )
         )
 
@@ -1179,12 +1424,36 @@ class PolyCopyBot:
         wallet_price: float,
         whale_usdc: float,
         reserved_in_flight: bool = False,
+        reserved_order_usd: float | None = None,
     ) -> None:
         wt_key = (wallet.address.lower(), str(token_id))
+        release_usd = float(reserved_order_usd) if reserved_order_usd is not None else float(self.cfg.trade_size_usd)
         try:
             await self._sleep_cancelable(self.cfg.reaction_delay_sec)
             if self.stop_event.is_set():
                 return
+
+            eff_eq = await self._compute_effective_equity_usd()
+            sizing = compute_copy_sizing(eff_eq, self.cfg)
+            if not sizing.ok:
+                await self.db.record_skip(
+                    bot_id=self.cfg.bot_id,
+                    action="SKIP_FILTER",
+                    source_wallet=wallet.address,
+                    tx_hash=tx_hash,
+                    market_question=question,
+                    token_id=token_id,
+                    outcome=outcome,
+                    wallet_price=wallet_price,
+                    sim_price=None,
+                    slippage_pct=None,
+                    size_usd=0.0,
+                    note=f"post_delay_{sizing.reason}",
+                )
+                logger.info("SKIP_FILTER (после задержки) %s: %s", question[:50], sizing.reason)
+                return
+
+            order_usd = sizing.order_usd
 
             try:
                 book = await self.api.get_orderbook(token_id)
@@ -1205,7 +1474,7 @@ class PolyCopyBot:
                     wallet_price=wallet_price,
                     sim_price=None,
                     slippage_pct=None,
-                    size_usd=self.cfg.trade_size_usd,
+                    size_usd=order_usd,
                     note="orderbook_404_unavailable",
                 )
                 logger.info("SKIP_SLIPPAGE (404 стакан): %s [%s]", question[:50], outcome)
@@ -1213,7 +1482,7 @@ class PolyCopyBot:
 
             sim = simulate_buy_from_book(
                 book=book,
-                order_usd=self.cfg.trade_size_usd,
+                order_usd=order_usd,
                 wallet_price=wallet_price,
                 fee_rate=self.cfg.fee_rate,
                 max_slippage_pct=self.cfg.max_slippage_pct,
@@ -1232,7 +1501,7 @@ class PolyCopyBot:
                     wallet_price=wallet_price,
                     sim_price=sim.vwap_price,
                     slippage_pct=sim.slippage_pct,
-                    size_usd=self.cfg.trade_size_usd,
+                    size_usd=order_usd,
                     note=sim.reason,
                 )
                 logger.info(
@@ -1266,7 +1535,7 @@ class PolyCopyBot:
                         wallet_price=wallet_price,
                         sim_price=sim.vwap_price,
                         slippage_pct=sim.slippage_pct,
-                        size_usd=self.cfg.trade_size_usd,
+                        size_usd=order_usd,
                         note=opp_note,
                     )
                     logger.info(
@@ -1293,7 +1562,7 @@ class PolyCopyBot:
                         wallet_price=wallet_price,
                         sim_price=sim.vwap_price,
                         slippage_pct=sim.slippage_pct,
-                        size_usd=self.cfg.trade_size_usd,
+                        size_usd=order_usd,
                         note=f"post_delay_{cross_opp.note}",
                     )
                     logger.info(
@@ -1318,19 +1587,25 @@ class PolyCopyBot:
                         wallet_price=wallet_price,
                         sim_price=sim.vwap_price,
                         slippage_pct=sim.slippage_pct,
-                        size_usd=self.cfg.trade_size_usd,
+                        size_usd=order_usd,
                         note=f"post_delay_{cap_reason}",
                     )
-                    logger.info(
-                        "SKIP_WHALE_CAP (после задержки) [%s] %s (%s): %s",
-                        wallet.label,
-                        question[:50],
-                        outcome,
-                        cap_reason,
-                    )
+                    should_log, suppressed = self._should_log_whale_cap(wallet.address, condition_id)
+                    if should_log:
+                        sup_txt = f" (+{suppressed} suppressed)" if suppressed > 0 else ""
+                        logger.info(
+                            "SKIP_WHALE_CAP (после задержки) [%s] %s (%s): %s%s",
+                            wallet.label,
+                            question[:50],
+                            outcome,
+                            cap_reason,
+                            sup_txt,
+                        )
                     return
 
-                passed, reason = await self._check_buy_filters(condition_id, wallet_price, whale_usdc)
+                passed, reason = await self._check_buy_filters(
+                    condition_id, wallet_price, whale_usdc, sizing=sizing
+                )
                 if not passed:
                     await self.db.record_skip(
                         bot_id=self.cfg.bot_id,
@@ -1343,7 +1618,7 @@ class PolyCopyBot:
                         wallet_price=wallet_price,
                         sim_price=sim.vwap_price,
                         slippage_pct=sim.slippage_pct,
-                        size_usd=self.cfg.trade_size_usd,
+                        size_usd=order_usd,
                         note=f"post_delay_{reason}",
                     )
                     logger.info("SKIP_FILTER (после задержки) %s: %s", question[:50], reason)
@@ -1364,7 +1639,7 @@ class PolyCopyBot:
                         wallet_price=wallet_price,
                         sim_price=sim.vwap_price,
                         slippage_pct=sim.slippage_pct,
-                        size_usd=self.cfg.trade_size_usd,
+                        size_usd=order_usd,
                         note=f"post_delay_{dedup_reason}",
                     )
                     logger.info(
@@ -1377,7 +1652,10 @@ class PolyCopyBot:
                     return
 
                 mkt_ok, mkt_reason = await self._check_market_cap(
-                    condition_id, sim.gross_usd, include_in_flight=False
+                    condition_id,
+                    sim.gross_usd,
+                    include_in_flight=False,
+                    max_usd_override=sizing.max_usd_per_market,
                 )
                 if not mkt_ok:
                     await self.db.record_skip(
@@ -1391,7 +1669,7 @@ class PolyCopyBot:
                         wallet_price=wallet_price,
                         sim_price=sim.vwap_price,
                         slippage_pct=sim.slippage_pct,
-                        size_usd=self.cfg.trade_size_usd,
+                        size_usd=order_usd,
                         note=f"post_delay_{mkt_reason}",
                     )
                     logger.info(
@@ -1407,7 +1685,15 @@ class PolyCopyBot:
                 exec_gross_usd = sim.gross_usd
                 exec_shares = sim.shares
                 exec_fee_usd = sim.fee_usd
-                exec_note = f"levels={sim.levels_used}, whale_usd={whale_usdc:.2f}"
+                stake_pct_actual = (
+                    (exec_gross_usd / sizing.effective_equity_usd * 100.0)
+                    if sizing.effective_equity_usd > 0
+                    else 0.0
+                )
+                exec_note = (
+                    f"eq=${sizing.effective_equity_usd:.2f};pct={stake_pct_actual:.2f}%;"
+                    f"levels={sim.levels_used}, whale_usd={whale_usdc:.2f}"
+                )
 
                 if self.executor is not None:
                     order_res = await self.executor.place_order(
@@ -1417,6 +1703,7 @@ class PolyCopyBot:
                         size_usd=sim.gross_usd,
                         order_type=self.cfg.live_order_type,
                         market_label=question,
+                        effective_equity_usd=sizing.effective_equity_usd,
                     )
                     if order_res.kill_switch_triggered:
                         await self.db.set_bot_active(
@@ -1437,7 +1724,7 @@ class PolyCopyBot:
                             wallet_price=wallet_price,
                             sim_price=sim.vwap_price,
                             slippage_pct=sim.slippage_pct,
-                            size_usd=self.cfg.trade_size_usd,
+                            size_usd=order_usd,
                             note=f"clob_{order_res.reason}: {order_res.error}",
                         )
                         logger.warning(
@@ -1474,9 +1761,9 @@ class PolyCopyBot:
                     shares=exec_shares,
                     fee_usd=exec_fee_usd,
                     max_buys_per_market=self.cfg.max_buys_per_market,
-                    max_usd_per_market=self.cfg.effective_max_usd_per_market,
-                    max_total_open_usd=self.cfg.max_total_open_usd,
-                    min_cash_reserve_usd=self.cfg.min_cash_reserve_usd,
+                    max_usd_per_market=sizing.max_usd_per_market,
+                    max_total_open_usd=sizing.max_total_open_usd,
+                    min_cash_reserve_usd=sizing.min_cash_reserve_usd,
                     dedup_cooldown_sec=self.cfg.market_dedup_cooldown_sec,
                     note=exec_note,
                     execution_status=self._execution_status_label,
@@ -1494,7 +1781,7 @@ class PolyCopyBot:
                         wallet_price=wallet_price,
                         sim_price=sim.vwap_price,
                         slippage_pct=sim.slippage_pct,
-                        size_usd=self.cfg.trade_size_usd,
+                        size_usd=order_usd,
                         note=f"atomic_{reject_reason}",
                     )
                     logger.info(
@@ -1511,16 +1798,18 @@ class PolyCopyBot:
                     self._last_buy_monotonic[wt_key] = time.monotonic()
                     logger.info(
                         "EXECUTED BUY [%s] %s [%s]: whale=$%.4f -> vwap=$%.4f (%+.2f%%) "
-                        "shares=%.2f cost=$%.2f fee=$%.2f cash=$%.2f",
+                        "eq=$%.2f stake=$%.2f (%.2f%%) shares=%.2f fee=$%.2f cash=$%.2f",
                         wallet.label,
                         question[:50],
                         outcome,
                         wallet_price,
-                        sim.vwap_price,
+                        exec_price,
                         sim.slippage_pct,
-                        sim.shares,
-                        sim.gross_usd,
-                        sim.fee_usd,
+                        sizing.effective_equity_usd,
+                        exec_gross_usd,
+                        stake_pct_actual,
+                        exec_shares,
+                        exec_fee_usd,
                         new_cash,
                     )
                     await self.tg.notify_buy(
@@ -1529,11 +1818,11 @@ class PolyCopyBot:
                         wallet_label=wallet.label,
                         wallet_addr=wallet.address,
                         wallet_price=wallet_price,
-                        sim_price=sim.vwap_price,
+                        sim_price=exec_price,
                         slippage_pct=sim.slippage_pct,
-                        size_usd=sim.gross_usd,
-                        shares=sim.shares,
-                        fee_usd=sim.fee_usd,
+                        size_usd=exec_gross_usd,
+                        shares=exec_shares,
+                        fee_usd=exec_fee_usd,
                         cash_after=new_cash,
                     )
         finally:
@@ -1545,7 +1834,7 @@ class PolyCopyBot:
                     self._in_flight_market_buys.pop(condition_id, None)
                 else:
                     self._in_flight_market_buys[condition_id] = rem_buys
-                rem_usd = self._in_flight_market_usd.get(condition_id, 0.0) - self.cfg.trade_size_usd
+                rem_usd = self._in_flight_market_usd.get(condition_id, 0.0) - release_usd
                 if rem_usd <= 1e-6:
                     self._in_flight_market_usd.pop(condition_id, None)
                 else:
