@@ -1129,6 +1129,7 @@ class ClobExecutor:
                 norm_side,
                 limit_price,
                 calc_shares,
+                calc_usd,
                 norm_type,
                 resolved_ver,
                 self._token_order_version_cache,
@@ -1402,6 +1403,7 @@ class ClobExecutor:
         side: str,
         price: float,
         size_shares: float,
+        size_usd: float,
         order_type: str,
         order_version: int | None = None,
         version_cache: dict[str, int] | None = None,
@@ -1409,21 +1411,56 @@ class ClobExecutor:
         try:
             _, _, OrderArgs, OrderType, *_ = cls._import_clob_sdk()
             try:
-                from py_clob_client_v2 import PartialCreateOrderOptions  # type: ignore[import-not-found]
+                from py_clob_client_v2 import (  # type: ignore[import-not-found]
+                    MarketOrderArgs,
+                    PartialCreateOrderOptions,
+                )
             except ImportError:
+                try:
+                    from py_clob_client.clob_types import MarketOrderArgs  # type: ignore[import-not-found]
+                except ImportError:
+                    MarketOrderArgs = None
                 PartialCreateOrderOptions = None
 
             ot = OrderType.FOK if order_type == "FOK" else OrderType.FAK
             resolved_ver = cls._detect_token_order_version_sync(
                 client, token_id, explicit_version=order_version, version_cache=version_cache
             )
+            use_market_order = (
+                order_type in ("FOK", "FAK")
+                and MarketOrderArgs is not None
+                and callable(getattr(client, "create_market_order", None))
+            )
 
             def _sign_and_post(ver: int) -> Any:
-                order_args = OrderArgs(token_id=token_id, price=price, size=size_shares, side=side)
-                if PartialCreateOrderOptions is not None:
-                    signed_order = client.create_order(order_args, PartialCreateOrderOptions(version=ver))
+                opts = PartialCreateOrderOptions(version=ver) if PartialCreateOrderOptions is not None else None
+                if use_market_order:
+                    # Polymarket FOK/FAK rule: BUY maker amount (USD) max 2 decimals, taker (shares) max 4 decimals;
+                    # SELL maker amount (shares) max 2 decimals, taker (USD) max 4 decimals.
+                    mkt_amount = (
+                        math.floor(float(size_usd) * 100.0 + 1e-9) / 100.0
+                        if side == "BUY"
+                        else math.floor(float(size_shares) * 100.0 + 1e-9) / 100.0
+                    )
+                    mkt_args = MarketOrderArgs(
+                        token_id=token_id,
+                        amount=mkt_amount,
+                        side=side,
+                        price=price,
+                        order_type=ot,
+                    )
+                    signed_order = (
+                        client.create_market_order(mkt_args, opts)
+                        if opts is not None
+                        else client.create_market_order(mkt_args)
+                    )
                 else:
-                    signed_order = client.create_order(order_args)
+                    order_args = OrderArgs(token_id=token_id, price=price, size=size_shares, side=side)
+                    signed_order = (
+                        client.create_order(order_args, opts)
+                        if opts is not None
+                        else client.create_order(order_args)
+                    )
                 return client.post_order(signed_order, ot)
 
             try:

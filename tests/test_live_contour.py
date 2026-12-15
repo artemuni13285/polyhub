@@ -1067,6 +1067,62 @@ class TestSetupLiveWalletCli(unittest.TestCase):
         self.assertEqual(ex._token_order_version_cache.get("tok_v3"), 3)
         self.assertEqual(ex.consecutive_errors, 0)
 
+    def test_fok_fak_uses_market_order_args_with_2_decimal_maker_precision(self) -> None:
+        from types import SimpleNamespace
+
+        class FakeOrderType:
+            FOK = "FOK"
+            FAK = "FAK"
+
+        captured_args: list[dict] = []
+
+        class FakeMarketOrderArgs:
+            def __init__(self, *, token_id, amount, side, price, order_type):
+                self.token_id = token_id
+                self.amount = amount
+                self.side = side
+                self.price = price
+                self.order_type = order_type
+                captured_args.append(
+                    {"token_id": token_id, "amount": amount, "side": side, "price": price, "order_type": order_type}
+                )
+
+        class FakeOpts:
+            def __init__(self, *, version):
+                self.version = version
+
+        fake_mod = SimpleNamespace(
+            MarketOrderArgs=FakeMarketOrderArgs,
+            PartialCreateOrderOptions=FakeOpts,
+        )
+        fake_client = MagicMock()
+        fake_client.create_market_order.return_value = {"signed_mkt": True}
+        fake_client.post_order.return_value = {"orderID": "ord_mkt_1", "status": "MATCHED", "success": True}
+
+        with patch.object(
+            ClobExecutor,
+            "_import_clob_sdk",
+            return_value=(MagicMock(), MagicMock(), MagicMock(), FakeOrderType, MagicMock(), MagicMock(), MagicMock()),
+        ), patch.dict(sys.modules, {"py_clob_client_v2": fake_mod}):
+            # BUY FOK: amount MUST be USD floored to 2 decimals ($11.88, NOT shares)
+            ClobExecutor._submit_order_sync(
+                fake_client, "tok_buy", "BUY", 0.52, 22.8461, 11.8834, "FOK", order_version=3, version_cache={}
+            )
+            # SELL FAK: amount MUST be shares floored to 2 decimals (22.84, NOT USD)
+            ClobExecutor._submit_order_sync(
+                fake_client, "tok_sell", "SELL", 0.55, 22.8461, 12.5653, "FAK", order_version=2, version_cache={}
+            )
+
+        self.assertEqual(len(captured_args), 2)
+        self.assertEqual(captured_args[0]["side"], "BUY")
+        self.assertEqual(captured_args[0]["amount"], 11.88)
+        self.assertEqual(captured_args[0]["order_type"], "FOK")
+        self.assertEqual(captured_args[1]["side"], "SELL")
+        self.assertEqual(captured_args[1]["amount"], 22.84)
+        self.assertEqual(captured_args[1]["order_type"], "FAK")
+        self.assertEqual(fake_client.create_market_order.call_count, 2)
+        self.assertEqual(fake_client.create_order.call_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
