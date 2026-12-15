@@ -256,6 +256,7 @@ class PolymarketClient:
         self._proxy_url = (proxy_url or "").strip() or None
         self._client: httpx.AsyncClient | None = None
         self._end_date_cache: dict[str, tuple[float, str | None]] = {}
+        self._event_meta_cache: dict[str, tuple[float, tuple[str, str]]] = {}
 
     async def __aenter__(self) -> PolymarketClient:
         await self.start()
@@ -494,7 +495,7 @@ class PolymarketClient:
         return None
 
     async def get_market_end_date(self, condition_id: str, cache_ttl_sec: float = 1800.0) -> str | None:
-        """Fetch and cache a market's Gamma endDate / end_date_iso by condition_id."""
+        """Fetch and cache a market's Gamma endDate / end_date_iso (plus event metadata) by condition_id."""
         cid = (condition_id or "").strip().lower()
         if not cid:
             return None
@@ -505,12 +506,43 @@ class PolymarketClient:
 
         market = await self.get_market_by_condition(condition_id)
         end_date: str | None = None
+        event_slug = ""
+        neg_risk_id = ""
         if isinstance(market, dict):
             raw = market.get("endDate") or market.get("endDateIso") or market.get("end_date_iso")
             if raw:
                 end_date = str(raw).strip()
+            events = market.get("events")
+            if isinstance(events, list):
+                for item in events:
+                    if isinstance(item, dict):
+                        s = str(item.get("slug") or "").strip().lower()
+                        if s:
+                            event_slug = s
+                            break
+            if not event_slug:
+                event_slug = str(market.get("eventSlug") or market.get("event_slug") or "").strip().lower()
+            neg_risk_id = str(market.get("negRiskMarketID") or market.get("neg_risk_market_id") or "").strip().lower()
         self._end_date_cache[cid] = (now, end_date)
+        self._event_meta_cache[cid] = (now, (event_slug, neg_risk_id))
         return end_date
+
+    async def get_market_event_meta(
+        self,
+        condition_id: str,
+        cache_ttl_sec: float = 1800.0,
+    ) -> tuple[str, str]:
+        """Fetch and cache `(event_slug, neg_risk_market_id)` from Gamma API (shared cache with end_date)."""
+        cid = (condition_id or "").strip().lower()
+        if not cid:
+            return "", ""
+        now = time.monotonic()
+        cached = self._event_meta_cache.get(cid)
+        if cached is not None and (now - cached[0]) < cache_ttl_sec:
+            return cached[1]
+        await self.get_market_end_date(condition_id, cache_ttl_sec=cache_ttl_sec)
+        cached2 = self._event_meta_cache.get(cid)
+        return cached2[1] if cached2 is not None else ("", "")
 
     async def get_active_markets(self, limit: int = 5) -> list[dict[str, Any]]:
         payload = await self._get_json(

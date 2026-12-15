@@ -13,6 +13,17 @@ DEFAULT_MAX_OPEN_POSITIONS_PER_WHALE = 5
 DEFAULT_MAX_BUYS_PER_MARKET = 2
 DEFAULT_MARKET_DEDUP_COOLDOWN_SEC = 90.0
 DEFAULT_WHALE_CAP_LOG_THROTTLE_SEC = 1200.0  # 20 minutes per (whale, condition_id)
+DEFAULT_MAX_NEGATIVE_SLIPPAGE_PCT = 0.25  # -25% max negative deviation from whale_price
+DEFAULT_MAX_RELATIVE_SPREAD_PCT = 0.08  # 8% max (ask - bid) / mid
+DEFAULT_MM_WINDOW_SEC = 60.0  # bilateral market-maker detection window
+DEFAULT_MM_COOLDOWN_SEC = 900.0  # 15 min per-(wallet, condition) cooldown after MM detection
+DEFAULT_MM_WALLET_COOLDOWN_SEC = 300.0  # 5 min wallet-level cooldown after MM detection
+DEFAULT_MAX_EVENT_EXPOSURE_PCT = 0.06  # 6% max open exposure per correlated event_slug / negRiskMarketID
+DEFAULT_WHALE_CONVICTION_MIN_MULT = 0.50
+DEFAULT_WHALE_CONVICTION_MAX_MULT = 1.00
+DEFAULT_WHALE_CONVICTION_DUST_RATIO = 0.25
+DEFAULT_WHALE_CONVICTION_MIN_SAMPLES = 5
+DEFAULT_WHALE_CONVICTION_WINDOW = 40
 
 
 @dataclass(slots=True)
@@ -21,6 +32,7 @@ class WalletConfig:
     label: str = ""
     is_active: bool = True
     category: str = ""
+    is_market_maker: bool = False
 
 
 @dataclass(slots=True)
@@ -51,11 +63,23 @@ class BotConfig:
     max_open_positions_per_whale: int = DEFAULT_MAX_OPEN_POSITIONS_PER_WHALE
     whale_cap_log_throttle_sec: float = DEFAULT_WHALE_CAP_LOG_THROTTLE_SEC
 
-    # Whale signal filters
+    # Whale signal filters & entry guards (P0-1 / P1-6)
     min_whale_trade_usd: float = 200.0
     min_whale_price: float = 0.10
     max_whale_price: float = 0.88
     max_days_to_resolution: float = DEFAULT_MAX_DAYS_TO_RESOLUTION
+    max_negative_slippage_pct: float = DEFAULT_MAX_NEGATIVE_SLIPPAGE_PCT
+    max_relative_spread_pct: float = DEFAULT_MAX_RELATIVE_SPREAD_PCT
+    mm_window_sec: float = DEFAULT_MM_WINDOW_SEC
+    mm_cooldown_sec: float = DEFAULT_MM_COOLDOWN_SEC
+    mm_wallet_cooldown_sec: float = DEFAULT_MM_WALLET_COOLDOWN_SEC
+    max_event_exposure_pct: float = DEFAULT_MAX_EVENT_EXPOSURE_PCT
+    enable_whale_conviction_sizing: bool = True
+    whale_conviction_min_mult: float = DEFAULT_WHALE_CONVICTION_MIN_MULT
+    whale_conviction_max_mult: float = DEFAULT_WHALE_CONVICTION_MAX_MULT
+    whale_conviction_dust_ratio: float = DEFAULT_WHALE_CONVICTION_DUST_RATIO
+    whale_conviction_min_samples: int = DEFAULT_WHALE_CONVICTION_MIN_SAMPLES
+    whale_conviction_window: int = DEFAULT_WHALE_CONVICTION_WINDOW
 
     # Execution simulation & Live contour
     execution_mode: str = "PAPER"  # PAPER | LIVE_DRY_RUN | MICRO_LIVE
@@ -114,6 +138,18 @@ def _env_int(name: str, default: int) -> int:
     return int(raw.strip())
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    low = raw.strip().lower()
+    if low in ("1", "true", "yes", "on"):
+        return True
+    if low in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
 def _parse_wallets_json(raw_wallets: Any) -> list[WalletConfig]:
     result: list[WalletConfig] = []
     if not isinstance(raw_wallets, list):
@@ -129,8 +165,15 @@ def _parse_wallets_json(raw_wallets: Any) -> list[WalletConfig]:
                 label = str(item.get("label", "")).strip() or addr[:10]
                 is_active = bool(item.get("is_active", True))
                 category = str(item.get("category", "")).strip()
+                is_mm = bool(item.get("is_market_maker", False))
                 result.append(
-                    WalletConfig(address=addr, label=label, is_active=is_active, category=category)
+                    WalletConfig(
+                        address=addr,
+                        label=label,
+                        is_active=is_active,
+                        category=category,
+                        is_market_maker=is_mm,
+                    )
                 )
     return result
 
@@ -319,6 +362,57 @@ def load_config(config_path: str | None = None) -> BotConfig:
         max_days_to_resolution=_env_float(
             "MAX_DAYS_TO_RESOLUTION",
             float(raw_cfg.get("max_days_to_resolution", DEFAULT_MAX_DAYS_TO_RESOLUTION)),
+        ),
+        max_negative_slippage_pct=_env_float(
+            "MAX_NEGATIVE_SLIPPAGE_PCT",
+            float(raw_cfg.get("max_negative_slippage_pct", DEFAULT_MAX_NEGATIVE_SLIPPAGE_PCT)),
+        ),
+        max_relative_spread_pct=_env_float(
+            "MAX_RELATIVE_SPREAD_PCT",
+            float(raw_cfg.get("max_relative_spread_pct", DEFAULT_MAX_RELATIVE_SPREAD_PCT)),
+        ),
+        mm_window_sec=_env_float(
+            "MM_WINDOW_SEC",
+            float(raw_cfg.get("mm_window_sec", DEFAULT_MM_WINDOW_SEC)),
+        ),
+        mm_cooldown_sec=_env_float(
+            "MM_COOLDOWN_SEC",
+            float(raw_cfg.get("mm_cooldown_sec", DEFAULT_MM_COOLDOWN_SEC)),
+        ),
+        mm_wallet_cooldown_sec=_env_float(
+            "MM_WALLET_COOLDOWN_SEC",
+            float(raw_cfg.get("mm_wallet_cooldown_sec", DEFAULT_MM_WALLET_COOLDOWN_SEC)),
+        ),
+        max_event_exposure_pct=_env_float(
+            "MAX_EVENT_EXPOSURE_PCT",
+            float(raw_cfg.get("max_event_exposure_pct", DEFAULT_MAX_EVENT_EXPOSURE_PCT)),
+        ),
+        enable_whale_conviction_sizing=_env_bool(
+            "ENABLE_WHALE_CONVICTION_SIZING",
+            bool(raw_cfg.get("enable_whale_conviction_sizing", True)),
+        ),
+        whale_conviction_min_mult=_env_float(
+            "WHALE_CONVICTION_MIN_MULT",
+            float(raw_cfg.get("whale_conviction_min_mult", DEFAULT_WHALE_CONVICTION_MIN_MULT)),
+        ),
+        whale_conviction_max_mult=min(
+            1.0,
+            _env_float(
+                "WHALE_CONVICTION_MAX_MULT",
+                float(raw_cfg.get("whale_conviction_max_mult", DEFAULT_WHALE_CONVICTION_MAX_MULT)),
+            ),
+        ),
+        whale_conviction_dust_ratio=_env_float(
+            "WHALE_CONVICTION_DUST_RATIO",
+            float(raw_cfg.get("whale_conviction_dust_ratio", DEFAULT_WHALE_CONVICTION_DUST_RATIO)),
+        ),
+        whale_conviction_min_samples=_env_int(
+            "WHALE_CONVICTION_MIN_SAMPLES",
+            int(raw_cfg.get("whale_conviction_min_samples", DEFAULT_WHALE_CONVICTION_MIN_SAMPLES)),
+        ),
+        whale_conviction_window=_env_int(
+            "WHALE_CONVICTION_WINDOW",
+            int(raw_cfg.get("whale_conviction_window", DEFAULT_WHALE_CONVICTION_WINDOW)),
         ),
         reaction_delay_sec=_env_float(
             "REACTION_DELAY_SEC", float(raw_cfg.get("reaction_delay_sec", 8.0))

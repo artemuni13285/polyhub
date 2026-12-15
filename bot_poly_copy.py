@@ -25,6 +25,11 @@ from zoneinfo import ZoneInfo
 from src.config import BotConfig, load_config
 from src.cross_bot_guard import check_sibling_opposite_position
 from src.db import BotState, Position, SimDatabase, TrackedWallet
+from src.entry_guards import (
+    BilateralMMDetector,
+    WhaleConvictionTracker,
+    extract_event_meta_from_event,
+)
 from src.orderbook import (
     get_best_bid,
     simulate_buy_from_book,
@@ -251,11 +256,27 @@ class CopySizingPlan:
     max_total_open_usd: float
     min_cash_reserve_usd: float
     reason: str = "ok"
+    max_event_exposure_usd: float = 0.0
+    conviction_mult: float = 1.0
 
 
-def compute_copy_sizing(effective_equity_usd: float, cfg: BotConfig) -> CopySizingPlan:
-    """Compute order size & portfolio caps dynamically (% mode) or statically (legacy fixed mode)."""
+def compute_copy_sizing(
+    effective_equity_usd: float,
+    cfg: BotConfig,
+    *,
+    conviction_mult: float = 1.0,
+) -> CopySizingPlan:
+    """Compute order size & portfolio caps dynamically (% mode) or statically (legacy fixed mode).
+
+    Applies soft whale conviction scaling `conviction_mult` strictly clamped to `[min_mult, 1.0]`
+    so the 3% Wallet Safety Guardrail is never exceeded, while respecting `min_order_usd`.
+    """
     eq = max(0.0, float(effective_equity_usd))
+    min_mult = max(0.1, min(1.0, float(getattr(cfg, "whale_conviction_min_mult", 0.50))))
+    max_mult = max(min_mult, min(1.0, float(getattr(cfg, "whale_conviction_max_mult", 1.00))))
+    eff_mult = max(min_mult, min(max_mult, float(conviction_mult)))
+    event_pct = float(getattr(cfg, "max_event_exposure_pct", 0.0) or 0.0)
+
     if str(getattr(cfg, "sizing_mode", "fixed")).strip().lower() == "percent":
         hard_cap = cfg.hard_max_order_usd
         if hard_cap is None and cfg.max_order_usd is not None and cfg.max_order_usd > 0:
@@ -267,6 +288,7 @@ def compute_copy_sizing(effective_equity_usd: float, cfg: BotConfig) -> CopySizi
             min_order_max_equity_pct=cfg.min_order_max_equity_pct,
             hard_max_order_usd=hard_cap,
         )
+        max_event_usd = round(eq * event_pct, 2) if event_pct > 0.0 else 0.0
         if not res.ok:
             return CopySizingPlan(
                 ok=False,
@@ -277,21 +299,39 @@ def compute_copy_sizing(effective_equity_usd: float, cfg: BotConfig) -> CopySizi
                 max_total_open_usd=round(eq * cfg.max_total_open_pct, 2),
                 min_cash_reserve_usd=round(eq * cfg.min_cash_reserve_pct, 2),
                 reason=res.reason,
+                max_event_exposure_usd=max_event_usd,
+                conviction_mult=eff_mult,
             )
-        mkt_cap = round(max(res.order_usd, eq * cfg.max_usd_per_market_pct), 2)
+        base_order_usd = float(res.order_usd)
+        order_usd = round(base_order_usd * eff_mult, 2)
+        if cfg.min_order_usd > 0.0 and order_usd < cfg.min_order_usd:
+            # Respect CLOB min_order_usd floor without ever exceeding the base 3% guardrail
+            order_usd = round(min(base_order_usd, float(cfg.min_order_usd)), 2)
+        stake_pct = (order_usd / eq) if eq > 0.0 else 0.0
+        mkt_cap = round(max(base_order_usd, eq * cfg.max_usd_per_market_pct), 2)
         return CopySizingPlan(
             ok=True,
             effective_equity_usd=eq,
-            order_usd=res.order_usd,
-            stake_pct=res.stake_pct,
+            order_usd=order_usd,
+            stake_pct=stake_pct,
             max_usd_per_market=mkt_cap,
             max_total_open_usd=round(eq * cfg.max_total_open_pct, 2),
             min_cash_reserve_usd=round(eq * cfg.min_cash_reserve_pct, 2),
             reason="ok",
+            max_event_exposure_usd=max_event_usd,
+            conviction_mult=eff_mult,
         )
 
-    order_usd = round(float(cfg.trade_size_usd), 2)
+    base_order_usd = round(float(cfg.trade_size_usd), 2)
+    order_usd = round(base_order_usd * eff_mult, 2)
+    if cfg.min_order_usd > 0.0 and base_order_usd > 0.0 and order_usd < cfg.min_order_usd:
+        order_usd = round(min(base_order_usd, float(cfg.min_order_usd)), 2)
     stake_pct = (order_usd / eq) if eq > 0.0 else 0.0
+    max_event_usd = (
+        round(max(float(cfg.effective_max_usd_per_market), eq * event_pct), 2)
+        if event_pct > 0.0 and eq > 0.0
+        else (round(float(cfg.effective_max_usd_per_market), 2) if event_pct > 0.0 else 0.0)
+    )
     return CopySizingPlan(
         ok=order_usd > 0.0,
         effective_equity_usd=eq,
@@ -301,6 +341,8 @@ def compute_copy_sizing(effective_equity_usd: float, cfg: BotConfig) -> CopySizi
         max_total_open_usd=float(cfg.max_total_open_usd),
         min_cash_reserve_usd=float(cfg.min_cash_reserve_usd),
         reason="ok" if order_usd > 0.0 else "zero_order_size",
+        max_event_exposure_usd=max_event_usd,
+        conviction_mult=eff_mult,
     )
 
 
@@ -387,9 +429,24 @@ class PolyCopyBot:
         self._in_flight_wallet_tokens: dict[tuple[str, str], float] = {}
         self._in_flight_market_buys: dict[str, int] = {}
         self._in_flight_market_usd: dict[str, float] = {}
+        self._in_flight_event_usd: dict[str, float] = {}
         self._last_buy_monotonic: dict[tuple[str, str], float] = {}
         self._whale_cap_log_state: dict[tuple[str, str], tuple[float, int]] = {}
         self._mtm_bid_cache: dict[str, tuple[float, float]] = {}
+        self._mm_detector = BilateralMMDetector(
+            window_sec=cfg.mm_window_sec,
+            market_cooldown_sec=cfg.mm_cooldown_sec,
+            wallet_cooldown_sec=cfg.mm_wallet_cooldown_sec,
+            static_mm_wallets=[w.address for w in cfg.tracked_wallets if w.is_market_maker],
+        )
+        self._conviction = WhaleConvictionTracker(
+            enabled=cfg.enable_whale_conviction_sizing,
+            min_samples=cfg.whale_conviction_min_samples,
+            window=cfg.whale_conviction_window,
+            min_mult=cfg.whale_conviction_min_mult,
+            max_mult=min(1.0, cfg.whale_conviction_max_mult),
+            dust_ratio=cfg.whale_conviction_dust_ratio,
+        )
         self._config_mtime: float | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._consecutive_api_errors: int = 0
@@ -501,6 +558,8 @@ class PolyCopyBot:
             max_catchup_sec=self.cfg.max_catchup_sec,
         )
         self._wallet_labels = {w.address.lower(): (w.label or short_addr(w.address)) for w in wallets}
+        await self._backfill_open_position_event_meta()
+        await self._warmup_whale_conviction(wallets)
         try:
             cfg_file = Path(self.cfg.config_path)
             if cfg_file.exists():
@@ -517,7 +576,9 @@ class PolyCopyBot:
         )
         logger.info(
             "Инициализировано состояние бота %s [mode=%s, proxy=%s]: cash=$%.2f, peak=$%.2f, active=%s, wallets=%d, "
-            "sizing=%s, max_buys_per_mkt=%dx, dedup=%.0fs, max_open_per_whale=%d, price=[$%.2f,$%.2f], poll=%.1fs (step=%.2fs), reaction_delay=%.1fs",
+            "sizing=%s, max_buys_per_mkt=%dx, dedup=%.0fs, max_open_per_whale=%d, price=[$%.2f,$%.2f], "
+            "neg_slip=-%.0f%%, max_spread=%.0f%%, event_cap=%.0f%%, mm_win=%.0fs, conviction=%s, "
+            "poll=%.1fs (step=%.2fs), reaction_delay=%.1fs",
             state.bot_id,
             self.cfg.execution_mode,
             mask_proxy_url(self.cfg.proxy_url) or "direct",
@@ -531,6 +592,11 @@ class PolyCopyBot:
             self.cfg.max_open_positions_per_whale,
             self.cfg.min_whale_price,
             self.cfg.max_whale_price,
+            self.cfg.max_negative_slippage_pct * 100.0,
+            self.cfg.max_relative_spread_pct * 100.0,
+            self.cfg.max_event_exposure_pct * 100.0,
+            self.cfg.mm_window_sec,
+            "on" if self.cfg.enable_whale_conviction_sizing else "off",
             self.cfg.poll_interval_sec,
             self.cfg.wallet_poll_delay_sec,
             self.cfg.reaction_delay_sec,
@@ -575,6 +641,96 @@ class PolyCopyBot:
             logger.info("Стартовое сообщение успешно отправлено в Telegram (chat_id=%s)", self.cfg.telegram_chat_id)
         elif self.tg.enabled:
             logger.warning("Не удалось отправить стартовое сообщение в Telegram (chat_id=%s)", self.cfg.telegram_chat_id)
+
+    async def _backfill_open_position_event_meta(self) -> None:
+        """Populate missing `event_slug` / `neg_risk_market_id` for existing OPEN positions from Gamma."""
+        getter = getattr(self.api, "get_market_event_meta", None)
+        if not callable(getter):
+            return
+        try:
+            open_positions = await self.db.get_open_positions(self.cfg.bot_id)
+        except Exception as exc:
+            logger.warning("Не удалось прочитать открытые позиции для backfill event_slug: %s", exc)
+            return
+
+        updated = 0
+        for pos in open_positions:
+            if pos.event_slug or not pos.condition_id:
+                continue
+            try:
+                slug, nrm = await getter(pos.condition_id)
+                if slug or nrm:
+                    await self.db.update_position_event_meta(
+                        pos.id,
+                        event_slug=slug,
+                        neg_risk_market_id=nrm,
+                    )
+                    updated += 1
+            except Exception as exc:
+                logger.warning(
+                    "Backfill event_slug для pos#%d (%s) не удался: %s",
+                    pos.id,
+                    pos.condition_id[:16],
+                    exc,
+                )
+        if updated > 0:
+            logger.info(
+                "Backfill event_slug/negRiskMarketID выполнен для %d открытых позиций",
+                updated,
+            )
+
+    async def _warmup_whale_conviction(self, wallets: list[TrackedWallet]) -> None:
+        """Seed recent BUY fill sizes per active whale at startup for conviction sizing (best-effort)."""
+        if not self.cfg.enable_whale_conviction_sizing or not wallets:
+            return
+        getter = getattr(self.api, "get_user_activity", None)
+        if not callable(getter):
+            return
+        active_wallets = [w for w in wallets if w.is_active]
+        if not active_wallets:
+            return
+
+        limit = max(25, min(100, int(self.cfg.whale_conviction_window)))
+        seeded_parts: list[str] = []
+        for idx, w in enumerate(active_wallets):
+            if self.stop_event.is_set():
+                break
+            try:
+                events, _ = await getter(
+                    user=w.address,
+                    activity_type="TRADE",
+                    limit=limit,
+                )
+                buys = [
+                    ev
+                    for ev in events
+                    if str(ev.get("type") or "").upper() == "TRADE"
+                    and str(ev.get("side") or "").upper() == "BUY"
+                ]
+                buys.sort(key=lambda e: int(e.get("timestamp") or 0))
+                for ev in buys:
+                    px = float(ev.get("price") or 0.0)
+                    sz = float(ev.get("size") or 0.0)
+                    usdc = float(ev.get("usdc_size") or 0.0)
+                    if usdc <= 0.0 and sz > 0.0 and px > 0.0:
+                        usdc = sz * px
+                    if usdc >= self.cfg.min_whale_trade_usd:
+                        tx = str(ev.get("transaction_hash") or "").strip()
+                        self._conviction.record_fill(w.address, usdc, tx)
+                med, cnt = self._conviction.get_median_fill(w.address)
+                med_txt = f"${med:.0f}" if med is not None else "n/a"
+                seeded_parts.append(f"{w.label.split(' · ')[0]}(n={cnt},med={med_txt})")
+            except Exception as exc:
+                logger.warning("Warmup whale conviction для %s не удался: %s", w.label, exc)
+            if (
+                self.cfg.wallet_poll_delay_sec > 0.0
+                and idx < len(active_wallets) - 1
+                and not self.stop_event.is_set()
+            ):
+                await self._sleep_cancelable(self.cfg.wallet_poll_delay_sec)
+
+        if seeded_parts:
+            logger.info("Whale conviction warmup: %s", ", ".join(seeded_parts))
 
     async def shutdown(self) -> None:
         logger.info("Остановка бота %s...", self.cfg.bot_id)
@@ -840,6 +996,9 @@ class PolyCopyBot:
             if reloaded.tracked_wallets:
                 await self.db.sync_wallet_active_flags(reloaded.tracked_wallets, int(time.time()))
                 self.cfg.tracked_wallets = reloaded.tracked_wallets
+                self._mm_detector.sync_static_wallets(
+                    [w.address for w in reloaded.tracked_wallets if w.is_market_maker]
+                )
                 logger.info(
                     "Hot-sync tracked_wallets из %s: активных %d/%d",
                     cfg_file,
@@ -923,6 +1082,19 @@ class PolyCopyBot:
 
         fresh.sort(key=lambda e: int(e.get("timestamp") or 0))
         max_ts = wallet.last_processed_ts
+
+        # P0-1: Pre-scan ALL BUY events in the current poll batch BEFORE processing any trade
+        # so bilateral market-making (two opposite token_ids of the same condition_id in one poll)
+        # blocks BOTH legs.
+        if fresh:
+            flagged_mm = self._mm_detector.ingest_batch(wallet.address, fresh)
+            if flagged_mm:
+                logger.warning(
+                    "SKIP_MARKET_MAKER (batch) [%s] обнаружена двусторонняя покупка в окне %.0fs по condition_id=%s",
+                    wallet.label,
+                    self.cfg.mm_window_sec,
+                    ",".join(c[:16] for c in sorted(flagged_mm)),
+                )
 
         for ev in fresh:
             ts = int(ev.get("timestamp") or 0)
@@ -1121,6 +1293,88 @@ class PolyCopyBot:
 
         return True, "ok"
 
+    @staticmethod
+    def _event_keys(event_slug: str = "", neg_risk_market_id: str = "") -> tuple[str, ...]:
+        keys: list[str] = []
+        slug = (event_slug or "").strip().lower()
+        nrm = (neg_risk_market_id or "").strip().lower()
+        if slug:
+            keys.append(f"slug:{slug}")
+        if nrm:
+            keys.append(f"nrm:{nrm}")
+        return tuple(keys)
+
+    async def _resolve_event_meta(
+        self,
+        condition_id: str,
+        ev: dict[str, Any] | None = None,
+    ) -> tuple[str, str]:
+        """Resolve normalized `(event_slug, neg_risk_market_id)` from event payload + cached Gamma API."""
+        slug, nrm = extract_event_meta_from_event(ev)
+        if (not slug or not nrm) and condition_id:
+            getter = getattr(self.api, "get_market_event_meta", None)
+            if callable(getter):
+                try:
+                    g_slug, g_nrm = await getter(condition_id)
+                    slug = slug or g_slug
+                    nrm = nrm or g_nrm
+                except PolymarketAPIError as exc:
+                    logger.debug(
+                        "Gamma event_slug lookup failed for %s: %s",
+                        condition_id[:16],
+                        exc,
+                    )
+        return slug, nrm
+
+    async def _check_event_cap(
+        self,
+        event_slug: str,
+        neg_risk_market_id: str,
+        order_usd: float,
+        max_event_exposure_usd: float,
+        *,
+        include_in_flight: bool = True,
+        allow_minor_trim: bool = False,
+    ) -> tuple[bool, str, float]:
+        """Enforce correlated event exposure cap across sub-markets sharing event_slug / negRiskMarketID.
+
+        Returns `(allowed, reason, effective_order_usd)`. When `allow_minor_trim=True`, if an order
+        exceeds the remaining event cap slightly due to MTM/fee/rounding drift on the first leg
+        (remaining >= max(min_order_usd, 85% of order_usd)), trims `effective_order_usd` down to
+        exact remaining room so total event exposure strictly stays `<= max_event_exposure_usd`.
+        """
+        cap = float(max_event_exposure_usd or 0.0)
+        eff_order = round(float(order_usd), 2)
+        if cap <= 0.0:
+            return True, "disabled", eff_order
+        keys = self._event_keys(event_slug, neg_risk_market_id)
+        if not keys:
+            return True, "no_event_key", eff_order
+
+        db_cost = await self.db.get_event_open_cost(
+            self.cfg.bot_id,
+            event_slug=event_slug,
+            neg_risk_market_id=neg_risk_market_id,
+        )
+        pending_usd = (
+            max((self._in_flight_event_usd.get(k, 0.0) for k in keys), default=0.0)
+            if include_in_flight
+            else 0.0
+        )
+        total_cost = db_cost + pending_usd
+        if total_cost + eff_order > cap + 1e-9:
+            remaining = round(cap - total_cost, 2)
+            min_trim_floor = max(float(self.cfg.min_order_usd or 0.0), eff_order * 0.85)
+            if allow_minor_trim and remaining >= min_trim_floor - 1e-9 and remaining > 0.0:
+                return True, "trimmed_to_event_cap", remaining
+            ev_label = (event_slug or neg_risk_market_id)[:48]
+            return (
+                False,
+                f"event_exposure_cap ({ev_label}: ${total_cost:.2f} + ${eff_order:.2f} > ${cap:.2f})",
+                eff_order,
+            )
+        return True, "ok", eff_order
+
     async def _check_buy_filters(
         self,
         condition_id: str,
@@ -1220,6 +1474,11 @@ class PolyCopyBot:
         whale_usdc = float(ev.get("usdc_size") or 0.0)
         if whale_usdc <= 0.0 and whale_shares > 0.0 and wallet_price > 0.0:
             whale_usdc = whale_shares * wallet_price
+        raw_ev_ts = ev.get("timestamp")
+        try:
+            ev_ts = float(raw_ev_ts) if raw_ev_ts is not None and float(raw_ev_ts) > 0 else time.time()
+        except (TypeError, ValueError):
+            ev_ts = time.time()
 
         if not token_id or not condition_id or wallet_price <= 0.0:
             await self.db.record_skip(
@@ -1236,6 +1495,39 @@ class PolyCopyBot:
                 size_usd=whale_usdc,
                 note="malformed_event_missing_fields",
             )
+            return
+
+        # P0-1: Bilateral market-maker guard (also records single BUY into rolling window)
+        self._mm_detector.record_buy(wallet.address, condition_id, token_id, event_ts=ev_ts)
+        mm_blocked, mm_reason = self._mm_detector.check(
+            wallet.address, condition_id, now_ts=ev_ts
+        )
+        if mm_blocked:
+            inserted = await self.db.record_skip(
+                bot_id=self.cfg.bot_id,
+                action="SKIP_MARKET_MAKER",
+                source_wallet=wallet.address,
+                tx_hash=tx_hash,
+                market_question=question,
+                token_id=token_id,
+                outcome=outcome,
+                wallet_price=wallet_price,
+                sim_price=None,
+                slippage_pct=None,
+                size_usd=whale_usdc,
+                note=mm_reason,
+            )
+            if inserted:
+                logger.warning(
+                    "SKIP_MARKET_MAKER [%s] condition=%s %s (%s) @ $%.4f ($%.0f): %s",
+                    wallet.label,
+                    condition_id,
+                    question[:50],
+                    outcome,
+                    wallet_price,
+                    whale_usdc,
+                    mm_reason,
+                )
             return
 
         opp = await self.db.get_opposite_open_position(self.cfg.bot_id, condition_id, token_id)
@@ -1329,16 +1621,56 @@ class PolyCopyBot:
                     )
             return
 
+        # P1-6: Soft whale conviction scaling (clamp(whale_usd / median, 0.5, 1.0)) + dust skip
+        conv_mult = 1.0
+        conv_note = ""
+        if self.cfg.enable_whale_conviction_sizing and whale_usdc >= self.cfg.min_whale_trade_usd:
+            conv = self._conviction.evaluate(wallet.address, whale_usdc)
+            if not conv.ok:
+                inserted = await self.db.record_skip(
+                    bot_id=self.cfg.bot_id,
+                    action="SKIP_WHALE_CONVICTION",
+                    source_wallet=wallet.address,
+                    tx_hash=tx_hash,
+                    market_question=question,
+                    token_id=token_id,
+                    outcome=outcome,
+                    wallet_price=wallet_price,
+                    sim_price=None,
+                    slippage_pct=None,
+                    size_usd=whale_usdc,
+                    note=conv.reason,
+                )
+                if inserted:
+                    logger.info(
+                        "SKIP_WHALE_CONVICTION [%s] %s (%s) @ $%.4f ($%.0f): %s",
+                        wallet.label,
+                        question[:50],
+                        outcome,
+                        wallet_price,
+                        whale_usdc,
+                        conv.reason,
+                    )
+                return
+            conv_mult = conv.multiplier
+            conv_note = conv.reason
+            self._conviction.record_fill(wallet.address, whale_usdc, tx_hash)
+
         eff_eq = await self._compute_effective_equity_usd()
-        sizing = compute_copy_sizing(eff_eq, self.cfg)
+        sizing = compute_copy_sizing(eff_eq, self.cfg, conviction_mult=conv_mult)
 
         passed, reason = await self._check_buy_filters(
             condition_id, wallet_price, whale_usdc, sizing=sizing
         )
         if not passed:
+            filter_action = "SKIP_FILTER"
+            if "SKIP_PRICE_LOW" in reason:
+                filter_action = "SKIP_PRICE_LOW"
+            elif "SKIP_PRICE_HIGH" in reason:
+                filter_action = "SKIP_PRICE_HIGH"
             inserted = await self.db.record_skip(
                 bot_id=self.cfg.bot_id,
-                action="SKIP_FILTER",
+                action=filter_action,
                 source_wallet=wallet.address,
                 tx_hash=tx_hash,
                 market_question=question,
@@ -1352,7 +1684,8 @@ class PolyCopyBot:
             )
             if inserted:
                 logger.info(
-                    "SKIP_FILTER [%s] %s (%s) @ $%.4f ($%.0f): %s",
+                    "%s [%s] %s (%s) @ $%.4f ($%.0f): %s",
+                    filter_action,
                     wallet.label,
                     question[:50],
                     outcome,
@@ -1453,7 +1786,10 @@ class PolyCopyBot:
                 )
             return
 
-        # Re-check in-flight dedup/cap synchronously after async horizon await before reserving
+        # P1-6: Resolve correlated event metadata (from Data API event or cached Gamma payload)
+        event_slug, neg_risk_market_id = await self._resolve_event_meta(condition_id, ev)
+
+        # Re-check in-flight dedup/market/event caps synchronously after async awaits before reserving
         dedup_ok2, dedup_reason2 = await self._check_dedup_cooldown(
             wallet.address, token_id, include_in_flight=True
         )
@@ -1497,21 +1833,60 @@ class PolyCopyBot:
             )
             return
 
-        reserved_usd = sizing.order_usd
+        ev_ok, ev_reason, capped_order_usd = await self._check_event_cap(
+            event_slug,
+            neg_risk_market_id,
+            sizing.order_usd,
+            sizing.max_event_exposure_usd,
+            include_in_flight=True,
+            allow_minor_trim=True,
+        )
+        if not ev_ok:
+            inserted = await self.db.record_skip(
+                bot_id=self.cfg.bot_id,
+                action="SKIP_EVENT_CAP",
+                source_wallet=wallet.address,
+                tx_hash=tx_hash,
+                market_question=question,
+                token_id=token_id,
+                outcome=outcome,
+                wallet_price=wallet_price,
+                sim_price=None,
+                slippage_pct=None,
+                size_usd=whale_usdc,
+                note=ev_reason,
+            )
+            if inserted:
+                logger.info(
+                    "SKIP_EVENT_CAP [%s] %s (%s) @ $%.4f ($%.0f): %s",
+                    wallet.label,
+                    question[:50],
+                    outcome,
+                    wallet_price,
+                    whale_usdc,
+                    ev_reason,
+                )
+            return
+
+        reserved_usd = capped_order_usd
         wt_key = (wallet.address.lower(), str(token_id))
+        ev_keys = self._event_keys(event_slug, neg_risk_market_id)
         self._in_flight_txs.add(tx_hash)
         self._in_flight_wallet_tokens[wt_key] = time.monotonic()
         self._in_flight_market_buys[condition_id] = self._in_flight_market_buys.get(condition_id, 0) + 1
         self._in_flight_market_usd[condition_id] = (
             self._in_flight_market_usd.get(condition_id, 0.0) + reserved_usd
         )
+        for ek in ev_keys:
+            self._in_flight_event_usd[ek] = self._in_flight_event_usd.get(ek, 0.0) + reserved_usd
         delay_txt = (
             f"ждём {self.cfg.reaction_delay_sec:.1f} сек..."
             if self.cfg.reaction_delay_sec > 0.0
             else "исполняем сразу (delay=0.0s)"
         )
+        conv_tag = f" conv={sizing.conviction_mult:.2f}x" if sizing.conviction_mult < 0.999 else ""
         logger.info(
-            "Сигнал BUY от %s: %s [%s] whale=$%.0f @ $%.4f | eq=$%.2f stake=$%.2f (%.2f%%) — %s",
+            "Сигнал BUY от %s: %s [%s] whale=$%.0f @ $%.4f | eq=$%.2f stake=$%.2f (%.2f%%%s) — %s",
             wallet.label,
             question[:55],
             outcome,
@@ -1520,6 +1895,7 @@ class PolyCopyBot:
             sizing.effective_equity_usd,
             sizing.order_usd,
             sizing.stake_pct * 100.0,
+            conv_tag,
             delay_txt,
         )
         self._spawn_bg_task(
@@ -1534,6 +1910,10 @@ class PolyCopyBot:
                 whale_usdc=whale_usdc,
                 reserved_in_flight=True,
                 reserved_order_usd=reserved_usd,
+                event_slug=event_slug,
+                neg_risk_market_id=neg_risk_market_id,
+                conviction_mult=conv_mult,
+                conviction_note=conv_note,
             )
         )
 
@@ -1549,8 +1929,13 @@ class PolyCopyBot:
         whale_usdc: float,
         reserved_in_flight: bool = False,
         reserved_order_usd: float | None = None,
+        event_slug: str = "",
+        neg_risk_market_id: str = "",
+        conviction_mult: float = 1.0,
+        conviction_note: str = "",
     ) -> None:
         wt_key = (wallet.address.lower(), str(token_id))
+        ev_keys = self._event_keys(event_slug, neg_risk_market_id)
         release_usd = float(reserved_order_usd) if reserved_order_usd is not None else float(self.cfg.trade_size_usd)
         try:
             if self.cfg.reaction_delay_sec > 0.0:
@@ -1558,8 +1943,34 @@ class PolyCopyBot:
             if self.stop_event.is_set():
                 return
 
+            mm_blocked, mm_reason = self._mm_detector.check(wallet.address, condition_id)
+            if mm_blocked:
+                await self.db.record_skip(
+                    bot_id=self.cfg.bot_id,
+                    action="SKIP_MARKET_MAKER",
+                    source_wallet=wallet.address,
+                    tx_hash=tx_hash,
+                    market_question=question,
+                    token_id=token_id,
+                    outcome=outcome,
+                    wallet_price=wallet_price,
+                    sim_price=None,
+                    slippage_pct=None,
+                    size_usd=whale_usdc,
+                    note=f"post_delay_{mm_reason}",
+                )
+                logger.warning(
+                    "SKIP_MARKET_MAKER (после задержки) [%s] condition=%s %s (%s): %s",
+                    wallet.label,
+                    condition_id,
+                    question[:50],
+                    outcome,
+                    mm_reason,
+                )
+                return
+
             eff_eq = await self._compute_effective_equity_usd()
-            sizing = compute_copy_sizing(eff_eq, self.cfg)
+            sizing = compute_copy_sizing(eff_eq, self.cfg, conviction_mult=conviction_mult)
             if not sizing.ok:
                 await self.db.record_skip(
                     bot_id=self.cfg.bot_id,
@@ -1579,6 +1990,38 @@ class PolyCopyBot:
                 return
 
             order_usd = sizing.order_usd
+            ev_ok_pre, ev_reason_pre, trimmed_order_usd = await self._check_event_cap(
+                event_slug,
+                neg_risk_market_id,
+                order_usd,
+                sizing.max_event_exposure_usd,
+                include_in_flight=False,
+                allow_minor_trim=True,
+            )
+            if not ev_ok_pre:
+                await self.db.record_skip(
+                    bot_id=self.cfg.bot_id,
+                    action="SKIP_EVENT_CAP",
+                    source_wallet=wallet.address,
+                    tx_hash=tx_hash,
+                    market_question=question,
+                    token_id=token_id,
+                    outcome=outcome,
+                    wallet_price=wallet_price,
+                    sim_price=None,
+                    slippage_pct=None,
+                    size_usd=order_usd,
+                    note=f"post_delay_{ev_reason_pre}",
+                )
+                logger.info(
+                    "SKIP_EVENT_CAP (после задержки) [%s] %s (%s): %s",
+                    wallet.label,
+                    question[:50],
+                    outcome,
+                    ev_reason_pre,
+                )
+                return
+            order_usd = trimmed_order_usd
 
             try:
                 book = await self.api.get_orderbook(token_id)
@@ -1612,12 +2055,17 @@ class PolyCopyBot:
                 fee_rate=self.cfg.fee_rate,
                 max_slippage_pct=self.cfg.max_slippage_pct,
                 max_slippage_abs=self.cfg.max_slippage_abs,
+                min_exec_price=self.cfg.min_whale_price,
+                max_exec_price=self.cfg.max_whale_price,
+                max_negative_slippage_pct=self.cfg.max_negative_slippage_pct,
+                max_relative_spread_pct=self.cfg.max_relative_spread_pct,
             )
 
             if not sim.ok or sim.vwap_price is None or sim.slippage_pct is None:
+                skip_action = sim.skip_action or "SKIP_SLIPPAGE"
                 await self.db.record_skip(
                     bot_id=self.cfg.bot_id,
-                    action="SKIP_SLIPPAGE",
+                    action=skip_action,
                     source_wallet=wallet.address,
                     tx_hash=tx_hash,
                     market_question=question,
@@ -1629,18 +2077,55 @@ class PolyCopyBot:
                     size_usd=order_usd,
                     note=sim.reason,
                 )
-                logger.info(
-                    "SKIP_SLIPPAGE [%s] %s [%s]: whale=$%.4f, %s",
+                log_fn = (
+                    logger.warning
+                    if skip_action
+                    in ("SKIP_PRICE_MISMATCH", "SKIP_PRICE_LOW", "SKIP_PRICE_HIGH", "SKIP_WIDE_SPREAD")
+                    else logger.info
+                )
+                vwap_txt = f"${sim.vwap_price:.4f}" if sim.vwap_price is not None else "n/a"
+                slip_txt = f"{sim.slippage_pct:+.2f}%" if sim.slippage_pct is not None else "n/a"
+                log_fn(
+                    "%s [%s] %s [%s]: whale=$%.4f, vwap=%s (%s), %s",
+                    skip_action,
                     wallet.label,
                     question[:50],
                     outcome,
                     wallet_price,
+                    vwap_txt,
+                    slip_txt,
                     sim.reason,
                 )
                 return
 
-            # Re-verify opposite-side & limits atomically under lock right before committing
+            # Re-verify MM, opposite-side & limits atomically under lock right before committing
             async with self._trade_lock:
+                mm_blocked2, mm_reason2 = self._mm_detector.check(wallet.address, condition_id)
+                if mm_blocked2:
+                    await self.db.record_skip(
+                        bot_id=self.cfg.bot_id,
+                        action="SKIP_MARKET_MAKER",
+                        source_wallet=wallet.address,
+                        tx_hash=tx_hash,
+                        market_question=question,
+                        token_id=token_id,
+                        outcome=outcome,
+                        wallet_price=wallet_price,
+                        sim_price=sim.vwap_price,
+                        slippage_pct=sim.slippage_pct,
+                        size_usd=order_usd,
+                        note=f"pre_commit_{mm_reason2}",
+                    )
+                    logger.warning(
+                        "SKIP_MARKET_MAKER (перед исполнением) [%s] condition=%s %s (%s): %s",
+                        wallet.label,
+                        condition_id,
+                        question[:50],
+                        outcome,
+                        mm_reason2,
+                    )
+                    return
+
                 opp = await self.db.get_opposite_open_position(
                     self.cfg.bot_id, condition_id, token_id
                 )
@@ -1806,6 +2291,38 @@ class PolyCopyBot:
                     )
                     return
 
+                ev_ok, ev_reason, _ = await self._check_event_cap(
+                    event_slug,
+                    neg_risk_market_id,
+                    sim.gross_usd,
+                    sizing.max_event_exposure_usd,
+                    include_in_flight=False,
+                    allow_minor_trim=False,
+                )
+                if not ev_ok:
+                    await self.db.record_skip(
+                        bot_id=self.cfg.bot_id,
+                        action="SKIP_EVENT_CAP",
+                        source_wallet=wallet.address,
+                        tx_hash=tx_hash,
+                        market_question=question,
+                        token_id=token_id,
+                        outcome=outcome,
+                        wallet_price=wallet_price,
+                        sim_price=sim.vwap_price,
+                        slippage_pct=sim.slippage_pct,
+                        size_usd=order_usd,
+                        note=f"post_delay_{ev_reason}",
+                    )
+                    logger.info(
+                        "SKIP_EVENT_CAP (после задержки) [%s] %s (%s): %s",
+                        wallet.label,
+                        question[:50],
+                        outcome,
+                        ev_reason,
+                    )
+                    return
+
                 exec_price = sim.vwap_price
                 exec_gross_usd = sim.gross_usd
                 exec_shares = sim.shares
@@ -1815,9 +2332,11 @@ class PolyCopyBot:
                     if sizing.effective_equity_usd > 0
                     else 0.0
                 )
+                conv_meta = f";conv={sizing.conviction_mult:.2f}x" if sizing.conviction_mult < 0.999 else ""
+                ev_meta = f";event={event_slug[:40]}" if event_slug else ""
                 exec_note = (
                     f"eq=${sizing.effective_equity_usd:.2f};pct={stake_pct_actual:.2f}%;"
-                    f"levels={sim.levels_used}, whale_usd={whale_usdc:.2f}"
+                    f"levels={sim.levels_used}, whale_usd={whale_usdc:.2f}{conv_meta}{ev_meta}"
                 )
 
                 executed_live_fill = False
@@ -1907,6 +2426,8 @@ class PolyCopyBot:
                         fee_usd=exec_fee_usd,
                         note=exec_note,
                         execution_status=self._execution_status_label,
+                        event_slug=event_slug,
+                        neg_risk_market_id=neg_risk_market_id,
                     )
                     reject_action, reject_reason = None, "ok"
                 else:
@@ -1931,6 +2452,9 @@ class PolyCopyBot:
                         dedup_cooldown_sec=self.cfg.market_dedup_cooldown_sec,
                         note=exec_note,
                         execution_status=self._execution_status_label,
+                        event_slug=event_slug,
+                        neg_risk_market_id=neg_risk_market_id,
+                        max_event_exposure_usd=sizing.max_event_exposure_usd,
                     )
 
                 if not committed and reject_action:
@@ -2003,6 +2527,12 @@ class PolyCopyBot:
                     self._in_flight_market_usd.pop(condition_id, None)
                 else:
                     self._in_flight_market_usd[condition_id] = rem_usd
+                for ek in ev_keys:
+                    rem_ev = self._in_flight_event_usd.get(ek, 0.0) - release_usd
+                    if rem_ev <= 1e-6:
+                        self._in_flight_event_usd.pop(ek, None)
+                    else:
+                        self._in_flight_event_usd[ek] = rem_ev
 
     # ------------------------------------------------------------------
     # SELL Signal Handling

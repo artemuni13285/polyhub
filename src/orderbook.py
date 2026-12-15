@@ -25,6 +25,9 @@ class BuySimulationResult:
     available_usd: float
     levels_used: int
     worst_ask: float | None = None
+    best_bid: float | None = None
+    relative_spread_pct: float | None = None
+    skip_action: str | None = None
 
 
 @dataclass(slots=True)
@@ -83,6 +86,31 @@ def calc_max_buy_price(
     return min(rel_limit, abs_limit)
 
 
+def calc_min_buy_price(
+    wallet_price: float,
+    max_negative_slippage_pct: float,
+) -> float:
+    """Return the minimum acceptable execution price for a given negative slippage cap (e.g. 0.25 -> -25%)."""
+    if wallet_price <= 0.0 or max_negative_slippage_pct <= 0.0:
+        return 0.0
+    return max(0.0, wallet_price * (1.0 - max_negative_slippage_pct))
+
+
+def calc_relative_spread(
+    best_bid: float | None,
+    best_ask: float | None,
+) -> float | None:
+    """Compute relative bid-ask spread `(best_ask - best_bid) / mid` as a fraction (e.g. 0.08 = 8%)."""
+    if best_bid is None or best_ask is None or best_bid <= 0.0 or best_ask <= 0.0:
+        return None
+    mid = (best_ask + best_bid) / 2.0
+    if mid <= 0.0:
+        return None
+    if best_ask <= best_bid:
+        return 0.0
+    return (best_ask - best_bid) / mid
+
+
 def simulate_buy_from_book(
     book: Mapping[str, Any],
     order_usd: float,
@@ -90,14 +118,28 @@ def simulate_buy_from_book(
     fee_rate: float,
     max_slippage_pct: float,
     max_slippage_abs: float,
+    *,
+    min_exec_price: float | None = None,
+    max_exec_price: float | None = None,
+    max_negative_slippage_pct: float | None = None,
+    max_relative_spread_pct: float | None = None,
 ) -> BuySimulationResult:
-    """Walk CLOB asks from lowest (best) price upwards to compute realistic VWAP.
+    """Walk CLOB asks from lowest (best) price upwards to compute realistic VWAP & enforce entry guards.
 
     Fee model: `order_usd` (e.g. $60) is debited from cash; `fee_usd = order_usd * fee_rate`
     is deducted from the entry budget, and `net_usd = order_usd - fee_usd` buys shares
     at the live orderbook VWAP. Liquidity is verified against the full `order_usd` depth.
+
+    Entry guards (P0-1 / P1-6, optional for backwards compatibility with unit callers):
+    - `max_relative_spread_pct`: reject if `best_bid <= 0` or `(best_ask - best_bid)/mid > max` (`SKIP_WIDE_SPREAD`).
+    - `min_exec_price` / `max_exec_price`: enforce `[min, max]` corridor on BOTH `best_ask` and `vwap_price`
+      (`SKIP_PRICE_LOW` / `SKIP_PRICE_HIGH`).
+    - `max_negative_slippage_pct`: reject if `vwap_price < wallet_price * (1 - max_negative_slippage_pct)`
+      (`SKIP_PRICE_MISMATCH`).
     """
     asks = parse_levels(book.get("asks", []), ascending=True)
+    bids = parse_levels(book.get("bids", []), ascending=False)
+    best_bid = bids[0].price if bids else None
     max_allowed = calc_max_buy_price(wallet_price, max_slippage_pct, max_slippage_abs)
 
     if not asks:
@@ -114,10 +156,57 @@ def simulate_buy_from_book(
             max_allowed_price=max_allowed,
             available_usd=0.0,
             levels_used=0,
+            best_bid=best_bid,
+            relative_spread_pct=None,
+            skip_action="SKIP_SLIPPAGE",
         )
 
     best_ask = asks[0].price
+    rel_spread = calc_relative_spread(best_bid, best_ask)
     total_available_usd = sum(lvl.price * lvl.size for lvl in asks)
+
+    # Guard 1: Relative bid-ask spread filter (P0-1 / P1-6)
+    if max_relative_spread_pct is not None and max_relative_spread_pct > 0.0:
+        if best_bid is None or best_bid <= 0.0:
+            return BuySimulationResult(
+                ok=False,
+                reason=f"wide_spread (no_live_bid, best_ask=${best_ask:.4f})",
+                vwap_price=None,
+                best_ask=best_ask,
+                shares=0.0,
+                gross_usd=order_usd,
+                net_usd=0.0,
+                fee_usd=0.0,
+                slippage_pct=None,
+                max_allowed_price=max_allowed,
+                available_usd=total_available_usd,
+                levels_used=0,
+                best_bid=best_bid,
+                relative_spread_pct=None,
+                skip_action="SKIP_WIDE_SPREAD",
+            )
+        if rel_spread is None or rel_spread > max_relative_spread_pct + 1e-12:
+            sp_pct = (rel_spread * 100.0) if rel_spread is not None else 100.0
+            return BuySimulationResult(
+                ok=False,
+                reason=(
+                    f"wide_spread (bid=${best_bid:.4f}, ask=${best_ask:.4f}, "
+                    f"spread={sp_pct:.2f}% > max={max_relative_spread_pct * 100.0:.1f}%)"
+                ),
+                vwap_price=None,
+                best_ask=best_ask,
+                shares=0.0,
+                gross_usd=order_usd,
+                net_usd=0.0,
+                fee_usd=0.0,
+                slippage_pct=None,
+                max_allowed_price=max_allowed,
+                available_usd=total_available_usd,
+                levels_used=0,
+                best_bid=best_bid,
+                relative_spread_pct=rel_spread,
+                skip_action="SKIP_WIDE_SPREAD",
+            )
 
     # First check full order_usd depth and VWAP on full order_usd
     remaining_check = order_usd
@@ -152,6 +241,9 @@ def simulate_buy_from_book(
             max_allowed_price=max_allowed,
             available_usd=total_available_usd,
             levels_used=levels_used,
+            best_bid=best_bid,
+            relative_spread_pct=rel_spread,
+            skip_action="SKIP_SLIPPAGE",
         )
 
     fee_usd = order_usd * fee_rate
@@ -175,7 +267,82 @@ def simulate_buy_from_book(
     vwap_price = net_usd / bought_shares
     slippage_pct = ((vwap_price - wallet_price) / wallet_price) * 100.0 if wallet_price > 0 else 0.0
 
-    # Enforce strict slippage check (using the more conservative of full-order VWAP and net VWAP)
+    # Guard 2: Actual execution price corridor on BOTH best_ask and vwap_price (P0-1)
+    if min_exec_price is not None and min_exec_price > 0.0:
+        if best_ask < min_exec_price - 1e-12 or vwap_price < min_exec_price - 1e-12:
+            return BuySimulationResult(
+                ok=False,
+                reason=(
+                    f"exec_price_low (best_ask=${best_ask:.4f}, vwap=${vwap_price:.4f} < "
+                    f"min=${min_exec_price:.2f}, whale=${wallet_price:.4f}, dev={slippage_pct:+.2f}%)"
+                ),
+                vwap_price=vwap_price,
+                best_ask=best_ask,
+                shares=0.0,
+                gross_usd=order_usd,
+                net_usd=net_usd,
+                fee_usd=fee_usd,
+                slippage_pct=slippage_pct,
+                max_allowed_price=max_allowed,
+                available_usd=total_available_usd,
+                levels_used=net_levels_used,
+                worst_ask=worst_ask,
+                best_bid=best_bid,
+                relative_spread_pct=rel_spread,
+                skip_action="SKIP_PRICE_LOW",
+            )
+
+    if max_exec_price is not None and max_exec_price > 0.0:
+        if best_ask > max_exec_price + 1e-12 or vwap_price > max_exec_price + 1e-12:
+            return BuySimulationResult(
+                ok=False,
+                reason=(
+                    f"exec_price_high (best_ask=${best_ask:.4f}, vwap=${vwap_price:.4f} > "
+                    f"max=${max_exec_price:.2f}, whale=${wallet_price:.4f}, dev={slippage_pct:+.2f}%)"
+                ),
+                vwap_price=vwap_price,
+                best_ask=best_ask,
+                shares=0.0,
+                gross_usd=order_usd,
+                net_usd=net_usd,
+                fee_usd=fee_usd,
+                slippage_pct=slippage_pct,
+                max_allowed_price=max_allowed,
+                available_usd=total_available_usd,
+                levels_used=net_levels_used,
+                worst_ask=worst_ask,
+                best_bid=best_bid,
+                relative_spread_pct=rel_spread,
+                skip_action="SKIP_PRICE_HIGH",
+            )
+
+    # Guard 3: Negative slippage / severe price mismatch cap (P0-1)
+    if max_negative_slippage_pct is not None and max_negative_slippage_pct > 0.0 and wallet_price > 0.0:
+        min_allowed_from_whale = calc_min_buy_price(wallet_price, max_negative_slippage_pct)
+        if vwap_price < min_allowed_from_whale - 1e-12:
+            return BuySimulationResult(
+                ok=False,
+                reason=(
+                    f"price_mismatch (whale=${wallet_price:.4f}, vwap=${vwap_price:.4f}, "
+                    f"dev={slippage_pct:+.2f}% < -{max_negative_slippage_pct * 100.0:.1f}%)"
+                ),
+                vwap_price=vwap_price,
+                best_ask=best_ask,
+                shares=0.0,
+                gross_usd=order_usd,
+                net_usd=net_usd,
+                fee_usd=fee_usd,
+                slippage_pct=slippage_pct,
+                max_allowed_price=max_allowed,
+                available_usd=total_available_usd,
+                levels_used=net_levels_used,
+                worst_ask=worst_ask,
+                best_bid=best_bid,
+                relative_spread_pct=rel_spread,
+                skip_action="SKIP_PRICE_MISMATCH",
+            )
+
+    # Guard 4: Strict positive slippage check (using the more conservative of full-order VWAP and net VWAP)
     full_vwap = order_usd / check_shares
     effective_check_vwap = max(vwap_price, full_vwap)
     if effective_check_vwap > max_allowed + 1e-12:
@@ -196,6 +363,10 @@ def simulate_buy_from_book(
             max_allowed_price=max_allowed,
             available_usd=total_available_usd,
             levels_used=levels_used,
+            worst_ask=worst_ask,
+            best_bid=best_bid,
+            relative_spread_pct=rel_spread,
+            skip_action="SKIP_SLIPPAGE",
         )
 
     return BuySimulationResult(
@@ -212,6 +383,9 @@ def simulate_buy_from_book(
         available_usd=total_available_usd,
         levels_used=net_levels_used,
         worst_ask=worst_ask,
+        best_bid=best_bid,
+        relative_spread_pct=rel_spread,
+        skip_action=None,
     )
 
 

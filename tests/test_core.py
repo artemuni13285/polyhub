@@ -995,9 +995,12 @@ class TestOppositeSideProtection(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(st_race["skip_opposite_side"], 2)
                 self.assertEqual(st_race["buys"], 1)
 
-                # 4) Adding to SAME side (Celtics, same token_id) MUST STILL BE ALLOWED
+                # 4) Adding to SAME side (Celtics, same token_id) by another non-MM whale MUST STILL BE ALLOWED
+                # (Note: w2 just bought Spurs on 0xcond_nba milliseconds ago, so w2 buying Celtics is now
+                # intentionally caught by P0-1 bilateral MM detection; use w3 to test same-side co-buying.)
+                w3 = TrackedWallet("0x52d93dcf81444f793dda7fedc370f7a35101fb1a", "LuckyLoo", True, 0)
                 await bot._handle_whale_buy(
-                    w2,
+                    w3,
                     {
                         "transaction_hash": "0xtx_celtics_add",
                         "condition_id": "0xcond_nba",
@@ -1380,9 +1383,12 @@ class TestCrossBotOppositeGuard(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(st2["skip_cross_bot_opposite"], 2)
                 self.assertEqual(st2["buys"], 0)
 
-                # 3) Same token (Celtics == poly_sport's Celtics) -> ALLOWED!
+                # 3) Same token (Celtics == poly_sport's Celtics) from a directional (non-MM) whale -> ALLOWED!
+                # (Note: w just bought Nets on 0xcond_nba_xbot milliseconds ago, so w buying Celtics is now
+                # intentionally blocked by P0-1 bilateral MM guard; use w_same for directional same-side entry.)
+                w_same = TrackedWallet("0x934a00000000000000000000000000000000a684", "Richidd", True, 0)
                 await bot._handle_whale_buy(
-                    w,
+                    w_same,
                     {
                         "transaction_hash": "0xtx_xbot_same",
                         "condition_id": "0xcond_nba_xbot",

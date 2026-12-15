@@ -52,6 +52,8 @@ class Position:
     opened_at: str
     closed_at: str | None
     buy_count: int = 1
+    event_slug: str = ""
+    neg_risk_market_id: str = ""
 
 
 SCHEMA_SQL = """
@@ -88,7 +90,9 @@ CREATE TABLE IF NOT EXISTS positions (
     status TEXT NOT NULL DEFAULT 'OPEN',
     opened_at TEXT NOT NULL,
     closed_at TEXT,
-    buy_count INTEGER NOT NULL DEFAULT 1
+    buy_count INTEGER NOT NULL DEFAULT 1,
+    event_slug TEXT NOT NULL DEFAULT '',
+    neg_risk_market_id TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_positions_bot_status
@@ -177,6 +181,17 @@ class SimDatabase:
             await self._conn.execute(
                 "ALTER TABLE positions ADD COLUMN execution_status TEXT NOT NULL DEFAULT 'paper';"
             )
+        if "event_slug" not in pcols:
+            await self._conn.execute(
+                "ALTER TABLE positions ADD COLUMN event_slug TEXT NOT NULL DEFAULT '';"
+            )
+        if "neg_risk_market_id" not in pcols:
+            await self._conn.execute(
+                "ALTER TABLE positions ADD COLUMN neg_risk_market_id TEXT NOT NULL DEFAULT '';"
+            )
+        await self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_positions_bot_event_status ON positions (bot_id, event_slug, status);"
+        )
         tcur = await self._conn.execute("PRAGMA table_info(trades_log);")
         tcols = {row["name"] for row in await tcur.fetchall()}
         if "execution_status" not in tcols:
@@ -496,6 +511,8 @@ class SimDatabase:
     def _row_to_position(row: aiosqlite.Row) -> Position:
         keys = row.keys() if hasattr(row, "keys") else ()
         buy_cnt = int(row["buy_count"]) if "buy_count" in keys and row["buy_count"] is not None else 1
+        ev_slug = str(row["event_slug"] or "") if "event_slug" in keys else ""
+        nrm_id = str(row["neg_risk_market_id"] or "") if "neg_risk_market_id" in keys else ""
         return Position(
             id=int(row["id"]),
             bot_id=row["bot_id"],
@@ -511,6 +528,8 @@ class SimDatabase:
             opened_at=row["opened_at"],
             closed_at=row["closed_at"],
             buy_count=buy_cnt,
+            event_slug=ev_slug,
+            neg_risk_market_id=nrm_id,
         )
 
     async def get_open_positions(self, bot_id: str) -> list[Position]:
@@ -588,6 +607,59 @@ class SimDatabase:
         )
         row = await cur.fetchone()
         return float(row["total"]) if row else 0.0
+
+    async def get_event_open_cost(
+        self,
+        bot_id: str,
+        event_slug: str = "",
+        neg_risk_market_id: str = "",
+    ) -> float:
+        """Sum OPEN position cost_usd across all correlated sub-markets sharing event_slug or negRiskMarketID."""
+        slug_norm = (event_slug or "").strip().lower()
+        nrm_norm = (neg_risk_market_id or "").strip().lower()
+        if not slug_norm and not nrm_norm:
+            return 0.0
+        clauses: list[str] = []
+        params: list[Any] = [bot_id]
+        if slug_norm:
+            clauses.append("LOWER(event_slug) = ?")
+            params.append(slug_norm)
+        if nrm_norm:
+            clauses.append("LOWER(neg_risk_market_id) = ?")
+            params.append(nrm_norm)
+        where_expr = " OR ".join(clauses)
+        cur = await self.conn.execute(
+            f"""
+            SELECT COALESCE(SUM(cost_usd), 0.0) AS total
+              FROM positions
+             WHERE bot_id = ? AND status = 'OPEN' AND ({where_expr})
+            """,
+            tuple(params),
+        )
+        row = await cur.fetchone()
+        return float(row["total"]) if row else 0.0
+
+    async def update_position_event_meta(
+        self,
+        position_id: int,
+        event_slug: str = "",
+        neg_risk_market_id: str = "",
+    ) -> None:
+        """Backfill event_slug / neg_risk_market_id on an existing position without altering shares or cost."""
+        slug_norm = (event_slug or "").strip().lower()
+        nrm_norm = (neg_risk_market_id or "").strip().lower()
+        if not slug_norm and not nrm_norm:
+            return
+        await self.conn.execute(
+            """
+            UPDATE positions
+               SET event_slug = CASE WHEN COALESCE(event_slug, '') = '' THEN ? ELSE event_slug END,
+                   neg_risk_market_id = CASE WHEN COALESCE(neg_risk_market_id, '') = '' THEN ? ELSE neg_risk_market_id END
+             WHERE id = ?
+            """,
+            (slug_norm, nrm_norm, int(position_id)),
+        )
+        await self.conn.commit()
 
     async def get_market_open_buy_count(self, bot_id: str, condition_id: str) -> int:
         """Return total executed BUY fills across all currently OPEN positions on this condition_id."""
@@ -723,6 +795,8 @@ class SimDatabase:
         fee_usd: float,
         note: str = "",
         execution_status: str = "paper",
+        event_slug: str = "",
+        neg_risk_market_id: str = "",
     ) -> tuple[bool, float]:
         """Atomically record BUY trade, deduct cash, and create/add to OPEN position.
 
@@ -730,6 +804,8 @@ class SimDatabase:
         """
         now = utc_now_iso()
         wallet_norm = source_wallet.lower()
+        slug_norm = (event_slug or "").strip().lower()
+        nrm_norm = (neg_risk_market_id or "").strip().lower()
         try:
             await self.conn.execute("BEGIN IMMEDIATE;")
             cur = await self.conn.execute(
@@ -801,10 +877,12 @@ class SimDatabase:
                        SET shares = ?,
                            avg_entry_price = ?,
                            cost_usd = ?,
-                           buy_count = COALESCE(buy_count, 1) + 1
+                           buy_count = COALESCE(buy_count, 1) + 1,
+                           event_slug = CASE WHEN COALESCE(event_slug, '') = '' THEN ? ELSE event_slug END,
+                           neg_risk_market_id = CASE WHEN COALESCE(neg_risk_market_id, '') = '' THEN ? ELSE neg_risk_market_id END
                      WHERE id = ?
                     """,
-                    (new_shares, new_avg, new_cost, existing["id"]),
+                    (new_shares, new_avg, new_cost, slug_norm, nrm_norm, existing["id"]),
                 )
             else:
                 await self.conn.execute(
@@ -812,8 +890,9 @@ class SimDatabase:
                     INSERT INTO positions (
                         bot_id, condition_id, market_question, token_id, outcome,
                         shares, avg_entry_price, cost_usd, source_wallet,
-                        status, opened_at, closed_at, buy_count, execution_status
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, NULL, 1, ?)
+                        status, opened_at, closed_at, buy_count, execution_status,
+                        event_slug, neg_risk_market_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, NULL, 1, ?, ?, ?)
                     """,
                     (
                         bot_id,
@@ -827,6 +906,8 @@ class SimDatabase:
                         wallet_norm,
                         now,
                         execution_status,
+                        slug_norm,
+                        nrm_norm,
                     ),
                 )
 
@@ -869,8 +950,11 @@ class SimDatabase:
         dedup_cooldown_sec: float = 0.0,
         note: str = "",
         execution_status: str = "paper",
+        event_slug: str = "",
+        neg_risk_market_id: str = "",
+        max_event_exposure_usd: float = 0.0,
     ) -> tuple[bool, float, str | None, str]:
-        """Atomically verify all market/dedup/cash guards and commit BUY inside BEGIN IMMEDIATE.
+        """Atomically verify all market/event/dedup/cash guards and commit BUY inside BEGIN IMMEDIATE.
 
         Guarantees zero race conditions between concurrent split-fills or rapid averaging-in.
         Returns (committed, cash_usd, reject_action, reject_reason).
@@ -878,6 +962,8 @@ class SimDatabase:
         now_dt = datetime.now(timezone.utc)
         now = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
         wallet_norm = source_wallet.strip().lower()
+        slug_norm = (event_slug or "").strip().lower()
+        nrm_norm = (neg_risk_market_id or "").strip().lower()
         try:
             await self.conn.execute("BEGIN IMMEDIATE;")
 
@@ -957,6 +1043,36 @@ class SimDatabase:
                     "SKIP_MARKET_CAP",
                     f"market_usd_cap (${mkt_cost:.2f} + ${gross_usd:.2f} > ${max_usd_per_market:.2f})",
                 )
+
+            # 2b. Correlated event cap across event_slug / negRiskMarketID (P1-6)
+            if max_event_exposure_usd > 0.0 and (slug_norm or nrm_norm):
+                ev_clauses: list[str] = []
+                ev_params: list[Any] = [bot_id]
+                if slug_norm:
+                    ev_clauses.append("LOWER(event_slug) = ?")
+                    ev_params.append(slug_norm)
+                if nrm_norm:
+                    ev_clauses.append("LOWER(neg_risk_market_id) = ?")
+                    ev_params.append(nrm_norm)
+                ev_cur = await self.conn.execute(
+                    f"""
+                    SELECT COALESCE(SUM(cost_usd), 0.0) AS ev_cost
+                      FROM positions
+                     WHERE bot_id = ? AND status = 'OPEN' AND ({' OR '.join(ev_clauses)})
+                    """,
+                    tuple(ev_params),
+                )
+                ev_row = await ev_cur.fetchone()
+                ev_cost = float(ev_row["ev_cost"] or 0.0) if ev_row else 0.0
+                if ev_cost + gross_usd > max_event_exposure_usd + 1e-9:
+                    await self.conn.execute("ROLLBACK;")
+                    ev_lbl = slug_norm or nrm_norm[:16]
+                    return (
+                        False,
+                        cur_cash,
+                        "SKIP_EVENT_CAP",
+                        f"event_cap ({ev_lbl}: ${ev_cost:.2f} + ${gross_usd:.2f} > ${max_event_exposure_usd:.2f})",
+                    )
 
             # 3. Portfolio total exposure & cash reserve
             tot_cur = await self.conn.execute(
@@ -1052,10 +1168,12 @@ class SimDatabase:
                        SET shares = ?,
                            avg_entry_price = ?,
                            cost_usd = ?,
-                           buy_count = COALESCE(buy_count, 1) + 1
+                           buy_count = COALESCE(buy_count, 1) + 1,
+                           event_slug = CASE WHEN COALESCE(event_slug, '') = '' THEN ? ELSE event_slug END,
+                           neg_risk_market_id = CASE WHEN COALESCE(neg_risk_market_id, '') = '' THEN ? ELSE neg_risk_market_id END
                      WHERE id = ?
                     """,
-                    (new_shares, new_avg, new_cost, existing["id"]),
+                    (new_shares, new_avg, new_cost, slug_norm, nrm_norm, existing["id"]),
                 )
             else:
                 await self.conn.execute(
@@ -1063,8 +1181,9 @@ class SimDatabase:
                     INSERT INTO positions (
                         bot_id, condition_id, market_question, token_id, outcome,
                         shares, avg_entry_price, cost_usd, source_wallet,
-                        status, opened_at, closed_at, buy_count, execution_status
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, NULL, 1, ?)
+                        status, opened_at, closed_at, buy_count, execution_status,
+                        event_slug, neg_risk_market_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, NULL, 1, ?, ?, ?)
                     """,
                     (
                         bot_id,
@@ -1078,6 +1197,8 @@ class SimDatabase:
                         wallet_norm,
                         now,
                         execution_status,
+                        slug_norm,
+                        nrm_norm,
                     ),
                 )
 
