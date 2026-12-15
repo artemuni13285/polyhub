@@ -22,6 +22,14 @@ class PolymarketAPIError(RuntimeError):
     """Raised on critical network / 5xx / malformed response errors from Polymarket APIs."""
 
 
+class PolymarketRateLimitError(PolymarketAPIError):
+    """Raised when Polymarket API continues returning HTTP 429 after per-request retries."""
+
+    def __init__(self, message: str, retry_after_sec: float = 5.0) -> None:
+        super().__init__(message)
+        self.retry_after_sec = max(1.0, float(retry_after_sec))
+
+
 def parse_end_date_utc(raw_end_date: str | None) -> datetime | None:
     """Parse Polymarket Gamma endDate / end_date_iso into a UTC-aware datetime."""
     if not raw_end_date:
@@ -295,11 +303,26 @@ class PolymarketClient:
                 if resp.status_code == 404 and allow_404:
                     return None
                 if resp.status_code == 429:
-                    retry_after = float(resp.headers.get("Retry-After", 1.5 * (attempt + 1)))
+                    raw_ra = resp.headers.get("Retry-After")
+                    try:
+                        retry_after = float(raw_ra) if raw_ra is not None else 1.5 * (attempt + 1)
+                    except (TypeError, ValueError):
+                        retry_after = 1.5 * (attempt + 1)
+                    retry_after = max(0.5, min(retry_after, 10.0))
                     if attempt < self._max_retries:
-                        await asyncio.sleep(min(retry_after, 8.0))
+                        logger.warning(
+                            "HTTP 429 rate-limit on %s (attempt %d/%d) — backoff %.1fs",
+                            url,
+                            attempt + 1,
+                            self._max_retries + 1,
+                            retry_after,
+                        )
+                        await asyncio.sleep(retry_after)
                         continue
-                    raise PolymarketAPIError(f"HTTP 429 rate-limited on {url}")
+                    raise PolymarketRateLimitError(
+                        f"HTTP 429 rate-limited on {url}",
+                        retry_after_sec=max(retry_after, 5.0),
+                    )
                 if resp.status_code >= 500:
                     if attempt < self._max_retries:
                         await asyncio.sleep(0.8 * (attempt + 1))

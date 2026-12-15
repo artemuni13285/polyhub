@@ -33,6 +33,7 @@ from src.orderbook import (
 from src.polymarket_api import (
     PolymarketAPIError,
     PolymarketClient,
+    PolymarketRateLimitError,
     evaluate_market_horizon,
     parse_market_resolution,
     resolve_position_from_sources,
@@ -392,6 +393,8 @@ class PolyCopyBot:
         self._config_mtime: float | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._consecutive_api_errors: int = 0
+        self._consecutive_rate_limits: int = 0
+        self._rate_limit_backoff_sec: float = 0.0
         self._wallet_labels: dict[str, str] = {}
         self._live_usdc_cache: tuple[float, float] | None = None
 
@@ -514,7 +517,7 @@ class PolyCopyBot:
         )
         logger.info(
             "Инициализировано состояние бота %s [mode=%s, proxy=%s]: cash=$%.2f, peak=$%.2f, active=%s, wallets=%d, "
-            "sizing=%s, max_buys_per_mkt=%dx, dedup=%.0fs, max_open_per_whale=%d, poll=%.1fs (step=%.2fs)",
+            "sizing=%s, max_buys_per_mkt=%dx, dedup=%.0fs, max_open_per_whale=%d, poll=%.1fs (step=%.2fs), reaction_delay=%.1fs",
             state.bot_id,
             self.cfg.execution_mode,
             mask_proxy_url(self.cfg.proxy_url) or "direct",
@@ -528,6 +531,7 @@ class PolyCopyBot:
             self.cfg.max_open_positions_per_whale,
             self.cfg.poll_interval_sec,
             self.cfg.wallet_poll_delay_sec,
+            self.cfg.reaction_delay_sec,
         )
         if not wallets:
             logger.warning(
@@ -600,6 +604,8 @@ class PolyCopyBot:
             await self.shutdown()
 
     async def _sleep_cancelable(self, seconds: float) -> None:
+        if seconds <= 0.0:
+            return
         try:
             await asyncio.wait_for(self.stop_event.wait(), timeout=seconds)
         except asyncio.TimeoutError:
@@ -610,8 +616,28 @@ class PolyCopyBot:
     # ------------------------------------------------------------------
     async def _record_api_success(self) -> None:
         self._consecutive_api_errors = 0
+        self._consecutive_rate_limits = 0
+        self._rate_limit_backoff_sec = 0.0
+
+    async def _record_rate_limit(self, context: str, exc: PolymarketRateLimitError) -> float:
+        """Soft exponential backoff on HTTP 429 without falsely tripping Kill-Switch on bursts."""
+        self._consecutive_rate_limits += 1
+        base = max(float(getattr(exc, "retry_after_sec", 5.0)), float(self.cfg.poll_interval_sec))
+        backoff = min(30.0, round(base * (2 ** min(self._consecutive_rate_limits - 1, 2)), 1))
+        self._rate_limit_backoff_sec = backoff
+        logger.warning(
+            "Мягкий rate-limit HTTP 429 [%s] (цикл %d) — пауза %.1f сек без остановки Kill-Switch: %s",
+            context,
+            self._consecutive_rate_limits,
+            backoff,
+            exc,
+        )
+        return backoff
 
     async def _record_api_error(self, context: str, exc: Exception) -> None:
+        if isinstance(exc, PolymarketRateLimitError):
+            await self._record_rate_limit(context, exc)
+            return
         self._consecutive_api_errors += 1
         logger.error(
             "Критическая ошибка API (%d/%d) [%s]: %s",
@@ -834,10 +860,17 @@ class PolyCopyBot:
                 }
                 if wallets:
                     any_success = False
+                    rate_limited_backoff = 0.0
                     for idx, wallet in enumerate(wallets):
                         if self.stop_event.is_set():
                             break
-                        ok = await self._poll_single_wallet(wallet)
+                        try:
+                            ok = await self._poll_single_wallet(wallet)
+                        except PolymarketRateLimitError as rl_exc:
+                            rate_limited_backoff = await self._record_rate_limit(
+                                f"activity:{wallet.label}", rl_exc
+                            )
+                            break
                         if ok:
                             any_success = True
                         if (
@@ -846,8 +879,11 @@ class PolyCopyBot:
                             and not self.stop_event.is_set()
                         ):
                             await self._sleep_cancelable(self.cfg.wallet_poll_delay_sec)
-                    if any_success:
+                    if any_success and rate_limited_backoff <= 0.0:
                         await self._record_api_success()
+                    if rate_limited_backoff > 0.0 and not self.stop_event.is_set():
+                        await self._sleep_cancelable(rate_limited_backoff)
+                        continue
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -867,6 +903,8 @@ class PolyCopyBot:
                 limit=100,
                 start=query_start,
             )
+        except PolymarketRateLimitError:
+            raise
         except PolymarketAPIError as exc:
             await self._record_api_error(f"activity:{wallet.label}", exc)
             return False
@@ -1459,8 +1497,13 @@ class PolyCopyBot:
         self._in_flight_market_usd[condition_id] = (
             self._in_flight_market_usd.get(condition_id, 0.0) + reserved_usd
         )
+        delay_txt = (
+            f"ждём {self.cfg.reaction_delay_sec:.1f} сек..."
+            if self.cfg.reaction_delay_sec > 0.0
+            else "исполняем сразу (delay=0.0s)"
+        )
         logger.info(
-            "Сигнал BUY от %s: %s [%s] whale=$%.0f @ $%.4f | eq=$%.2f stake=$%.2f (%.2f%%) — ждём %.1f сек...",
+            "Сигнал BUY от %s: %s [%s] whale=$%.0f @ $%.4f | eq=$%.2f stake=$%.2f (%.2f%%) — %s",
             wallet.label,
             question[:55],
             outcome,
@@ -1469,7 +1512,7 @@ class PolyCopyBot:
             sizing.effective_equity_usd,
             sizing.order_usd,
             sizing.stake_pct * 100.0,
-            self.cfg.reaction_delay_sec,
+            delay_txt,
         )
         self._spawn_bg_task(
             self._execute_delayed_buy(
@@ -1502,7 +1545,8 @@ class PolyCopyBot:
         wt_key = (wallet.address.lower(), str(token_id))
         release_usd = float(reserved_order_usd) if reserved_order_usd is not None else float(self.cfg.trade_size_usd)
         try:
-            await self._sleep_cancelable(self.cfg.reaction_delay_sec)
+            if self.cfg.reaction_delay_sec > 0.0:
+                await self._sleep_cancelable(self.cfg.reaction_delay_sec)
             if self.stop_event.is_set():
                 return
 
@@ -1976,13 +2020,18 @@ class PolyCopyBot:
             return
 
         self._in_flight_txs.add(tx_hash)
+        sell_delay_txt = (
+            f"ждём {self.cfg.reaction_delay_sec:.1f} сек..."
+            if self.cfg.reaction_delay_sec > 0.0
+            else "исполняем сразу (delay=0.0s)"
+        )
         logger.info(
-            "Сигнал SELL от %s по открытой позиции %s [%s] @ $%.4f — ждём %.1f сек...",
+            "Сигнал SELL от %s по открытой позиции %s [%s] @ $%.4f — %s",
             wallet.label,
             question[:55],
             outcome,
             wallet_price,
-            self.cfg.reaction_delay_sec,
+            sell_delay_txt,
         )
         self._spawn_bg_task(
             self._execute_delayed_sell(
@@ -2043,7 +2092,8 @@ class PolyCopyBot:
         whale_sold_shares: float,
     ) -> None:
         try:
-            await self._sleep_cancelable(self.cfg.reaction_delay_sec)
+            if self.cfg.reaction_delay_sec > 0.0:
+                await self._sleep_cancelable(self.cfg.reaction_delay_sec)
             if self.stop_event.is_set():
                 return
 

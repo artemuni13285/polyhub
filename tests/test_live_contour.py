@@ -1123,6 +1123,51 @@ class TestSetupLiveWalletCli(unittest.TestCase):
         self.assertEqual(fake_client.create_market_order.call_count, 2)
         self.assertEqual(fake_client.create_order.call_count, 0)
 
+    def test_live_copy_fast_poll_zero_delay_and_soft_429_backoff(self) -> None:
+        from bot_poly_copy import PolyCopyBot
+        from src.config import BotConfig
+        from src.polymarket_api import PolymarketRateLimitError
+
+        # 1) live/config.copy.live.json must enforce poll=5.0s, step=0.4s, reaction_delay=0.0s
+        live_cfg_path = REPO_ROOT / "live" / "config.copy.live.json"
+        live_cfg = json.loads(live_cfg_path.read_text(encoding="utf-8"))
+        self.assertAlmostEqual(float(live_cfg["poll_interval_sec"]), 5.0)
+        self.assertAlmostEqual(float(live_cfg["wallet_poll_delay_sec"]), 0.4)
+        self.assertAlmostEqual(float(live_cfg["reaction_delay_sec"]), 0.0)
+        active_wallets = [w for w in live_cfg["tracked_wallets"] if w.get("is_active")]
+        self.assertEqual(len(active_wallets), 5)
+
+        # 2) _sleep_cancelable(0.0) returns immediately without calling asyncio.wait_for
+        with tempfile.TemporaryDirectory() as td:
+            cfg = BotConfig(
+                bot_id="live_poly_copy",
+                db_path=str(Path(td) / "test.db"),
+                execution_mode="PAPER",
+                poll_interval_sec=5.0,
+                wallet_poll_delay_sec=0.4,
+                reaction_delay_sec=0.0,
+                max_consecutive_api_errors=5,
+            )
+            bot = PolyCopyBot(cfg)
+            with patch("bot_poly_copy.asyncio.wait_for", new=AsyncMock()) as wait_mock:
+                asyncio.run(bot._sleep_cancelable(0.0))
+                wait_mock.assert_not_called()
+
+            # 3) HTTP 429 triggers soft exponential backoff without incrementing critical Kill-Switch errors
+            rl_exc = PolymarketRateLimitError("HTTP 429 rate-limited on data-api", retry_after_sec=5.0)
+            b1 = asyncio.run(bot._record_rate_limit("activity:Richidd", rl_exc))
+            b2 = asyncio.run(bot._record_rate_limit("activity:Richidd", rl_exc))
+            b3 = asyncio.run(bot._record_rate_limit("activity:Richidd", rl_exc))
+            self.assertEqual((b1, b2, b3), (5.0, 10.0, 20.0))
+            self.assertEqual(bot._consecutive_api_errors, 0)
+            # Even routed through _record_api_error, HTTP 429 must NOT increment critical Kill-Switch counter
+            asyncio.run(bot._record_api_error("clob_buy:tok1", rl_exc))
+            self.assertEqual(bot._consecutive_api_errors, 0)
+            # Recovery resets both counters and backoff
+            asyncio.run(bot._record_api_success())
+            self.assertEqual(bot._consecutive_rate_limits, 0)
+            self.assertEqual(bot._rate_limit_backoff_sec, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
