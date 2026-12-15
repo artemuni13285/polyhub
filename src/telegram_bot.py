@@ -100,9 +100,17 @@ class TelegramNotifier:
 
     async def start(self) -> None:
         if not self.enabled:
-            logger.warning(
-                "Telegram отключён: не заданы TELEGRAM_BOT_TOKEN или TELEGRAM_CHAT_ID в .env"
-            )
+            import os
+
+            managed = os.getenv("TELEGRAM_MANAGED_BY_HUB", "").strip().lower() in ("1", "true", "yes", "on")
+            if managed:
+                logger.info(
+                    "Telegram-уведомления (BUY/SELL/RESOLVE/Kill-Switch/сводки) делегированы внешнему хабу (live_poly_tg_hub)."
+                )
+            else:
+                logger.warning(
+                    "Telegram отключён: не заданы TELEGRAM_BOT_TOKEN или TELEGRAM_CHAT_ID в .env"
+                )
             return
         if self._client is None:
             self._client = httpx.AsyncClient(

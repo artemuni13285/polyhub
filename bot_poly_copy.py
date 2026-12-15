@@ -457,16 +457,28 @@ class PolyCopyBot:
             today_local_date=today_str,
         )
         if self._is_micro_live:
-            live_usdc = await self._get_live_usdc_balance(force=True)
+            col_status = await self.executor.get_collateral_status(auto_refresh=True) if self.executor else None
+            live_usdc = (
+                float(col_status["balance_usd"])
+                if col_status is not None
+                else await self._get_live_usdc_balance(force=True)
+            )
             if live_usdc is not None:
+                self._live_usdc_cache = (time.monotonic(), float(live_usdc))
                 synced = await self.db.sync_clean_initial_balance(
                     self.cfg.bot_id, live_usdc, today_str
                 )
                 if synced:
                     state = await self.db.get_bot_state(self.cfg.bot_id) or state
+                allow_str = (
+                    f"{col_status['nonzero_allowances']}/{col_status['total_allowances']}"
+                    if col_status is not None
+                    else "n/a"
+                )
                 logger.info(
-                    "MICRO_LIVE баланс кошелька USDC.e=$%.2f (DB cash=$%.2f, clean_sync=%s)",
+                    "MICRO_LIVE баланс кошелька CLOB (pUSD)=$%.2f | nonzero_allowances=%s (DB cash=$%.2f, clean_sync=%s)",
                     live_usdc,
+                    allow_str,
                     state.cash_usd,
                     synced,
                 )
@@ -1769,7 +1781,7 @@ class PolyCopyBot:
                         await self.db.set_bot_active(
                             self.cfg.bot_id,
                             False,
-                            f"KILL-SWITCH: {order_res.kill_switch_reason}",
+                            f"kill_switch: {order_res.kill_switch_reason}",
                         )
                         logger.error("KILL-SWITCH triggered by CLOB executor: %s", order_res.kill_switch_reason)
                     if not order_res.ok:
@@ -2148,7 +2160,7 @@ class PolyCopyBot:
                         await self.db.set_bot_active(
                             self.cfg.bot_id,
                             False,
-                            f"KILL-SWITCH: {sell_res.kill_switch_reason}",
+                            f"kill_switch: {sell_res.kill_switch_reason}",
                         )
                     if not sell_res.ok:
                         await self.db.record_skip(

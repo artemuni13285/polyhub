@@ -20,6 +20,7 @@ services:
       - SIBLING_SPORT_DB_PATH=
       - EXECUTION_MODE=${COPY_EXECUTION_MODE:-LIVE_DRY_RUN}
       - LIVE_DRY_RUN=${COPY_LIVE_DRY_RUN:-true}
+      - TELEGRAM_MANAGED_BY_HUB=true
       - POLY_PROXY_ENV_PATH=/run/secrets/proxy.env
       - POLY_VAULT_KEY_PATH=/vault_ro/.vault_key
       - POLY_VAULT_DB_PATH=/vault_ro/users.db

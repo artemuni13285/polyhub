@@ -817,6 +817,27 @@ class TestSetupLiveWalletCli(unittest.TestCase):
         self.assertEqual(len(mod.encode_balance_of(addr)), 2 + 8 + 64)
         self.assertEqual(len(mod.encode_allowance(addr, spender)), 2 + 8 + 128)
         self.assertEqual(len(mod.encode_is_approved_for_all(addr, spender)), 2 + 8 + 128)
+        wrap_data = mod.encode_wrap(mod.USDC_E_CONTRACT, addr, 1_000_000)
+        self.assertTrue(wrap_data.startswith("0x62355638"))
+        self.assertEqual(len(wrap_data), 2 + 8 + 192)
+        self.assertEqual(len(mod.POLYMARKET_SPENDERS), 4)
+
+        # Verify ClobExecutor V2 balance+allowances parser
+        parsed = ClobExecutor._parse_balance_allowance_response(
+            {
+                "balance": "396059660",
+                "allowances": {
+                    "0xE111180000d2663C0091e4f400237545B87B996B": "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+                    "0xe2222d279d744050d28e00520010520000310F59": "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+                    "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa": "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+                    "0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296": "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+                },
+            }
+        )
+        assert parsed is not None
+        self.assertAlmostEqual(parsed["balance_usd"], 396.06)
+        self.assertEqual(parsed["nonzero_allowances"], 4)
+        self.assertEqual(parsed["total_allowances"], 4)
 
         # 2) Private key validation rejects bad length/chars, accepts 64 hex with/without 0x
         self.assertEqual(mod.normalize_private_key("ab" * 32), "0x" + "ab" * 32)

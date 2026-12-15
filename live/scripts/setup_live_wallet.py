@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Interactive SSH setup CLI for Polymarket Live Wallet (Vault + On-Chain Approvals + CLOB L2).
+"""Interactive SSH setup CLI for Polymarket CLOB V2 Live Wallet (Vault + pUSD Wrap + V2 Approvals + L2).
 
 Run directly by the wallet owner over SSH on equicore-server:
     python3 /root/live_bots/scripts/setup_live_wallet.py
 
 Read-only verification mode (no private key prompt, no on-chain writes):
     python3 /root/live_bots/scripts/setup_live_wallet.py --check-only
+
+CLOB V2 migration mode using already-initialized Vault key (wraps USDC.e -> pUSD 1:1 with $1 canary,
+grants pUSD + CTF V2/V3 allowances, refreshes CLOB balance/allowance cache):
+    python3 /root/live_bots/scripts/setup_live_wallet.py --migrate-v2
 
 Security guarantees:
 - Private key is prompted strictly via getpass.getpass() (never echoed, never in CLI args/history).
@@ -21,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import importlib
 import json
 import os
 import re
@@ -35,18 +40,21 @@ from typing import Any
 from urllib.parse import urlparse
 
 # ---------------------------------------------------------------------------
-# Constants (Polygon Mainnet — Chain ID 137)
+# Constants (Polygon Mainnet — Chain ID 137, Polymarket CLOB V2 / pUSD)
 # ---------------------------------------------------------------------------
 POLYGON_CHAIN_ID = 137
 DEFAULT_EXPECTED_WALLET = "0x5515e4eaedfc468649111dc530bd47f16ade944e"
 DEFAULT_DOCKER_IMAGE = "live_bots-live_poly_copy"
 
 USDC_E_CONTRACT = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
+PUSD_CONTRACT = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
+COLLATERAL_ONRAMP_CONTRACT = "0x93070a847efEf7F70739046A929D47a521F5B8ee"
 CTF_CONTRACT = "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045"
 
 POLYMARKET_SPENDERS: tuple[tuple[str, str], ...] = (
-    ("CTF Exchange", "0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E"),
-    ("NegRisk CTF Exchange", "0xC5d563A36AE78145C45a50134d48A1215220f80a"),
+    ("CTF Exchange V2", "0xE111180000d2663C0091e4f400237545B87B996B"),
+    ("NegRisk CTF Exchange V2", "0xe2222d279d744050d28e00520010520000310F59"),
+    ("Exchange V3", "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"),
     ("NegRisk Adapter", "0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296"),
 )
 
@@ -61,9 +69,10 @@ CLOB_HOST = "https://clob.polymarket.com"
 GEOBLOCK_URL = "https://polymarket.com/api/geoblock"
 
 MAX_UINT256 = (1 << 256) - 1
-MIN_ALLOWANCE_RAW = 1_000_000 * 10**6  # $1,000,000 USDC.e threshold for "unlimited/ready"
+MIN_ALLOWANCE_RAW = 1_000_000 * 10**6  # $1,000,000 collateral threshold
 MIN_POL_GAS = 0.05
-POLYGON_MIN_PRIORITY_FEE_WEI = 35 * 10**9  # 35 Gwei (safely above Polygon PoS 25-30 Gwei floor)
+POLYGON_MIN_PRIORITY_FEE_WEI = 35 * 10**9  # 35 Gwei (above Polygon PoS 25-30 Gwei floor)
+CANARY_WRAP_RAW = 1_000_000  # $1.00 canary wrap before wrapping remaining USDC.e
 
 ETH_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 HEX_PK_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -73,12 +82,18 @@ HEX_PK_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 # Auto-reexec inside live_bots-live_poly_copy Docker image if host lacks deps
 # ---------------------------------------------------------------------------
 def _deps_available() -> bool:
-    for mod in ("cryptography", "httpx", "eth_account", "py_clob_client"):
+    for mod in ("cryptography", "httpx", "eth_account"):
         try:
             __import__(mod)
         except ImportError:
             return False
-    return True
+    for sdk in ("py_clob_client_v2", "py_clob_client"):
+        try:
+            __import__(sdk)
+            return True
+        except ImportError:
+            continue
+    return False
 
 
 def _maybe_reexec_in_docker() -> None:
@@ -167,6 +182,11 @@ def encode_is_approved_for_all(owner: str, operator: str) -> str:
 
 def encode_set_approval_for_all(operator: str, approved: bool = True) -> str:
     return "0xa22cb465" + pad_address(operator) + pad_uint256(1 if approved else 0)
+
+
+def encode_wrap(asset: str, to: str, amount: int) -> str:
+    """ABI calldata for CollateralOnramp.wrap(address _asset, address _to, uint256 _amount) -> selector 0x62355638."""
+    return "0x62355638" + pad_address(asset) + pad_address(to) + pad_uint256(amount)
 
 
 def normalize_private_key(raw: str) -> str:
@@ -421,13 +441,24 @@ class PolygonRpcClient:
             self._call("eth_call", [{"to": USDC_E_CONTRACT, "data": encode_balance_of(addr)}, "latest"]),
             16,
         )
+        pusd_raw = int(
+            self._call("eth_call", [{"to": PUSD_CONTRACT, "data": encode_balance_of(addr)}, "latest"]),
+            16,
+        )
+        onramp_allow_raw = int(
+            self._call(
+                "eth_call",
+                [{"to": USDC_E_CONTRACT, "data": encode_allowance(addr, COLLATERAL_ONRAMP_CONTRACT)}, "latest"],
+            ),
+            16,
+        )
         spenders: dict[str, dict[str, Any]] = {}
         all_ok = True
         for name, spender in POLYMARKET_SPENDERS:
-            allow_raw = int(
+            pusd_allow_raw = int(
                 self._call(
                     "eth_call",
-                    [{"to": USDC_E_CONTRACT, "data": encode_allowance(addr, spender)}, "latest"],
+                    [{"to": PUSD_CONTRACT, "data": encode_allowance(addr, spender)}, "latest"],
                 ),
                 16,
             )
@@ -440,21 +471,26 @@ class PolygonRpcClient:
                     16,
                 )
             )
-            usdc_ok = allow_raw >= MIN_ALLOWANCE_RAW
-            if not (usdc_ok and ctf_ok):
+            pusd_ok = pusd_allow_raw >= MIN_ALLOWANCE_RAW
+            if not (pusd_ok and ctf_ok):
                 all_ok = False
             spenders[name] = {
                 "address": spender,
-                "usdc_allowance_raw": allow_raw,
-                "usdc_allowance_usd": round(min(allow_raw / 1e6, 1e12), 2),
-                "usdc_ok": usdc_ok,
+                "pusd_allowance_raw": pusd_allow_raw,
+                "pusd_allowance_usd": round(min(pusd_allow_raw / 1e6, 1e12), 2),
+                "pusd_ok": pusd_ok,
                 "ctf_approved": ctf_ok,
             }
         return {
             "rpc_url": self.active_rpc,
             "pol_balance": round(pol_wei / 1e18, 6),
+            "usdc_e_raw": usdc_raw,
             "usdc_e_balance": round(usdc_raw / 1e6, 2),
             "usdc_e_exact": usdc_raw / 1e6,
+            "pusd_raw": pusd_raw,
+            "pusd_balance": round(pusd_raw / 1e6, 2),
+            "pusd_exact": pusd_raw / 1e6,
+            "onramp_allowance_raw": onramp_allow_raw,
             "spenders": spenders,
             "all_allowances_ok": all_ok,
         }
@@ -489,9 +525,9 @@ class PolygonRpcClient:
                 self._call("eth_estimateGas", [{"from": sender, "to": to_contract, "data": calldata}]),
                 16,
             )
-            gas_limit = max(65_000, int(est_gas * 1.3))
+            gas_limit = max(65_000, int(est_gas * 1.35))
         except Exception:
-            gas_limit = 100_000
+            gas_limit = 160_000
 
         tx = {
             "type": 2,
@@ -527,8 +563,108 @@ class PolygonRpcClient:
         raise RuntimeError(f"Timeout waiting for Polygon tx receipt: {tx_hash}")
 
 
+def wrap_usdce_to_pusd_with_canary(
+    *,
+    rpc: PolygonRpcClient,
+    wallet_address: str,
+    private_key: str,
+    state: dict[str, Any],
+) -> dict[str, Any]:
+    """Wrap any available USDC.e 1:1 into pUSD via CollateralOnramp (using a $1.00 canary tx first)."""
+    usdc_raw = int(state["usdc_e_raw"])
+    if usdc_raw <= 0:
+        print("  [OK] USDC.e баланс = 0 — оборачивание в pUSD не требуется.")
+        return state
+
+    if state["pol_balance"] < MIN_POL_GAS:
+        raise RuntimeError(f"Недостаточно POL для газа: {state['pol_balance']:.6f} POL < {MIN_POL_GAS} POL")
+
+    if int(state["onramp_allowance_raw"]) < usdc_raw:
+        rpc.send_contract_tx(
+            from_address=wallet_address,
+            private_key=private_key,
+            to_contract=USDC_E_CONTRACT,
+            calldata=encode_approve(COLLATERAL_ONRAMP_CONTRACT, MAX_UINT256),
+            label="USDC.e approve -> CollateralOnramp",
+        )
+
+    # Canary $1.00 wrap first when wrapping > $1.00 to confirm exact 1:1 mint before wrapping full amount
+    if usdc_raw > CANARY_WRAP_RAW:
+        pusd_before = int(state["pusd_raw"])
+        rpc.send_contract_tx(
+            from_address=wallet_address,
+            private_key=private_key,
+            to_contract=COLLATERAL_ONRAMP_CONTRACT,
+            calldata=encode_wrap(USDC_E_CONTRACT, wallet_address, CANARY_WRAP_RAW),
+            label="Canary wrap $1.00 USDC.e -> pUSD",
+        )
+        mid_state = rpc.read_wallet_state(wallet_address)
+        delta_pusd = int(mid_state["pusd_raw"]) - pusd_before
+        if delta_pusd != CANARY_WRAP_RAW:
+            raise RuntimeError(
+                f"Canary wrap mismatch: expected +{CANARY_WRAP_RAW} pUSD, got +{delta_pusd}! Aborting remaining wrap."
+            )
+        print("    [OK] Canary wrap 1:1 подтверждён (+1.000000 pUSD). Оборачиваем остаток...")
+        rem_raw = int(mid_state["usdc_e_raw"])
+        if rem_raw > 0:
+            rpc.send_contract_tx(
+                from_address=wallet_address,
+                private_key=private_key,
+                to_contract=COLLATERAL_ONRAMP_CONTRACT,
+                calldata=encode_wrap(USDC_E_CONTRACT, wallet_address, rem_raw),
+                label=f"Wrap ${rem_raw / 1e6:.2f} USDC.e -> pUSD",
+            )
+    else:
+        rpc.send_contract_tx(
+            from_address=wallet_address,
+            private_key=private_key,
+            to_contract=COLLATERAL_ONRAMP_CONTRACT,
+            calldata=encode_wrap(USDC_E_CONTRACT, wallet_address, usdc_raw),
+            label=f"Wrap ${usdc_raw / 1e6:.2f} USDC.e -> pUSD",
+        )
+
+    return rpc.read_wallet_state(wallet_address)
+
+
+def approve_v2_spenders(
+    *,
+    rpc: PolygonRpcClient,
+    wallet_address: str,
+    private_key: str,
+    state: dict[str, Any],
+) -> dict[str, Any]:
+    """Grant pUSD approve and CTF setApprovalForAll for all 4 Polymarket CLOB V2/V3 contracts."""
+    if state["all_allowances_ok"]:
+        print("  [OK] Все V2/V3 разрешения (pUSD + CTF) уже активны — транзакции не требуются.")
+        return state
+
+    if state["pol_balance"] < MIN_POL_GAS:
+        raise RuntimeError(f"Недостаточно POL для газа: {state['pol_balance']:.6f} POL < {MIN_POL_GAS} POL")
+
+    print("\n  Отправка недостающих V2/V3 on-chain разрешений на Polygon PoS:")
+    for name, spender in POLYMARKET_SPENDERS:
+        sp_info = state["spenders"][name]
+        if not sp_info["pusd_ok"]:
+            rpc.send_contract_tx(
+                from_address=wallet_address,
+                private_key=private_key,
+                to_contract=PUSD_CONTRACT,
+                calldata=encode_approve(spender, MAX_UINT256),
+                label=f"pUSD approve -> {name}",
+            )
+        if not sp_info["ctf_approved"]:
+            rpc.send_contract_tx(
+                from_address=wallet_address,
+                private_key=private_key,
+                to_contract=CTF_CONTRACT,
+                calldata=encode_set_approval_for_all(spender, True),
+                label=f"CTF setApprovalForAll -> {name}",
+            )
+    return rpc.read_wallet_state(wallet_address)
+
+
 # ---------------------------------------------------------------------------
-# Geoblock & CLOB L2 Client helpers (strictly via poly-riga proxy)
+# Geoblock & CLOB V2 Client helpers (strictly via poly-riga proxy)
 # ---------------------------------------------------------------------------
 def check_geoblock_via_proxy(proxy_url: str) -> dict[str, Any]:
     import httpx
@@ -536,7 +672,7 @@ def check_geoblock_via_proxy(proxy_url: str) -> dict[str, Any]:
     if not proxy_url:
         raise RuntimeError("POLY_PROXY_URL не найден (проверьте /root/sim_bots/.proxy.env).")
     with httpx.Client(proxy=proxy_url, timeout=15.0, follow_redirects=True) as client:
-        resp = client.get(GEOBLOCK_URL, headers={"Accept": "application/json", "User-Agent": "PolyHubSetup/1.0"})
+        resp = client.get(GEOBLOCK_URL, headers={"Accept": "application/json", "User-Agent": "PolyHubSetup/2.0"})
         resp.raise_for_status()
         data = resp.json()
     return {
@@ -549,15 +685,31 @@ def check_geoblock_via_proxy(proxy_url: str) -> dict[str, Any]:
 
 def configure_py_clob_proxy(proxy_url: str) -> None:
     import httpx
-    from py_clob_client.http_helpers import helpers as clob_helpers
 
     os.environ["HTTP_PROXY"] = proxy_url
     os.environ["HTTPS_PROXY"] = proxy_url
-    clob_helpers._http_client = httpx.Client(
-        http2=True,
-        proxy=proxy_url,
-        timeout=httpx.Timeout(20.0, connect=10.0),
-    )
+    for mod_name in ("py_clob_client_v2.http_helpers.helpers", "py_clob_client.http_helpers.helpers"):
+        try:
+            clob_helpers = importlib.import_module(mod_name)
+            clob_helpers._http_client = httpx.Client(
+                http2=True,
+                proxy=proxy_url,
+                timeout=httpx.Timeout(20.0, connect=10.0),
+            )
+        except Exception:
+            continue
+
+
+def _import_clob_sdk():
+    try:
+        from py_clob_client_v2 import ApiCreds, AssetType, BalanceAllowanceParams, ClobClient
+
+        return ClobClient, ApiCreds, AssetType, BalanceAllowanceParams, "v2"
+    except ImportError:
+        from py_clob_client.client import ClobClient
+        from py_clob_client.clob_types import ApiCreds, AssetType, BalanceAllowanceParams
+
+        return ClobClient, ApiCreds, AssetType, BalanceAllowanceParams, "v1"
 
 
 def derive_and_verify_clob_l2(
@@ -566,9 +718,9 @@ def derive_and_verify_clob_l2(
     proxy_url: str,
     existing_creds: tuple[str, str, str] | None = None,
     derive_new: bool = True,
+    refresh_allowance: bool = True,
 ) -> tuple[str, str, str, dict[str, Any]]:
-    from py_clob_client.client import ClobClient
-    from py_clob_client.clob_types import ApiCreds, AssetType, BalanceAllowanceParams
+    ClobClient, ApiCreds, AssetType, BalanceAllowanceParams, sdk_ver = _import_clob_sdk()
 
     configure_py_clob_proxy(proxy_url)
     client = ClobClient(
@@ -579,7 +731,10 @@ def derive_and_verify_clob_l2(
     )
 
     if derive_new or existing_creds is None:
-        creds = client.create_or_derive_api_creds()
+        derive_fn = getattr(client, "create_or_derive_api_key", None) or getattr(
+            client, "create_or_derive_api_creds"
+        )
+        creds = derive_fn()
         api_key = str(creds.api_key).strip()
         api_secret = str(creds.api_secret).strip()
         api_passphrase = str(creds.api_passphrase).strip()
@@ -589,27 +744,35 @@ def derive_and_verify_clob_l2(
 
     client.set_api_creds(creds)
 
-    # Refresh CLOB collateral cache after on-chain approve
-    if derive_new:
+    bal_params = BalanceAllowanceParams(asset_type=AssetType.COLLATERAL, signature_type=0)
+    if refresh_allowance:
         try:
-            client.update_balance_allowance(BalanceAllowanceParams(asset_type=AssetType.COLLATERAL))
+            client.update_balance_allowance(bal_params)
         except Exception as exc:
-            print(f"    [WARN] update_balance_allowance warning (не критично): {type(exc).__name__}")
+            print(f"    [WARN] update_balance_allowance warning: {type(exc).__name__}")
 
-    bal_resp = client.get_balance_allowance(BalanceAllowanceParams(asset_type=AssetType.COLLATERAL))
-    orders_resp = client.get_orders()
+    bal_resp = client.get_balance_allowance(bal_params)
+    orders_fn = getattr(client, "get_open_orders", None) or getattr(client, "get_orders")
+    orders_resp = orders_fn()
     orders_count = len(orders_resp) if isinstance(orders_resp, list) else 0
 
     raw_bal = str((bal_resp or {}).get("balance") or "0").strip()
     clob_bal_usd = round(float(raw_bal), 2) if "." in raw_bal else round(int(raw_bal or "0") / 1e6, 2)
     allowances_map = (bal_resp or {}).get("allowances") or {}
+    nonzero_cnt = 0
+    if isinstance(allowances_map, dict):
+        for v in allowances_map.values():
+            try:
+                if int(str(v or "0").strip()) > 0:
+                    nonzero_cnt += 1
+            except (ValueError, TypeError):
+                continue
 
     verify_info = {
+        "sdk_version": sdk_ver,
         "clob_balance_usd": clob_bal_usd,
         "clob_allowances_count": len(allowances_map) if isinstance(allowances_map, dict) else 0,
-        "clob_allowances_nonzero": sum(
-            1 for v in (allowances_map.values() if isinstance(allowances_map, dict) else []) if int(str(v or "0")) > 0
-        ),
+        "clob_allowances_nonzero": nonzero_cnt,
         "open_orders_count": orders_count,
     }
     return api_key, api_secret, api_passphrase, verify_info
@@ -618,11 +781,12 @@ def derive_and_verify_clob_l2(
 def _print_onchain_report(state: dict[str, Any]) -> None:
     print(f"  RPC:      {state['rpc_url']}")
     print(f"  POL:      {state['pol_balance']:.6f} POL (газ: {'OK' if state['pol_balance'] >= MIN_POL_GAS else 'LOW'})")
+    print(f"  pUSD:     ${state['pusd_balance']:.2f} (точно: {state['pusd_exact']:.6f})  [CLOB V2 collateral]")
     print(f"  USDC.e:   ${state['usdc_e_balance']:.2f} (точно: {state['usdc_e_exact']:.6f})")
     for name, info in state["spenders"].items():
-        u_tag = "OK (unlimited)" if info["usdc_ok"] else f"MISSING (${info['usdc_allowance_usd']:.2f})"
+        u_tag = "OK (unlimited)" if info["pusd_ok"] else f"MISSING (${info['pusd_allowance_usd']:.2f})"
         c_tag = "OK" if info["ctf_approved"] else "MISSING"
-        print(f"  {name:22s} | USDC.e approve: {u_tag:18s} | CTF setApprovalForAll: {c_tag}")
+        print(f"  {name:24s} | pUSD approve: {u_tag:18s} | CTF setApprovalForAll: {c_tag}")
 
 
 # ---------------------------------------------------------------------------
@@ -632,7 +796,7 @@ def main(argv: list[str] | None = None) -> int:
     _maybe_reexec_in_docker()
 
     parser = argparse.ArgumentParser(
-        description="Интерактивная настройка Live-кошелька Polymarket (Vault + Approve + CLOB L2)"
+        description="Интерактивная настройка Live-кошелька Polymarket CLOB V2 (Vault + pUSD + Approvals + L2)"
     )
     parser.add_argument(
         "--expected-address",
@@ -642,12 +806,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check-only",
         action="store_true",
-        help="Только read-only проверка Vault, прокси, on-chain allowances и CLOB L2 (без ввода ключа и транзакций).",
+        help="Только read-only проверка Vault, прокси, on-chain pUSD/USDC.e/allowances и CLOB V2 L2.",
+    )
+    parser.add_argument(
+        "--migrate-v2",
+        action="store_true",
+        help="Миграция уже настроенного Vault-кошелька на CLOB V2 (wrap USDC.e -> pUSD 1:1 + V2/V3 approve + CLOB refresh).",
     )
     parser.add_argument(
         "--skip-approvals",
         action="store_true",
-        help="Пропустить отправку on-chain approve транзакций (только Vault + L2 + проверка).",
+        help="Пропустить отправку on-chain транзакций (только Vault + L2 + проверка).",
     )
     args = parser.parse_args(argv)
 
@@ -665,14 +834,19 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[ERROR] Некорректный ожидаемый адрес кошелька: {expected_addr}", file=sys.stderr)
         return 1
 
-    print("=" * 72)
-    print("  PolyHub Live Wallet Setup — Vault + Polygon Approvals + CLOB L2")
-    print("=" * 72)
+    mode_label = (
+        "CHECK-ONLY (read-only)"
+        if args.check_only
+        else ("МИГРАЦИЯ CLOB V2 (pUSD + V2/V3 approve из Vault)" if args.migrate_v2 else "ИНТЕРАКТИВНАЯ НАСТРОЙКА V2")
+    )
+    print("=" * 74)
+    print("  PolyHub Live Wallet Setup (CLOB V2 / pUSD) — Vault + Wrap + Approvals")
+    print("=" * 74)
     print(f"  Ожидаемый кошелёк: {expected_addr}")
     print(f"  Vault key:         {vault_key_path}")
     print(f"  Secrets dir:       {secrets_dir}")
-    print(f"  Режим:             {'CHECK-ONLY (read-only)' if args.check_only else 'ИНТЕРАКТИВНАЯ НАСТРОЙКА'}")
-    print("=" * 72)
+    print(f"  Режим:             {mode_label}")
+    print("=" * 74)
 
     fernet, created_key = load_or_create_fernet(vault_key_path)
     print(f"[1/5] Fernet Vault: {'создан новый .vault_key (0600)' if created_key else 'используется существующий .vault_key (0600)'}")
@@ -696,13 +870,12 @@ def main(argv: list[str] | None = None) -> int:
     print("[3/5] Текущее состояние Polygon PoS (read-only):")
     _print_onchain_report(onchain_before)
 
-    if args.check_only:
-        # Read-only verification using shared.clob_executor.load_live_credentials
-        repo_root = Path("/app") if Path("/app/shared/clob_executor.py").exists() else Path(__file__).resolve().parents[2]
-        if str(repo_root) not in sys.path:
-            sys.path.insert(0, str(repo_root))
-        from shared.clob_executor import load_live_credentials
+    repo_root = Path("/app") if Path("/app/shared/clob_executor.py").exists() else Path(__file__).resolve().parents[2]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from shared.clob_executor import load_live_credentials
 
+    if args.check_only:
         creds = load_live_credentials(
             vault_db_path=vault_db_path,
             vault_key_path=vault_key_path,
@@ -710,7 +883,7 @@ def main(argv: list[str] | None = None) -> int:
             proxy_env_path=proxy_env_path,
         )
         print("[4/5] Загрузка секретов из Vault (read-only):")
-        print(f"  wallet_address: {creds.wallet_address or 'none'}")
+        print(f"  wallet_address:  {creds.wallet_address or 'none'}")
         print(f"  has_private_key: {creds.has_private_key}")
         print(f"  has_l2_creds:    {creds.has_l2_credentials} (api_key={mask_api_key(creds.api_key) or 'none'})")
         print(f"  proxy:           {mask_proxy_url(creds.proxy_url) or 'none'}")
@@ -721,9 +894,10 @@ def main(argv: list[str] | None = None) -> int:
                 proxy_url=proxy_url,
                 existing_creds=(creds.api_key, creds.api_secret, creds.api_passphrase),
                 derive_new=False,
+                refresh_allowance=False,
             )
             print(
-                f"[5/5] Аутентифицированная проверка CLOB: OK | "
+                f"[5/5] Аутентифицированная проверка CLOB ({vinfo['sdk_version']}): OK | "
                 f"balance=${vinfo['clob_balance_usd']:.2f} | "
                 f"allowances_nonzero={vinfo['clob_allowances_nonzero']}/{vinfo['clob_allowances_count']} | "
                 f"open_orders={vinfo['open_orders_count']}"
@@ -732,23 +906,36 @@ def main(argv: list[str] | None = None) -> int:
             print("[5/5] Аутентифицированная проверка CLOB: пропущена (Vault ещё не инициализирован).")
         return 0
 
-    # Interactive Step 1: Private key via getpass + strict address check
     from eth_account import Account
 
-    raw_pk = getpass.getpass("\nВведите приватный ключ кошелька (скрытый ввод): ")
-    try:
-        private_key = normalize_private_key(raw_pk)
-    except ValueError as exc:
-        print(f"[ERROR] {exc}", file=sys.stderr)
-        return 1
-    finally:
-        raw_pk = ""
+    existing_l2: tuple[str, str, str] | None = None
+    if args.migrate_v2:
+        creds = load_live_credentials(
+            vault_db_path=vault_db_path,
+            vault_key_path=vault_key_path,
+            secrets_dir=secrets_dir,
+            proxy_env_path=proxy_env_path,
+        )
+        if not creds.has_private_key:
+            print("[ERROR] Приватный ключ в Vault не найден — запустите без --migrate-v2.", file=sys.stderr)
+            return 1
+        private_key = normalize_private_key(creds.private_key)
+        if creds.has_l2_credentials:
+            existing_l2 = (creds.api_key, creds.api_secret, creds.api_passphrase)
+    else:
+        raw_pk = getpass.getpass("\nВведите приватный ключ кошелька (скрытый ввод): ")
+        try:
+            private_key = normalize_private_key(raw_pk)
+        except ValueError as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return 1
+        finally:
+            raw_pk = ""
 
     derived_addr = Account.from_key(private_key).address.lower()
     if derived_addr != expected_addr:
         print(
-            f"[ERROR] Адрес из введённого ключа ({derived_addr}) НЕ совпадает с ожидаемым ({expected_addr})! "
-            "Никакие файлы не изменены.",
+            f"[ERROR] Адрес из ключа ({derived_addr}) НЕ совпадает с ожидаемым ({expected_addr})!",
             file=sys.stderr,
         )
         private_key = ""
@@ -756,75 +943,53 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  [OK] Приватный ключ подтверждён для адреса {derived_addr}.")
 
     try:
-        # Encrypt private key into /root/live_bots/secrets/wallet_private_key.enc (0600)
-        enc_pk = fernet.encrypt(private_key.encode("utf-8")).decode("ascii")
-        pk_file = secrets_dir / "wallet_private_key.enc"
-        write_secret_file_0600(pk_file, enc_pk)
-        if fernet.decrypt(pk_file.read_text(encoding="utf-8").strip().encode("ascii")).decode("utf-8") != private_key:
-            raise RuntimeError("Ошибка проверки расшифровки wallet_private_key.enc")
-        print(f"  [OK] Приватный ключ зашифрован в {pk_file} (права 0600).")
+        if not args.migrate_v2:
+            enc_pk = fernet.encrypt(private_key.encode("utf-8")).decode("ascii")
+            pk_file = secrets_dir / "wallet_private_key.enc"
+            write_secret_file_0600(pk_file, enc_pk)
+            if fernet.decrypt(pk_file.read_text(encoding="utf-8").strip().encode("ascii")).decode("utf-8") != private_key:
+                raise RuntimeError("Ошибка проверки расшифровки wallet_private_key.enc")
+            print(f"  [OK] Приватный ключ зашифрован в {pk_file} (права 0600).")
 
-        # On-chain approvals (USDC.e approve + CTF setApprovalForAll for all 3 Polymarket contracts)
-        if not args.skip_approvals and not onchain_before["all_allowances_ok"]:
-            if onchain_before["pol_balance"] < MIN_POL_GAS:
-                raise RuntimeError(
-                    f"Недостаточно POL для газа: {onchain_before['pol_balance']:.6f} POL < {MIN_POL_GAS} POL"
-                )
-            print("\n  Отправка недостающих on-chain разрешений на Polygon PoS:")
-            for name, spender in POLYMARKET_SPENDERS:
-                sp_info = onchain_before["spenders"][name]
-                if not sp_info["usdc_ok"]:
-                    rpc.send_contract_tx(
-                        from_address=derived_addr,
-                        private_key=private_key,
-                        to_contract=USDC_E_CONTRACT,
-                        calldata=encode_approve(spender, MAX_UINT256),
-                        label=f"USDC.e approve -> {name}",
-                    )
-                if not sp_info["ctf_approved"]:
-                    rpc.send_contract_tx(
-                        from_address=derived_addr,
-                        private_key=private_key,
-                        to_contract=CTF_CONTRACT,
-                        calldata=encode_set_approval_for_all(spender, True),
-                        label=f"CTF setApprovalForAll -> {name}",
-                    )
-        else:
-            print("  [OK] Все 6 on-chain разрешений уже активны — транзакции не требуются.")
+        state_cur = onchain_before
+        if not args.skip_approvals:
+            state_cur = wrap_usdce_to_pusd_with_canary(
+                rpc=rpc,
+                wallet_address=derived_addr,
+                private_key=private_key,
+                state=state_cur,
+            )
+            state_cur = approve_v2_spenders(
+                rpc=rpc,
+                wallet_address=derived_addr,
+                private_key=private_key,
+                state=state_cur,
+            )
 
-        # Re-read on-chain state after approvals
         onchain_after = rpc.read_wallet_state(derived_addr)
         if not onchain_after["all_allowances_ok"] and not args.skip_approvals:
-            raise RuntimeError("После отправки approve не все разрешения подтвердились on-chain!")
+            raise RuntimeError("После отправки V2/V3 approve не все разрешения подтвердились on-chain!")
 
-        # Derive Polymarket L2 CLOB credentials strictly through poly-riga proxy
-        print(f"\n[4/5] Генерация/деривация L2 CLOB API-ключей через {mask_proxy_url(proxy_url)}...")
+        print(f"\n[4/5] Проверка L2 CLOB V2 и сброс кэша balance/allowance через {mask_proxy_url(proxy_url)}...")
         api_key, api_secret, api_passphrase, vinfo = derive_and_verify_clob_l2(
             private_key=private_key,
             proxy_url=proxy_url,
-            derive_new=True,
+            existing_creds=existing_l2,
+            derive_new=(existing_l2 is None),
+            refresh_allowance=True,
         )
-        save_clob_creds_to_vault(
-            fernet=fernet,
-            secrets_dir=secrets_dir,
-            vault_db_path=vault_db_path,
-            wallet_address=derived_addr,
-            api_key=api_key,
-            api_secret=api_secret,
-            api_passphrase=api_passphrase,
-            proxy_url=proxy_url,
-            geoblock=geo,
-        )
-        print(
-            f"  [OK] L2 CLOB ключи (api_key={mask_api_key(api_key)}) зашифрованы и сохранены "
-            "в secrets/clob_credentials.json.enc (0600) и PolyHub users.db."
-        )
-
-        # Final verification via shared.clob_executor.load_live_credentials
-        repo_root = Path("/app") if Path("/app/shared/clob_executor.py").exists() else Path(__file__).resolve().parents[2]
-        if str(repo_root) not in sys.path:
-            sys.path.insert(0, str(repo_root))
-        from shared.clob_executor import load_live_credentials
+        if not args.migrate_v2 or existing_l2 is None:
+            save_clob_creds_to_vault(
+                fernet=fernet,
+                secrets_dir=secrets_dir,
+                vault_db_path=vault_db_path,
+                wallet_address=derived_addr,
+                api_key=api_key,
+                api_secret=api_secret,
+                api_passphrase=api_passphrase,
+                proxy_url=proxy_url,
+                geoblock=geo,
+            )
 
         reloaded = load_live_credentials(
             vault_db_path=vault_db_path,
@@ -835,20 +1000,25 @@ def main(argv: list[str] | None = None) -> int:
         if not (reloaded.has_private_key and reloaded.has_l2_credentials):
             raise RuntimeError("Повторная загрузка секретов через ClobExecutor не прошла!")
 
-        print("\n" + "=" * 72)
-        print("[5/5] ФИНАЛЬНЫЙ ОТЧЁТ ПРОВЕРКИ (без секретов)")
-        print("=" * 72)
+        print("\n" + "=" * 74)
+        print(f"[5/5] ФИНАЛЬНЫЙ ОТЧЁТ ПРОВЕРКИ CLOB V2 (без секретов, sdk={vinfo['sdk_version']})")
+        print("=" * 74)
         print(f"  Кошелёк EOA:        {derived_addr}")
         print(f"  Geoblock (прокси):  {geo['country']} {geo_tag} (ip={geo['ip']}, proxy={mask_proxy_url(proxy_url)})")
-        print(f"  On-chain балансы:   ${onchain_after['usdc_e_balance']:.2f} USDC.e | {onchain_after['pol_balance']:.4f} POL")
-        print(f"  On-chain approvals: {'OK (6/6: USDC.e + CTF для всех 3 контрактов)' if onchain_after['all_allowances_ok'] else 'INCOMPLETE'}")
+        print(
+            f"  On-chain балансы:   ${onchain_after['pusd_balance']:.2f} pUSD | "
+            f"${onchain_after['usdc_e_balance']:.2f} USDC.e | {onchain_after['pol_balance']:.4f} POL"
+        )
+        print(
+            f"  On-chain approvals: {'OK (8/8: pUSD + CTF для всех 4 V2/V3 контрактов)' if onchain_after['all_allowances_ok'] else 'INCOMPLETE'}"
+        )
         print(f"  Vault + L2 creds:   OK (api_key={mask_api_key(api_key)}, source={reloaded.source})")
-        print(f"  CLOB balance/allow: OK (CLOB balance=${vinfo['clob_balance_usd']:.2f}, nonzero_allowances={vinfo['clob_allowances_nonzero']})")
-        print(f"  CLOB get_orders:    OK (open_orders={vinfo['open_orders_count']})")
-        print("=" * 72)
-        print("  ГОТОВО! Откройте PolyHub Dashboard -> Кошелёк и убедитесь, что статус 5/5.")
-        print("  LIVE_DRY_RUN по-прежнему true — реальные ордера НЕ включены.")
-        print("=" * 72)
+        print(
+            f"  CLOB balance/allow: OK (CLOB balance=${vinfo['clob_balance_usd']:.2f}, "
+            f"nonzero_allowances={vinfo['clob_allowances_nonzero']}/{vinfo['clob_allowances_count']})"
+        )
+        print(f"  CLOB open_orders:   OK (open_orders={vinfo['open_orders_count']})")
+        print("=" * 74)
         return 0
     finally:
         private_key = ""

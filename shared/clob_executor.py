@@ -43,11 +43,13 @@ logger = logging.getLogger("poly_live.clob_executor")
 CLOB_API_BASE = "https://clob.polymarket.com"
 GEOBLOCK_URL = "https://polymarket.com/api/geoblock"
 POLYGON_CHAIN_ID = 137
+PUSD_CONTRACT = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
 USDC_E_CONTRACT = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
 POLYGON_RPC_URLS = (
     "https://polygon-bor-rpc.publicnode.com",
-    "https://polygon-rpc.com",
     "https://1rpc.io/matic",
+    "https://polygon.drpc.org",
+    "https://polygon-rpc.com",
 )
 
 MIN_CLOB_SHARES = 5.0
@@ -637,21 +639,51 @@ class ClobExecutor:
             return res
 
     def _configure_py_clob_proxy(self, proxy_url: str) -> None:
-        """Ensure py-clob-client's internal httpx client routes strictly through POLY_PROXY_URL."""
+        """Ensure py-clob-client-v2 / py-clob-client internal httpx client routes strictly through POLY_PROXY_URL."""
         if not proxy_url:
             return
         os.environ["HTTP_PROXY"] = proxy_url
         os.environ["HTTPS_PROXY"] = proxy_url
-        try:
-            from py_clob_client.http_helpers import helpers as clob_helpers  # type: ignore[import-not-found]
+        for mod_name in ("py_clob_client_v2.http_helpers.helpers", "py_clob_client.http_helpers.helpers"):
+            try:
+                import importlib
 
-            clob_helpers._http_client = httpx.Client(
-                http2=True,
-                proxy=proxy_url,
-                timeout=httpx.Timeout(self.cfg.http_timeout_sec, connect=10.0),
+                clob_helpers = importlib.import_module(mod_name)
+                clob_helpers._http_client = httpx.Client(
+                    http2=True,
+                    proxy=proxy_url,
+                    timeout=httpx.Timeout(self.cfg.http_timeout_sec, connect=10.0),
+                )
+            except Exception as exc:
+                logger.debug("%s proxy patch note: %s", mod_name, self._sanitize_error(exc))
+
+    @staticmethod
+    def _import_clob_sdk() -> tuple[Any, Any, Any, Any, Any, Any, Any]:
+        """Prefer Polymarket CLOB V2 SDK (py_clob_client_v2), falling back to legacy py_clob_client."""
+        try:
+            from py_clob_client_v2 import (  # type: ignore[import-not-found]
+                ApiCreds,
+                AssetType,
+                BalanceAllowanceParams,
+                ClobClient,
+                OpenOrderParams,
+                OrderArgs,
+                OrderType,
             )
-        except Exception as exc:
-            logger.debug("py_clob_client http_helpers proxy patch note: %s", self._sanitize_error(exc))
+
+            return ClobClient, ApiCreds, OrderArgs, OrderType, AssetType, BalanceAllowanceParams, OpenOrderParams
+        except ImportError:
+            from py_clob_client.client import ClobClient  # type: ignore[import-not-found]
+            from py_clob_client.clob_types import (  # type: ignore[import-not-found]
+                ApiCreds,
+                AssetType,
+                BalanceAllowanceParams,
+                OpenOrderParams,
+                OrderArgs,
+                OrderType,
+            )
+
+            return ClobClient, ApiCreds, OrderArgs, OrderType, AssetType, BalanceAllowanceParams, OpenOrderParams
 
     def _get_or_init_clob_client(self, *, require_l2: bool = True) -> Any:
         if self._injected_clob_client is not None:
@@ -660,10 +692,9 @@ class ClobExecutor:
             return self._clob_client
 
         try:
-            from py_clob_client.client import ClobClient  # type: ignore[import-not-found]
-            from py_clob_client.clob_types import ApiCreds  # type: ignore[import-not-found]
+            ClobClient, ApiCreds, *_ = self._import_clob_sdk()
         except ImportError as exc:
-            raise RuntimeError("py-clob-client is not installed") from exc
+            raise RuntimeError("py-clob-client-v2 is not installed") from exc
 
         if self.proxy_url:
             self._configure_py_clob_proxy(self.proxy_url)
@@ -700,9 +731,9 @@ class ClobExecutor:
         if not self.credentials.has_private_key:
             return False, "no_private_key_loaded"
 
-        # Prefer py-clob-client local OrderArgs signing if available (no POST /order!)
+        # Prefer py-clob-client-v2 local OrderArgs signing if available (no POST /order!)
         try:
-            from py_clob_client.clob_types import OrderArgs  # type: ignore[import-not-found]
+            _, _, OrderArgs, *_ = self._import_clob_sdk()
 
             client = self._get_or_init_clob_client(require_l2=False)
             order_args = OrderArgs(
@@ -713,7 +744,7 @@ class ClobExecutor:
             )
             signed = client.create_order(order_args)
             if signed is not None:
-                return True, "py_clob_eip712_signed"
+                return True, "py_clob_v2_eip712_signed"
         except Exception as exc:
             logger.debug("py-clob-client local sign fallback: %s", self._sanitize_error(exc))
 
@@ -1236,8 +1267,9 @@ class ClobExecutor:
                 kill_switch_reason=ks_reason,
             )
 
-    @staticmethod
+    @classmethod
     def _submit_order_sync(
+        cls,
         client: Any,
         token_id: str,
         side: str,
@@ -1246,7 +1278,7 @@ class ClobExecutor:
         order_type: str,
     ) -> dict[str, Any]:
         try:
-            from py_clob_client.clob_types import OrderArgs, OrderType  # type: ignore[import-not-found]
+            _, _, OrderArgs, OrderType, *_ = cls._import_clob_sdk()
 
             ot = OrderType.FOK if order_type == "FOK" else OrderType.FAK
             order_args = OrderArgs(token_id=token_id, price=price, size=size_shares, side=side)
@@ -1260,8 +1292,49 @@ class ClobExecutor:
             res = client.post_order(signed_order, order_type)
         return res if isinstance(res, dict) else {"raw": res}
 
+    @staticmethod
+    def _parse_balance_allowance_response(res: Any) -> dict[str, Any] | None:
+        if not isinstance(res, dict) or res.get("balance") is None:
+            return None
+        raw_str = str(res["balance"]).strip()
+        if not raw_str:
+            return None
+        bal = round(float(raw_str), 2) if "." in raw_str else round(int(raw_str) / 1e6, 2)
+        allowances = res.get("allowances")
+        allow_map = allowances if isinstance(allowances, dict) else {}
+        nonzero = 0
+        for v in allow_map.values():
+            try:
+                if int(str(v or "0").strip()) > 0:
+                    nonzero += 1
+            except (ValueError, TypeError):
+                continue
+        return {
+            "balance_usd": bal,
+            "nonzero_allowances": nonzero,
+            "total_allowances": len(allow_map),
+            "allowances": allow_map,
+        }
+
+    async def get_collateral_status(self, *, auto_refresh: bool = True) -> dict[str, Any] | None:
+        """Read CLOB V2 collateral (pUSD) balance & allowances, auto-calling update_balance_allowance if zero."""
+        if self.is_dry_run or not self.credentials.has_l2_credentials:
+            return None
+        try:
+            client = self._get_or_init_clob_client(require_l2=True)
+            info = await asyncio.to_thread(
+                self._get_clob_collateral_status_sync,
+                client,
+                self.credentials.signature_type,
+                auto_refresh,
+            )
+            return info
+        except Exception as exc:
+            logger.warning("CLOB get_collateral_status failed: %s", self._sanitize_error(exc))
+            return None
+
     async def get_usdc_balance(self) -> float | None:
-        """Read real USDC.e balance from CLOB collateral API or Polygon RPC (read-only)."""
+        """Read live collateral balance (pUSD on CLOB V2, fallback to Polygon RPC pUSD -> USDC.e)."""
         if self._rpc_balance_fetcher is not None:
             try:
                 return await self._rpc_balance_fetcher(self.credentials.wallet_address)
@@ -1269,13 +1342,12 @@ class ClobExecutor:
                 logger.warning("RPC balance fetcher error: %s", self._sanitize_error(exc))
                 return None
 
-        # Try py-clob-client collateral balance when in MICRO_LIVE with L2 creds
+        # Prefer authoritative Polymarket CLOB V2 collateral balance when in MICRO_LIVE with L2 creds
         if not self.is_dry_run and self.credentials.has_l2_credentials:
             try:
-                client = self._get_or_init_clob_client(require_l2=True)
-                res = await asyncio.to_thread(self._get_clob_balance_sync, client)
-                if res is not None:
-                    return res
+                status = await self.get_collateral_status(auto_refresh=True)
+                if status is not None:
+                    return float(status["balance_usd"])
             except Exception as exc:
                 logger.debug("CLOB balance fetch failed, falling back to Polygon RPC: %s", self._sanitize_error(exc))
 
@@ -1284,42 +1356,68 @@ class ClobExecutor:
             return None
 
         call_data = "0x70a08231" + addr.removeprefix("0x").rjust(64, "0")
-        payload = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "eth_call",
-            "params": [{"to": USDC_E_CONTRACT, "data": call_data}, "latest"],
-        }
+        batch = [
+            {"jsonrpc": "2.0", "id": 1, "method": "eth_call", "params": [{"to": PUSD_CONTRACT, "data": call_data}, "latest"]},
+            {"jsonrpc": "2.0", "id": 2, "method": "eth_call", "params": [{"to": USDC_E_CONTRACT, "data": call_data}, "latest"]},
+        ]
         for rpc_url in POLYGON_RPC_URLS:
             try:
                 async with httpx.AsyncClient(timeout=8.0) as client:
-                    resp = await client.post(rpc_url, json=payload)
+                    resp = await client.post(rpc_url, json=batch)
                     resp.raise_for_status()
-                    data = resp.json()
-                    raw_hex = str(data.get("result") or "")
-                    if raw_hex.startswith("0x"):
-                        return round(int(raw_hex[2:] or "0", 16) / 1e6, 2)
+                    rows = resp.json()
+                    if not isinstance(rows, list):
+                        continue
+                    by_id = {int(r.get("id", -1)): str(r.get("result") or "") for r in rows if isinstance(r, dict)}
+                    pusd_hex = by_id.get(1, "")
+                    usdce_hex = by_id.get(2, "")
+                    pusd_bal = round(int(pusd_hex[2:] or "0", 16) / 1e6, 2) if pusd_hex.startswith("0x") else 0.0
+                    usdce_bal = round(int(usdce_hex[2:] or "0", 16) / 1e6, 2) if usdce_hex.startswith("0x") else 0.0
+                    return pusd_bal if pusd_bal > 0.0 or not self.is_dry_run else usdce_bal
             except Exception:
                 continue
         return None
 
-    @staticmethod
-    def _get_clob_balance_sync(client: Any) -> float | None:
-        if hasattr(client, "get_balance_allowance"):
-            try:
-                from py_clob_client.clob_types import AssetType, BalanceAllowanceParams  # type: ignore[import-not-found]
+    @classmethod
+    def _get_clob_collateral_status_sync(
+        cls,
+        client: Any,
+        signature_type: int = 0,
+        auto_refresh: bool = True,
+    ) -> dict[str, Any] | None:
+        if not hasattr(client, "get_balance_allowance"):
+            return None
+        try:
+            _, _, _, _, AssetType, BalanceAllowanceParams, _ = cls._import_clob_sdk()
+            params = BalanceAllowanceParams(
+                asset_type=AssetType.COLLATERAL,
+                signature_type=int(signature_type),
+            )
+            res = client.get_balance_allowance(params)
+            parsed = cls._parse_balance_allowance_response(res)
+            if (
+                auto_refresh
+                and hasattr(client, "update_balance_allowance")
+                and parsed is not None
+                and (parsed["balance_usd"] <= 0.0 or parsed["nonzero_allowances"] == 0)
+            ):
+                try:
+                    client.update_balance_allowance(params)
+                    res2 = client.get_balance_allowance(params)
+                    parsed2 = cls._parse_balance_allowance_response(res2)
+                    if parsed2 is not None:
+                        return parsed2
+                except Exception:
+                    pass
+            return parsed
+        except ImportError:
+            res = client.get_balance_allowance()
+            return cls._parse_balance_allowance_response(res)
 
-                res = client.get_balance_allowance(BalanceAllowanceParams(asset_type=AssetType.COLLATERAL))
-            except ImportError:
-                res = client.get_balance_allowance()
-            if isinstance(res, dict) and res.get("balance") is not None:
-                raw_str = str(res["balance"]).strip()
-                if not raw_str:
-                    return None
-                if "." in raw_str:
-                    return round(float(raw_str), 2)
-                return round(int(raw_str) / 1e6, 2)
-        return None
+    @classmethod
+    def _get_clob_balance_sync(cls, client: Any, signature_type: int = 0) -> float | None:
+        parsed = cls._get_clob_collateral_status_sync(client, signature_type=signature_type, auto_refresh=False)
+        return float(parsed["balance_usd"]) if parsed is not None else None
 
     async def get_open_orders(self, token_id: str | None = None) -> list[dict[str, Any]]:
         """List open CLOB orders (always empty list in LIVE_DRY_RUN)."""
@@ -1333,17 +1431,19 @@ class ClobExecutor:
             logger.warning("get_open_orders failed: %s", self._sanitize_error(exc))
             return []
 
-    @staticmethod
-    def _get_open_orders_sync(client: Any, token_id: str | None) -> list[dict[str, Any]]:
+    @classmethod
+    def _get_open_orders_sync(cls, client: Any, token_id: str | None) -> list[dict[str, Any]]:
+        fn = getattr(client, "get_open_orders", None) or getattr(client, "get_orders", None)
+        if fn is None:
+            return []
         if token_id:
             try:
-                from py_clob_client.clob_types import OpenOrderParams  # type: ignore[import-not-found]
-
-                res = client.get_orders(OpenOrderParams(asset_id=token_id))
+                *_, OpenOrderParams = cls._import_clob_sdk()
+                res = fn(OpenOrderParams(asset_id=token_id))
             except ImportError:
-                res = client.get_orders({"asset_id": token_id})
+                res = fn({"asset_id": token_id})
         else:
-            res = client.get_orders()
+            res = fn()
         return list(res) if isinstance(res, list) else []
 
     async def reconcile_fill(self, order_id: str) -> FillReconciliation:
