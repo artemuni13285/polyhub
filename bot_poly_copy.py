@@ -393,6 +393,34 @@ class PolyCopyBot:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._consecutive_api_errors: int = 0
         self._wallet_labels: dict[str, str] = {}
+        self._live_usdc_cache: tuple[float, float] | None = None
+
+    @property
+    def _is_micro_live(self) -> bool:
+        return (
+            self.cfg.execution_mode == "MICRO_LIVE"
+            and self.executor is not None
+            and not self.executor.is_dry_run
+        )
+
+    def _invalidate_live_usdc_cache(self) -> None:
+        self._live_usdc_cache = None
+
+    async def _get_live_usdc_balance(self, *, force: bool = False, cache_ttl_sec: float = 20.0) -> float | None:
+        """Read actual USDC.e wallet balance via ClobExecutor in MICRO_LIVE (cached briefly)."""
+        if not self._is_micro_live or self.executor is None:
+            return None
+        now = time.monotonic()
+        if not force and self._live_usdc_cache is not None and (now - self._live_usdc_cache[0]) < cache_ttl_sec:
+            return self._live_usdc_cache[1]
+        try:
+            bal = await self.executor.get_usdc_balance()
+            if bal is not None and bal >= 0.0:
+                self._live_usdc_cache = (now, float(bal))
+                return float(bal)
+        except Exception as exc:
+            logger.warning("Не удалось прочитать реальный баланс USDC.e в MICRO_LIVE: %s", exc)
+        return self._live_usdc_cache[1] if self._live_usdc_cache is not None else None
 
     @property
     def _execution_status_label(self) -> str:
@@ -428,6 +456,20 @@ class PolyCopyBot:
             initial_balance_usd=self.cfg.initial_balance_usd,
             today_local_date=today_str,
         )
+        if self._is_micro_live:
+            live_usdc = await self._get_live_usdc_balance(force=True)
+            if live_usdc is not None:
+                synced = await self.db.sync_clean_initial_balance(
+                    self.cfg.bot_id, live_usdc, today_str
+                )
+                if synced:
+                    state = await self.db.get_bot_state(self.cfg.bot_id) or state
+                logger.info(
+                    "MICRO_LIVE баланс кошелька USDC.e=$%.2f (DB cash=$%.2f, clean_sync=%s)",
+                    live_usdc,
+                    state.cash_usd,
+                    synced,
+                )
 
         now_ts = int(time.time())
         wallets = await self.db.sync_tracked_wallets(
@@ -573,6 +615,7 @@ class PolyCopyBot:
         snapshot: PortfolioSnapshot | None = None,
     ) -> None:
         await self.db.set_bot_active(self.cfg.bot_id, is_active=False, pause_reason=reason)
+        self._consecutive_api_errors = 0
         logger.critical("KILL-SWITCH СРАБОТАЛ: %s", reason)
 
         if snapshot is None:
@@ -913,13 +956,15 @@ class PolyCopyBot:
         state = await self.db.get_bot_state(self.cfg.bot_id)
         if state is None:
             return 0.0
+        live_usdc = await self._get_live_usdc_balance() if self._is_micro_live else None
+        effective_cash = float(live_usdc) if live_usdc is not None else float(state.cash_usd)
         open_positions = await self.db.get_open_positions(self.cfg.bot_id)
         if not open_positions:
-            return max(0.0, float(state.cash_usd))
+            return max(0.0, effective_cash)
 
         open_cost = sum(float(p.cost_usd) for p in open_positions)
         if str(getattr(self.cfg, "sizing_mode", "fixed")).strip().lower() != "percent":
-            return max(0.0, float(state.cash_usd) + open_cost)
+            return max(0.0, effective_cash + open_cost)
 
         now = time.monotonic()
         missing_tokens: list[str] = []
@@ -948,7 +993,7 @@ class PolyCopyBot:
             mark_px = cached[1] if cached is not None else float(pos.avg_entry_price)
             open_mtm += float(pos.shares) * mark_px
 
-        return compute_effective_equity(state.cash_usd, open_cost, open_mtm)
+        return compute_effective_equity(effective_cash, open_cost, open_mtm)
 
     def _should_log_whale_cap(
         self,
@@ -1054,10 +1099,18 @@ class PolyCopyBot:
                 f"${plan.max_total_open_usd:.2f})",
             )
 
-        if state.cash_usd - plan.order_usd < plan.min_cash_reserve_usd - 1e-9:
+        live_usdc = await self._get_live_usdc_balance() if self._is_micro_live else None
+        available_cash = float(live_usdc) if live_usdc is not None else float(state.cash_usd)
+        if available_cash < plan.order_usd - 1e-9:
             return (
                 False,
-                f"cash_reserve_limit (cash=${state.cash_usd:.2f} - ${plan.order_usd:.2f} < "
+                f"insufficient_cash (cash=${available_cash:.2f} < order=${plan.order_usd:.2f})",
+            )
+
+        if available_cash - plan.order_usd < plan.min_cash_reserve_usd - 1e-9:
+            return (
+                False,
+                f"cash_reserve_limit (cash=${available_cash:.2f} - ${plan.order_usd:.2f} < "
                 f"${plan.min_cash_reserve_usd:.2f})",
             )
 
@@ -1695,11 +1748,18 @@ class PolyCopyBot:
                     f"levels={sim.levels_used}, whale_usd={whale_usdc:.2f}"
                 )
 
+                executed_live_fill = False
                 if self.executor is not None:
+                    buy_limit_price = (
+                        min(sim.max_allowed_price, sim.worst_ask)
+                        if sim.worst_ask is not None
+                        else sim.vwap_price
+                    )
+                    buy_limit_price = max(0.01, min(0.99, buy_limit_price))
                     order_res = await self.executor.place_order(
                         token_id=token_id,
                         side="BUY",
-                        price=sim.vwap_price,
+                        price=buy_limit_price,
                         size_usd=sim.gross_usd,
                         order_type=self.cfg.live_order_type,
                         market_label=question,
@@ -1737,6 +1797,8 @@ class PolyCopyBot:
                         )
                         return
                     if not order_res.dry_run and order_res.shares > 0:
+                        executed_live_fill = True
+                        self._invalidate_live_usdc_cache()
                         exec_price = order_res.fill_price
                         exec_gross_usd = order_res.filled_usd
                         exec_shares = order_res.shares
@@ -1746,28 +1808,49 @@ class PolyCopyBot:
                         f"signed={int(order_res.signed)};{exec_note}"
                     )
 
-                committed, new_cash, reject_action, reject_reason = await self.db.commit_buy_atomic(
-                    bot_id=self.cfg.bot_id,
-                    source_wallet=wallet.address,
-                    tx_hash=tx_hash,
-                    condition_id=condition_id,
-                    market_question=question,
-                    token_id=token_id,
-                    outcome=outcome,
-                    wallet_price=wallet_price,
-                    sim_price=exec_price,
-                    slippage_pct=sim.slippage_pct,
-                    gross_usd=exec_gross_usd,
-                    shares=exec_shares,
-                    fee_usd=exec_fee_usd,
-                    max_buys_per_market=self.cfg.max_buys_per_market,
-                    max_usd_per_market=sizing.max_usd_per_market,
-                    max_total_open_usd=sizing.max_total_open_usd,
-                    min_cash_reserve_usd=sizing.min_cash_reserve_usd,
-                    dedup_cooldown_sec=self.cfg.market_dedup_cooldown_sec,
-                    note=exec_note,
-                    execution_status=self._execution_status_label,
-                )
+                if executed_live_fill:
+                    # Live CLOB order is already filled on-chain: MUST persist in DB without rounding-cap rollback!
+                    committed, new_cash = await self.db.commit_buy(
+                        bot_id=self.cfg.bot_id,
+                        source_wallet=wallet.address,
+                        tx_hash=tx_hash,
+                        condition_id=condition_id,
+                        market_question=question,
+                        token_id=token_id,
+                        outcome=outcome,
+                        wallet_price=wallet_price,
+                        sim_price=exec_price,
+                        slippage_pct=sim.slippage_pct,
+                        gross_usd=exec_gross_usd,
+                        shares=exec_shares,
+                        fee_usd=exec_fee_usd,
+                        note=exec_note,
+                        execution_status=self._execution_status_label,
+                    )
+                    reject_action, reject_reason = None, "ok"
+                else:
+                    committed, new_cash, reject_action, reject_reason = await self.db.commit_buy_atomic(
+                        bot_id=self.cfg.bot_id,
+                        source_wallet=wallet.address,
+                        tx_hash=tx_hash,
+                        condition_id=condition_id,
+                        market_question=question,
+                        token_id=token_id,
+                        outcome=outcome,
+                        wallet_price=wallet_price,
+                        sim_price=exec_price,
+                        slippage_pct=sim.slippage_pct,
+                        gross_usd=exec_gross_usd,
+                        shares=exec_shares,
+                        fee_usd=exec_fee_usd,
+                        max_buys_per_market=self.cfg.max_buys_per_market,
+                        max_usd_per_market=sizing.max_usd_per_market,
+                        max_total_open_usd=sizing.max_total_open_usd,
+                        min_cash_reserve_usd=sizing.min_cash_reserve_usd,
+                        dedup_cooldown_sec=self.cfg.market_dedup_cooldown_sec,
+                        note=exec_note,
+                        execution_status=self._execution_status_label,
+                    )
 
                 if not committed and reject_action:
                     await self.db.record_skip(
@@ -2051,10 +2134,11 @@ class PolyCopyBot:
                     note_parts.append(slip_note)
 
                 if self.executor is not None:
+                    sell_limit_price = max(0.01, min(0.99, sim.worst_bid or sim.vwap_price))
                     sell_res = await self.executor.place_order(
                         token_id=token_id,
                         side="SELL",
-                        price=sim.vwap_price,
+                        price=sell_limit_price,
                         size_usd=sim.gross_usd,
                         shares=sim.shares_sold,
                         order_type="FAK",
@@ -2083,6 +2167,7 @@ class PolyCopyBot:
                         )
                         return
                     if not sell_res.dry_run and sell_res.shares > 0:
+                        self._invalidate_live_usdc_cache()
                         exec_sell_price = sell_res.fill_price
                         exec_sell_shares = sell_res.shares
                         exec_gross_usd = sell_res.filled_usd
@@ -2121,16 +2206,17 @@ class PolyCopyBot:
                 if committed:
                     pnl_pct = (pnl_usd / cost_basis_sold * 100.0) if cost_basis_sold > 0 else 0.0
                     logger.info(
-                        "EXECUTED SELL [%s] %s [%s]: %.0f%% pos, whale=$%.4f -> vwap=$%.4f (%+.2f%%) "
-                        "net=$%.2f pnl=%+.2f$ cash=$%.2f",
+                        "EXECUTED SELL [%s] %s [%s]: %.0f%% pos, whale=$%.4f -> exec=$%.4f (%+.2f%%) "
+                        "shares=%.2f net=$%.2f pnl=%+.2f$ cash=$%.2f",
                         wallet.label,
                         pos.market_question[:50],
                         pos.outcome,
                         actual_fraction * 100.0,
                         wallet_price,
-                        sim.vwap_price,
+                        exec_sell_price,
                         sim.slippage_pct,
-                        sim.net_usd,
+                        exec_sell_shares,
+                        exec_net_usd,
                         pnl_usd,
                         new_cash,
                     )
@@ -2140,12 +2226,12 @@ class PolyCopyBot:
                         wallet_label=wallet.label,
                         wallet_addr=wallet.address,
                         wallet_price=wallet_price,
-                        sim_price=sim.vwap_price,
+                        sim_price=exec_sell_price,
                         slippage_pct=sim.slippage_pct,
-                        shares_sold=sim.shares_sold,
+                        shares_sold=exec_sell_shares,
                         sell_pct_of_pos=actual_fraction * 100.0,
-                        net_proceeds=sim.net_usd,
-                        fee_usd=sim.fee_usd,
+                        net_proceeds=exec_net_usd,
+                        fee_usd=exec_fee_usd,
                         pnl_usd=pnl_usd,
                         pnl_pct=pnl_pct,
                         cash_after=new_cash,

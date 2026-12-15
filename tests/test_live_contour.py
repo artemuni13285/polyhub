@@ -440,11 +440,12 @@ class TestWeatherCityTotalExposureCap(unittest.TestCase):
         self.assertEqual(raw["kill_switch"]["max_daily_loss_pct"], 0.15)
         self.assertEqual(raw["kill_switch"]["max_drawdown_pct"], 0.20)
 
-        # Verify live_poly_copy config guardrails ($200 bank, 3% auto-compounding, no USD ceiling, 5 active whales)
+        # Verify live_poly_copy config guardrails ($396.06 bank, 3% auto-compounding, no USD ceiling, 5 active whales)
         copy_cfg_path = REPO_ROOT / "live" / "config.copy.live.json"
         copy_raw = json.loads(copy_cfg_path.read_text(encoding="utf-8"))
         self.assertEqual(copy_raw["execution_mode"], "LIVE_DRY_RUN")
-        self.assertEqual(copy_raw["initial_balance_usd"], 200.0)
+        self.assertEqual(copy_raw["live_order_type"], "FOK")
+        self.assertAlmostEqual(copy_raw["initial_balance_usd"], 396.06)
         self.assertEqual(copy_raw["sizing_mode"], "percent")
         self.assertAlmostEqual(copy_raw["trade_size_pct"], 0.03)
         self.assertAlmostEqual(copy_raw["max_usd_per_market_pct"], 0.03)
@@ -655,6 +656,246 @@ class TestClobPercentGuardrails(unittest.TestCase):
         )
         self.assertFalse(low_eq.ok)
         self.assertEqual(low_eq.reason, "SKIP_MIN_ORDER_EQUITY_GUARD")
+
+    def test_docker_compose_live_dry_run_flags_are_strictly_independent(self) -> None:
+        compose_text = (REPO_ROOT / "live" / "docker-compose.live.yml").read_text(encoding="utf-8")
+        self.assertIn("${COPY_LIVE_DRY_RUN:-true}", compose_text)
+        self.assertIn("${COPY_EXECUTION_MODE:-LIVE_DRY_RUN}", compose_text)
+        self.assertIn("${WEATHER_LIVE_DRY_RUN:-true}", compose_text)
+        self.assertIn("${WEATHER_EXECUTION_MODE:-LIVE_DRY_RUN}", compose_text)
+        # Shared LIVE_DRY_RUN / LIVE_EXECUTION_MODE variables MUST NOT be used
+        self.assertNotIn("${LIVE_DRY_RUN", compose_text)
+        self.assertNotIn("${LIVE_EXECUTION_MODE", compose_text)
+
+    def test_micro_live_fok_unfilled_partial_fak_and_balance_parsing(self) -> None:
+        async def ok_geo(_px: str | None) -> dict:
+            return {"blocked": False, "ip": "31.58.78.4", "country": "LV", "region": "RIX"}
+
+        # 1) Micro-USDC balance parser handles 0, small (<$0.01), and normal ($396.06) cleanly
+        bal_client = MagicMock()
+        bal_client.get_balance_allowance.return_value = {"balance": "396059660"}
+        self.assertAlmostEqual(ClobExecutor._get_clob_balance_sync(bal_client), 396.06)
+        bal_client.get_balance_allowance.return_value = {"balance": "5000"}
+        self.assertAlmostEqual(ClobExecutor._get_clob_balance_sync(bal_client), 0.01)
+        bal_client.get_balance_allowance.return_value = {"balance": "0"}
+        self.assertAlmostEqual(ClobExecutor._get_clob_balance_sync(bal_client), 0.0)
+
+        # 2) FOK order killed with 0 matched shares MUST NOT fabricate a fill and MUST NOT trip Kill-Switch
+        mock_unfilled = MagicMock()
+        mock_unfilled.create_order.return_value = {"signed": True}
+        mock_unfilled.post_order.return_value = {"orderID": "ord_fok_0", "status": "CANCELED", "success": True}
+        mock_unfilled.get_order.return_value = {
+            "status": "CANCELED",
+            "size_matched": "0",
+            "original_size": "23.76",
+            "price": "0.50",
+        }
+        ex_u = ClobExecutor(
+            ClobExecutorConfig(execution_mode="MICRO_LIVE", proxy_url="http://127.0.0.1:8888"),
+            clob_client=mock_unfilled,
+            geoblock_fetcher=ok_geo,
+        )
+        res_u = asyncio.run(
+            ex_u.place_order("tok_fok", "BUY", 0.50, 11.88, "FOK", effective_equity_usd=396.06)
+        )
+        self.assertFalse(res_u.ok)
+        self.assertEqual(res_u.reason, "SKIP_FOK_UNFILLED")
+        self.assertEqual(res_u.shares, 0.0)
+        self.assertEqual(ex_u.consecutive_errors, 0)
+        self.assertFalse(res_u.kill_switch_triggered)
+
+        # 3) Partial FAK SELL returns exact filled_shares with status=PARTIAL
+        mock_partial = MagicMock()
+        mock_partial.create_order.return_value = {"signed": True}
+        mock_partial.post_order.return_value = {"orderID": "ord_fak_p", "status": "CANCELED", "success": True}
+        mock_partial.get_order.return_value = {
+            "status": "CANCELED",
+            "size_matched": "12.5",
+            "original_size": "20.0",
+            "associate_trades_avg_price": "0.62",
+        }
+        ex_p = ClobExecutor(
+            ClobExecutorConfig(execution_mode="MICRO_LIVE", proxy_url="http://127.0.0.1:8888"),
+            clob_client=mock_partial,
+            geoblock_fetcher=ok_geo,
+        )
+        res_p = asyncio.run(
+            ex_p.place_order("tok_sell", "SELL", 0.61, 12.2, "FAK", shares=20.0)
+        )
+        self.assertTrue(res_p.ok)
+        self.assertEqual(res_p.status, "PARTIAL")
+        self.assertAlmostEqual(res_p.shares, 12.5)
+        self.assertAlmostEqual(res_p.fill_price, 0.62)
+        self.assertAlmostEqual(res_p.filled_usd, 7.75)
+
+    def test_copy_bot_micro_live_syncs_real_usdc_balance_and_sizes_3pct(self) -> None:
+        from bot_poly_copy import PolyCopyBot, compute_copy_sizing
+        from src.config import BotConfig
+
+        async def ok_geo(_px: str | None) -> dict:
+            return {"blocked": False, "ip": "31.58.78.4", "country": "LV", "region": "RIX"}
+
+        async def fake_rpc_bal(_addr: str) -> float:
+            return 396.06
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = BotConfig(
+                    bot_id="live_poly_copy",
+                    execution_mode="MICRO_LIVE",
+                    db_path=str(Path(td) / "live_copy.db"),
+                    sibling_sport_db_path="",
+                    initial_balance_usd=200.0,
+                    sizing_mode="percent",
+                    trade_size_pct=0.03,
+                    max_usd_per_market_pct=0.03,
+                    max_buys_per_market=1,
+                    max_open_positions_per_whale=4,
+                    min_order_usd=5.0,
+                    max_total_open_pct=0.60,
+                    min_cash_reserve_pct=0.40,
+                    daily_loss_limit_pct=15.0,
+                    max_drawdown_pct=20.0,
+                    proxy_url="http://127.0.0.1:8888",
+                )
+                ex = ClobExecutor(
+                    ClobExecutorConfig(execution_mode="MICRO_LIVE", proxy_url="http://127.0.0.1:8888"),
+                    credentials=LiveCredentials(wallet_address="0x5515e4eaedfc468649111dc530bd47f16ade944e"),
+                    geoblock_fetcher=ok_geo,
+                    rpc_balance_fetcher=fake_rpc_bal,
+                )
+                bot = PolyCopyBot(cfg, executor=ex)
+                await bot.db.connect()
+                try:
+                    today = bot._today_local_str()
+                    await bot.db.ensure_bot_state(cfg.bot_id, cfg.initial_balance_usd, today)
+                    live_usdc = await bot._get_live_usdc_balance(force=True)
+                    self.assertAlmostEqual(live_usdc, 396.06)
+                    synced = await bot.db.sync_clean_initial_balance(cfg.bot_id, live_usdc, today)
+                    self.assertTrue(synced)
+                    st = await bot.db.get_bot_state(cfg.bot_id)
+                    assert st is not None
+                    self.assertAlmostEqual(st.initial_balance_usd, 396.06)
+                    self.assertAlmostEqual(st.cash_usd, 396.06)
+
+                    eff_eq = await bot._compute_effective_equity_usd()
+                    self.assertAlmostEqual(eff_eq, 396.06)
+                    plan = compute_copy_sizing(eff_eq, cfg)
+                    self.assertTrue(plan.ok)
+                    self.assertAlmostEqual(plan.order_usd, 11.88, places=2)
+                    self.assertAlmostEqual(plan.max_total_open_usd, 237.64, places=2)
+                    self.assertAlmostEqual(plan.min_cash_reserve_usd, 158.42, places=2)
+                finally:
+                    await bot.db.close()
+
+        asyncio.run(_run())
+
+
+class TestSetupLiveWalletCli(unittest.TestCase):
+    def test_abi_encoders_and_vault_roundtrip_interop_with_clob_executor(self) -> None:
+        import importlib.util
+
+        script_path = REPO_ROOT / "live" / "scripts" / "setup_live_wallet.py"
+        spec = importlib.util.spec_from_file_location("setup_live_wallet", script_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # 1) Exact ABI calldata selectors and lengths (4-byte selector + 32-byte words)
+        addr = "0x5515e4eaedfc468649111dc530bd47f16ade944e"
+        spender = "0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E"
+        app_data = mod.encode_approve(spender)
+        self.assertTrue(app_data.startswith("0x095ea7b3"))
+        self.assertEqual(len(app_data), 2 + 8 + 64 + 64)
+        self.assertTrue(app_data.endswith("f" * 64))
+
+        ctf_data = mod.encode_set_approval_for_all(spender, True)
+        self.assertTrue(ctf_data.startswith("0xa22cb465"))
+        self.assertEqual(len(ctf_data), 2 + 8 + 64 + 64)
+        self.assertTrue(ctf_data.endswith("0" * 63 + "1"))
+
+        self.assertEqual(len(mod.encode_balance_of(addr)), 2 + 8 + 64)
+        self.assertEqual(len(mod.encode_allowance(addr, spender)), 2 + 8 + 128)
+        self.assertEqual(len(mod.encode_is_approved_for_all(addr, spender)), 2 + 8 + 128)
+
+        # 2) Private key validation rejects bad length/chars, accepts 64 hex with/without 0x
+        self.assertEqual(mod.normalize_private_key("ab" * 32), "0x" + "ab" * 32)
+        self.assertEqual(mod.normalize_private_key("0x" + "CD" * 32), "0x" + "cd" * 32)
+        with self.assertRaises(ValueError):
+            mod.normalize_private_key("not_a_key")
+
+        # 3) Vault write + ClobExecutor load_live_credentials interoperability (zero plaintext on disk)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vkey = root / ".vault_key"
+            vdb = root / "users.db"
+            sdir = root / "secrets"
+            fernet, created = mod.load_or_create_fernet(vkey)
+            self.assertTrue(created)
+
+            conn = sqlite3.connect(str(vdb))
+            conn.execute(
+                """
+                CREATE TABLE wallet_configs (
+                    user_id INTEGER PRIMARY KEY,
+                    wallet_address TEXT,
+                    connection_mode TEXT,
+                    proxy_url_enc TEXT,
+                    last_geoblock_status TEXT,
+                    last_geoblock_ip TEXT,
+                    last_geoblock_country TEXT,
+                    last_geoblock_region TEXT,
+                    last_geoblock_checked_at TEXT,
+                    clob_api_key_enc TEXT,
+                    clob_api_secret_enc TEXT,
+                    clob_api_passphrase_enc TEXT,
+                    updated_at TEXT
+                )
+                """
+            )
+            conn.execute("INSERT INTO wallet_configs (user_id, wallet_address) VALUES (1, ?)", (addr,))
+            conn.commit()
+            conn.close()
+
+            test_pk = "0x" + "34" * 32
+            mod.write_secret_file_0600(
+                sdir / "wallet_private_key.enc",
+                fernet.encrypt(test_pk.encode("utf-8")).decode("ascii"),
+            )
+            mod.save_clob_creds_to_vault(
+                fernet=fernet,
+                secrets_dir=sdir,
+                vault_db_path=vdb,
+                wallet_address=addr,
+                api_key="test_api_key_1234",
+                api_secret="test_api_secret_5678",
+                api_passphrase="test_api_pass_9012",
+                proxy_url="http://u:supersecretpw@31.58.78.4:31280",
+                geoblock={"blocked": False, "ip": "31.58.78.4", "country": "LV", "region": "RIX"},
+            )
+
+            # Plaintext secrets MUST NOT appear on disk in secrets/ files
+            for fpath in sdir.iterdir():
+                txt = fpath.read_text(encoding="utf-8")
+                self.assertNotIn("34343434", txt)
+                self.assertNotIn("test_api_secret_5678", txt)
+                self.assertNotIn("test_api_pass_9012", txt)
+
+            # ClobExecutor MUST cleanly decrypt everything from Vault
+            loaded = load_live_credentials(
+                vault_db_path=vdb,
+                vault_key_path=vkey,
+                secrets_dir=sdir,
+                proxy_env_path=root / "none.env",
+            )
+            self.assertEqual(loaded.wallet_address, addr)
+            self.assertTrue(loaded.has_private_key)
+            self.assertEqual(loaded.private_key, test_pk)
+            self.assertTrue(loaded.has_l2_credentials)
+            self.assertEqual(loaded.api_key, "test_api_key_1234")
+            self.assertEqual(loaded.api_secret, "test_api_secret_5678")
+            self.assertEqual(loaded.api_passphrase, "test_api_pass_9012")
+            self.assertIn("31.58.78.4", loaded.proxy_url)
 
 
 if __name__ == "__main__":

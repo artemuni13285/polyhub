@@ -24,6 +24,7 @@ class BuySimulationResult:
     max_allowed_price: float
     available_usd: float
     levels_used: int
+    worst_ask: float | None = None
 
 
 @dataclass(slots=True)
@@ -39,6 +40,7 @@ class SellSimulationResult:
     slippage_pct: float | None
     available_shares: float
     levels_used: int
+    worst_bid: float | None = None
 
 
 def parse_levels(raw_levels: Iterable[Mapping[str, Any]], ascending: bool) -> list[OrderLevel]:
@@ -159,6 +161,7 @@ def simulate_buy_from_book(
     remaining_net = net_usd
     bought_shares = 0.0
     net_levels_used = 0
+    worst_ask = best_ask
     for lvl in asks:
         if remaining_net <= 1e-9:
             break
@@ -167,6 +170,7 @@ def simulate_buy_from_book(
         bought_shares += take_usd / lvl.price
         remaining_net -= take_usd
         net_levels_used += 1
+        worst_ask = lvl.price
 
     vwap_price = net_usd / bought_shares
     slippage_pct = ((vwap_price - wallet_price) / wallet_price) * 100.0 if wallet_price > 0 else 0.0
@@ -207,6 +211,7 @@ def simulate_buy_from_book(
         max_allowed_price=max_allowed,
         available_usd=total_available_usd,
         levels_used=net_levels_used,
+        worst_ask=worst_ask,
     )
 
 
@@ -240,6 +245,7 @@ def simulate_sell_from_book(
     sold_shares = 0.0
     gross_usd = 0.0
     levels_used = 0
+    worst_bid = best_bid
     for lvl in bids:
         if remaining <= 1e-9:
             break
@@ -248,6 +254,7 @@ def simulate_sell_from_book(
         sold_shares += take
         remaining -= take
         levels_used += 1
+        worst_bid = lvl.price
 
     if sold_shares <= 1e-9:
         return SellSimulationResult(
@@ -283,4 +290,5 @@ def simulate_sell_from_book(
         slippage_pct=slippage_pct,
         available_shares=available_shares,
         levels_used=levels_used,
+        worst_bid=worst_bid,
     )

@@ -4,7 +4,7 @@
   "live_order_type": "FOK",
   "db_path": "data/live_copy.db",
   "sibling_sport_db_path": "",
-  "initial_balance_usd": 200.0,
+  "initial_balance_usd": 396.06,
   "sizing_mode": "percent",
   "trade_size_pct": 0.03,
   "max_usd_per_market_pct": 0.03,

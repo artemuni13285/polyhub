@@ -835,3 +835,63 @@ async def test_crypto_strike_cap_and_early_take_profit_accounting_ok(tmp_path: P
         assert await bot.db.get_meta("poly_crypto", "accounting_ok") == "1"
     finally:
         await bot.db.close()
+
+
+@pytest.mark.asyncio
+async def test_deribit_maintenance_skips_without_kill_switch_and_resume_resets_counter(tmp_path: Path) -> None:
+    from bot_poly_crypto import PolyCryptoBot
+    from src.deribit_client import DeribitMaintenanceError, MarketDataError, is_deribit_maintenance_response
+
+    assert is_deribit_maintenance_response(
+        503, '{"jsonrpc":"2.0","error":{"message":"system_maintenance","code":11051}}'
+    )
+    assert not is_deribit_maintenance_response(500, '{"error":"internal_server_error"}')
+
+    cfg = CryptoBotConfig(
+        bot_id="poly_crypto",
+        initial_balance_usd=2000.0,
+        db_path=tmp_path / "sim_crypto_maint.db",
+    )
+    bot = PolyCryptoBot(cfg)
+    await bot.db.connect()
+    try:
+        await bot.db.init_bot_state("poly_crypto", 2000.0)
+
+        class _MaintenanceMarketData:
+            async def fetch_asset_market_data(self, asset: str, **_kwargs):
+                raise DeribitMaintenanceError(f"system_maintenance 11051 for {asset}")
+
+        bot.market_data = _MaintenanceMarketData()  # type: ignore[assignment]
+
+        # 6 consecutive maintenance cycles MUST skip cleanly without incrementing API errors or tripping Kill-Switch
+        for _ in range(6):
+            summary = await bot.run_scan_cycle_once(dry_run=False)
+            assert summary.get("skipped_maintenance") is True
+        assert bot._consecutive_api_errors == 0
+        state = await bot.db.get_bot_state("poly_crypto")
+        assert state is not None and bool(state["is_active"]) is True
+
+        # Non-maintenance hard errors STILL trip Kill-Switch after 5 consecutive failures
+        class _HardFailMarketData:
+            async def fetch_asset_market_data(self, asset: str, **_kwargs):
+                raise MarketDataError(f"HTTP 500 internal error for {asset}")
+
+        bot.market_data = _HardFailMarketData()  # type: ignore[assignment]
+        for _ in range(5):
+            with pytest.raises(MarketDataError):
+                await bot.run_scan_cycle_once(dry_run=False)
+            await bot._record_api_error("scan_error: hard_500")
+
+        paused = await bot.db.get_bot_state("poly_crypto")
+        assert paused is not None and bool(paused["is_active"]) is False
+        assert "api_errors" in str(paused["pause_reason"])
+        # Error counter MUST reset to 0 after Kill-Switch fires so external resume works cleanly
+        assert bot._consecutive_api_errors == 0
+
+        # Simulate external resume via Dashboard/TG Hub -> next kill_switch check MUST NOT re-pause
+        await bot.db.set_bot_active("poly_crypto", True, None)
+        await bot.run_kill_switch_check_once()
+        resumed = await bot.db.get_bot_state("poly_crypto")
+        assert resumed is not None and bool(resumed["is_active"]) is True
+    finally:
+        await bot.db.close()

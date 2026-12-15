@@ -287,6 +287,44 @@ class SimDatabase:
         )
         await self.conn.commit()
 
+    async def sync_clean_initial_balance(
+        self,
+        bot_id: str,
+        balance_usd: float,
+        today_local_date: str,
+    ) -> bool:
+        """Sync initial_balance/cash/watermarks to live USDC.e balance ONLY when DB has 0 positions and 0 trades."""
+        bal = round(float(balance_usd), 2)
+        if bal <= 0.0:
+            return False
+        p_cur = await self.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM positions WHERE bot_id = ?",
+            (bot_id,),
+        )
+        t_cur = await self.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM trades_log WHERE bot_id = ? AND action IN ('BUY', 'SELL', 'RESOLVE')",
+            (bot_id,),
+        )
+        p_cnt = int((await p_cur.fetchone())["cnt"] or 0)
+        t_cnt = int((await t_cur.fetchone())["cnt"] or 0)
+        if p_cnt > 0 or t_cnt > 0:
+            return False
+        await self.conn.execute(
+            """
+            UPDATE bots_state
+               SET initial_balance_usd = ?,
+                   cash_usd = ?,
+                   peak_equity_usd = ?,
+                   daily_start_equity_usd = ?,
+                   daily_reset_date = ?,
+                   updated_at = ?
+             WHERE bot_id = ?
+            """,
+            (bal, bal, bal, bal, today_local_date, utc_now_iso(), bot_id),
+        )
+        await self.conn.commit()
+        return True
+
     # ------------------------------------------------------------------
     # tracked_wallets
     # ------------------------------------------------------------------
@@ -700,8 +738,8 @@ class SimDatabase:
                     bot_id, timestamp, action, source_wallet, tx_hash,
                     market_question, token_id, outcome,
                     wallet_price, sim_price, slippage_pct,
-                    size_usd, shares, fee_usd, pnl_usd, note
-                ) VALUES (?, ?, 'BUY', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?)
+                    size_usd, shares, fee_usd, pnl_usd, note, execution_status
+                ) VALUES (?, ?, 'BUY', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?)
                 """,
                 (
                     bot_id,
@@ -718,6 +756,7 @@ class SimDatabase:
                     shares,
                     fee_usd,
                     note,
+                    execution_status,
                 ),
             )
             if cur.rowcount == 0:

@@ -54,6 +54,18 @@ class MarketDataError(RuntimeError):
     """Raised on critical network / API failures from Deribit or Binance."""
 
 
+class DeribitMaintenanceError(MarketDataError):
+    """Raised when Deribit explicitly reports scheduled system_maintenance (HTTP 503 / code 11051)."""
+
+
+def is_deribit_maintenance_response(status_code: int, body_text: str) -> bool:
+    """Detect Deribit JSON-RPC scheduled maintenance (HTTP 503 + system_maintenance / code 11051)."""
+    if status_code not in (502, 503, 504):
+        return False
+    low = (body_text or "").lower()
+    return "system_maintenance" in low or '"code":11051' in low.replace(" ", "")
+
+
 @dataclass(slots=True)
 class AssetMarketData:
     asset: str
@@ -195,6 +207,10 @@ class DeribitBinanceClient:
                         continue
                     raise MarketDataError(f"HTTP 429 rate-limited on {url}")
                 if resp.status_code >= 500:
+                    if is_deribit_maintenance_response(resp.status_code, resp.text):
+                        raise DeribitMaintenanceError(
+                            f"Deribit system_maintenance (HTTP {resp.status_code}) on {url}: {resp.text[:200]}"
+                        )
                     if attempt < self._max_retries:
                         await asyncio.sleep(0.8 * (attempt + 1))
                         continue

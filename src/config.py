@@ -195,7 +195,9 @@ def load_config(config_path: str | None = None) -> BotConfig:
         raw_exec_mode = "LIVE_DRY_RUN"
     if raw_exec_mode != "PAPER":
         dry_raw = os.getenv("LIVE_DRY_RUN", "true").strip().lower()
-        if dry_raw not in ("0", "false", "no", "off"):
+        if dry_raw in ("0", "false", "no", "off"):
+            raw_exec_mode = "MICRO_LIVE"
+        else:
             raw_exec_mode = "LIVE_DRY_RUN"
     resolved_proxy_url = (
         os.getenv("POLY_PROXY_URL")

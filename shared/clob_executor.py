@@ -827,7 +827,12 @@ class ClobExecutor:
             calc_usd = round(calc_shares * limit_price, 4)
         else:
             calc_usd = round(float(size_usd), 4)
-            calc_shares = round(calc_usd / limit_price, 4) if limit_price > 0 else 0.0
+            # Floor to 4 decimals so calc_shares * limit_price never exceeds requested size_usd
+            calc_shares = (
+                math.floor((calc_usd / limit_price) * 10_000.0 + 1e-9) / 10_000.0
+                if limit_price > 0
+                else 0.0
+            )
 
         # Polymarket CLOB hard minimum checks
         if calc_shares < self.cfg.min_shares - 1e-6:
@@ -1047,8 +1052,38 @@ class ClobExecutor:
             )
             order_id = str(resp.get("orderID") or resp.get("order_id") or resp.get("id") or "")
             raw_status = str(resp.get("status") or "").upper()
-            if not order_id and not resp.get("success", False):
-                err_msg = self._sanitize_error(resp.get("errorMsg") or resp.get("error") or resp)
+            raw_err = str(resp.get("errorMsg") or resp.get("error") or "").strip()
+            unfilled_statuses = {"CANCELED", "CANCELLED", "KILLED", "EXPIRED", "UNMATCHED"}
+            is_fok_miss_msg = (
+                "fok" in raw_err.lower()
+                or "fully filled" in raw_err.lower()
+                or "not enough" in raw_err.lower()
+                or "no match" in raw_err.lower()
+                or "killed" in raw_err.lower()
+            )
+            if (not order_id and not resp.get("success", False)) or (
+                resp.get("success") is False and raw_err
+            ):
+                err_msg = self._sanitize_error(raw_err or resp)
+                if is_fok_miss_msg:
+                    self._record_success()
+                    return OrderResult(
+                        ok=False,
+                        mode=mode,
+                        dry_run=False,
+                        order_id=order_id,
+                        status="UNFILLED",
+                        token_id=tid,
+                        side=norm_side,
+                        order_type=norm_type,
+                        limit_price=limit_price,
+                        requested_usd=calc_usd,
+                        shares=0.0,
+                        signed=True,
+                        payload=payload,
+                        reason="SKIP_FOK_UNFILLED",
+                        error=err_msg,
+                    )
                 ks, ks_reason = self._record_error("post_order_rejected", err_msg)
                 return OrderResult(
                     ok=False,
@@ -1069,25 +1104,103 @@ class ClobExecutor:
                     kill_switch_reason=ks_reason,
                 )
 
+            if raw_status in unfilled_statuses and not order_id:
+                self._record_success()
+                return OrderResult(
+                    ok=False,
+                    mode=mode,
+                    dry_run=False,
+                    order_id="",
+                    status="UNFILLED",
+                    token_id=tid,
+                    side=norm_side,
+                    order_type=norm_type,
+                    limit_price=limit_price,
+                    requested_usd=calc_usd,
+                    shares=0.0,
+                    signed=True,
+                    payload=payload,
+                    reason="SKIP_FOK_UNFILLED",
+                    error=f"order_status={raw_status}",
+                )
+
             recon = await self.reconcile_fill(order_id) if order_id else FillReconciliation(
                 ok=True,
                 order_id=order_id,
                 status=raw_status or "SUBMITTED",
-                filled_shares=calc_shares,
+                filled_shares=calc_shares if raw_status == "MATCHED" else 0.0,
                 avg_fill_price=limit_price,
-                filled_usd=calc_usd,
+                filled_usd=calc_usd if raw_status == "MATCHED" else 0.0,
             )
-            filled_shares = recon.filled_shares if recon.filled_shares > 0 else calc_shares
-            fill_price = recon.avg_fill_price if recon.avg_fill_price > 0 else limit_price
-            filled_usd = round(filled_shares * fill_price, 4)
+            # Retry once briefly if post_order said MATCHED but get_order hasn't indexed fill yet
+            if order_id and raw_status == "MATCHED" and recon.filled_shares <= 0.0:
+                await asyncio.sleep(0.35)
+                recon = await self.reconcile_fill(order_id)
+
+            # Fallback to post_order takingAmount/makingAmount if get_order didn't return size_matched yet
+            resp_shares = 0.0
+            resp_usd = 0.0
+            try:
+                taking = float(resp.get("takingAmount") or 0.0)
+                making = float(resp.get("makingAmount") or 0.0)
+                if taking > 0.0 and making > 0.0:
+                    if norm_side == "BUY":
+                        resp_shares = taking
+                        resp_usd = making
+                    else:
+                        resp_shares = making
+                        resp_usd = taking
+            except (TypeError, ValueError):
+                pass
+
+            if recon.filled_shares > 0.0:
+                filled_shares = recon.filled_shares
+                fill_price = recon.avg_fill_price if recon.avg_fill_price > 0.0 else limit_price
+                filled_usd = round(filled_shares * fill_price, 4)
+            elif resp_shares > 0.0:
+                filled_shares = round(resp_shares, 4)
+                filled_usd = round(resp_usd, 4)
+                fill_price = round(filled_usd / filled_shares, 6) if filled_shares > 0 else limit_price
+            elif raw_status == "MATCHED" and not recon.ok:
+                # Order explicitly matched on CLOB, reconcile call transiently failed
+                filled_shares = calc_shares
+                fill_price = limit_price
+                filled_usd = round(filled_shares * fill_price, 4)
+            else:
+                # Verified 0-fill (e.g. FOK/FAK killed/unmatched/canceled with 0 matched shares) -> NEVER fabricate fill!
+                term_status = (recon.status or raw_status or "UNFILLED").upper()
+                self._record_success()
+                return OrderResult(
+                    ok=False,
+                    mode=mode,
+                    dry_run=False,
+                    order_id=order_id,
+                    status="UNFILLED",
+                    token_id=tid,
+                    side=norm_side,
+                    order_type=norm_type,
+                    limit_price=limit_price,
+                    requested_usd=calc_usd,
+                    shares=0.0,
+                    signed=True,
+                    payload=payload,
+                    reason="SKIP_FOK_UNFILLED",
+                    error=f"zero_fill (status={term_status})",
+                )
+
             fee_usd = round(filled_usd * (self.cfg.fee_rate_bps / 10_000.0), 4)
+            final_status = (
+                "PARTIAL"
+                if recon.ok and recon.remaining_shares > 1e-4 and filled_shares < calc_shares - 1e-4
+                else (recon.status or raw_status or "FILLED")
+            )
             self._record_success()
             return OrderResult(
                 ok=True,
                 mode=mode,
                 dry_run=False,
                 order_id=order_id,
-                status=recon.status or raw_status or "FILLED",
+                status=final_status,
                 token_id=tid,
                 side=norm_side,
                 order_type=norm_type,
@@ -1099,7 +1212,7 @@ class ClobExecutor:
                 fee_usd=fee_usd,
                 signed=True,
                 payload=payload,
-                reason=f"LIVE_ORDER_{recon.status or 'FILLED'}",
+                reason=f"LIVE_ORDER_{final_status}",
             )
         except Exception as exc:
             err_msg = self._sanitize_error(exc)
@@ -1200,9 +1313,12 @@ class ClobExecutor:
             except ImportError:
                 res = client.get_balance_allowance()
             if isinstance(res, dict) and res.get("balance") is not None:
-                raw = float(res["balance"])
-                # CLOB returns micro-USDC (6 decimals) when > 1e5, or float USD
-                return round(raw / 1e6, 2) if raw > 10_000 else round(raw, 2)
+                raw_str = str(res["balance"]).strip()
+                if not raw_str:
+                    return None
+                if "." in raw_str:
+                    return round(float(raw_str), 2)
+                return round(int(raw_str) / 1e6, 2)
         return None
 
     async def get_open_orders(self, token_id: str | None = None) -> list[dict[str, Any]]:

@@ -18,8 +18,8 @@ services:
       - CONFIG_PATH=/app/config.json
       - DB_PATH=/app/data/live_copy.db
       - SIBLING_SPORT_DB_PATH=
-      - EXECUTION_MODE=${LIVE_EXECUTION_MODE:-LIVE_DRY_RUN}
-      - LIVE_DRY_RUN=${LIVE_DRY_RUN:-true}
+      - EXECUTION_MODE=${COPY_EXECUTION_MODE:-LIVE_DRY_RUN}
+      - LIVE_DRY_RUN=${COPY_LIVE_DRY_RUN:-true}
       - POLY_PROXY_ENV_PATH=/run/secrets/proxy.env
       - POLY_VAULT_KEY_PATH=/vault_ro/.vault_key
       - POLY_VAULT_DB_PATH=/vault_ro/users.db
@@ -51,8 +51,8 @@ services:
       - CONFIG_PATH=/app/config.json
       - DB_PATH=/app/data/live_weather.db
       - STATION_BIAS_PATH=/app/data/station_bias.json
-      - EXECUTION_MODE=${LIVE_EXECUTION_MODE:-LIVE_DRY_RUN}
-      - LIVE_DRY_RUN=${LIVE_DRY_RUN:-true}
+      - EXECUTION_MODE=${WEATHER_EXECUTION_MODE:-LIVE_DRY_RUN}
+      - LIVE_DRY_RUN=${WEATHER_LIVE_DRY_RUN:-true}
       - POLY_PROXY_ENV_PATH=/run/secrets/proxy.env
       - POLY_VAULT_KEY_PATH=/vault_ro/.vault_key
       - POLY_VAULT_DB_PATH=/vault_ro/users.db

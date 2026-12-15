@@ -16,7 +16,12 @@ from typing import Any
 
 from src.config import CryptoBotConfig, load_config
 from src.db import CryptoDB, utc_now_iso
-from src.deribit_client import AssetMarketData, DeribitBinanceClient, MarketDataError
+from src.deribit_client import (
+    AssetMarketData,
+    DeribitBinanceClient,
+    DeribitMaintenanceError,
+    MarketDataError,
+)
 from src.market_parser import (
     MarketType,
     ParsedCryptoMarket,
@@ -235,6 +240,8 @@ class PolyCryptoBot:
 
         # 1. Fetch Deribit options surface + index + Binance spot cross-check for BTC/ETH/SOL
         asset_data_map: dict[str, AssetMarketData] = {}
+        maintenance_assets: list[str] = []
+        hard_error_assets: list[str] = []
 
         async def _load_asset(asset: str) -> None:
             try:
@@ -244,11 +251,25 @@ class PolyCryptoBot:
                     force_refresh=dry_run,
                     now_utc=now_utc,
                 )
+            except DeribitMaintenanceError as exc:
+                maintenance_assets.append(asset)
+                logger.warning("Deribit maintenance для %s: %s", asset, exc)
             except MarketDataError as exc:
+                hard_error_assets.append(asset)
                 logger.warning("Ошибка загрузки Deribit/Binance для %s: %s", asset, exc)
 
         await asyncio.gather(*(_load_asset(a) for a in self.cfg.assets))
         if not asset_data_map:
+            if maintenance_assets and not hard_error_assets:
+                logger.warning(
+                    "Deribit на плановом техобслуживании (system_maintenance, code 11051) для %s — "
+                    "скан пропущен без срабатывания Kill-Switch; возобновление автоматическое.",
+                    ",".join(sorted(maintenance_assets)),
+                )
+                return {
+                    "skipped_maintenance": True,
+                    "maintenance_assets": sorted(maintenance_assets),
+                }
             raise MarketDataError("All Deribit/Binance asset market data requests failed")
 
         for sym, ad in sorted(asset_data_map.items()):
@@ -1096,12 +1117,17 @@ class PolyCryptoBot:
 
                 if ks_reason is not None:
                     await self.db.set_bot_active(self.cfg.bot_id, False, ks_reason)
+                    # Reset in-memory API error counter so external resume (TG/Dashboard) gets a fresh budget
+                    self._consecutive_api_errors = 0
                     logger.critical("KILL-SWITCH СРАБОТАЛ: %s", ks_reason)
                     await self.tg.notify_kill_switch(
                         reason=ks_reason,
                         realized_equity_usd=snap["realized_equity_usd"],
                         cash_usd=snap["cash_usd"],
                     )
+            else:
+                # Bot is already paused externally or by Kill-Switch; keep error counter clean for next resume
+                self._consecutive_api_errors = 0
 
     # ------------------------------------------------------------------
     # Main Loops
