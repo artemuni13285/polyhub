@@ -164,6 +164,13 @@ export interface TranslationDict {
     closedDealsSeries: string;
     syncing: string;
     retry: string;
+    onlyMicroLiveBadge: string;
+    exclDryRunBadge: string;
+    notInCapitalCaption: string;
+    dryRunTestBalanceBanner: string;
+    dryRunTestBalanceDesc: string;
+    includeDryRunChip: string;
+    realOnlyLabel: string;
   };
   feed: {
     title: string;

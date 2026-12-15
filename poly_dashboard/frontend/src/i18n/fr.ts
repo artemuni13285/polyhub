@@ -171,6 +171,13 @@ export const fr: TranslationDict = {
     closedDealsSeries: 'Clôtures',
     syncing: 'Synchronisation du portefeuille…',
     retry: 'Réessayer',
+    onlyMicroLiveBadge: 'MICRO_LIVE seul',
+    exclDryRunBadge: 'Hors DRY-RUN',
+    notInCapitalCaption: 'hors capital réel',
+    dryRunTestBalanceBanner: 'DRY-RUN · solde test',
+    dryRunTestBalanceDesc: 'Aucun ordre réel envoyé ; ce solde virtuel est exclu du capital total MICRO_LIVE.',
+    includeDryRunChip: '+ DRY-RUN',
+    realOnlyLabel: 'Réels',
   },
   feed: {
     title: 'Prochains règlements',

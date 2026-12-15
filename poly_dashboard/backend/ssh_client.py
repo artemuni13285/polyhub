@@ -160,23 +160,233 @@ class TelemetryManager:
             "next_refresh_in_seconds": next_in,
         }
 
+    @staticmethod
+    def _is_micro_live_bot(bot: dict[str, Any]) -> bool:
+        mode = str(bot.get("execution_mode") or "").strip().upper()
+        return mode in ("MICRO_LIVE", "LIVE")
+
+    @classmethod
+    def _recompute_hybrid_live_aggregates(cls, snapshot: dict[str, Any]) -> None:
+        """In hybrid Live mode (MICRO_LIVE + LIVE_DRY_RUN), aggregate summary & analytics strictly over MICRO_LIVE bots."""
+        bots_list = snapshot.get("bots")
+        summary = snapshot.get("summary")
+        if not isinstance(bots_list, list) or not isinstance(summary, dict):
+            return
+
+        dict_bots = [b for b in bots_list if isinstance(b, dict)]
+        real_bots = [b for b in dict_bots if cls._is_micro_live_bot(b)]
+        dry_bots = [b for b in dict_bots if not cls._is_micro_live_bot(b)]
+
+        if not real_bots:
+            summary["scope"] = "all"
+            summary["micro_live_bots_count"] = 0
+            summary["excluded_dry_run_count"] = 0
+            return
+
+        if not dry_bots:
+            summary["scope"] = "micro_live_only"
+            summary["micro_live_bots_count"] = len(real_bots)
+            summary["excluded_dry_run_count"] = 0
+            return
+
+        def _f(val: Any) -> float:
+            try:
+                return float(val or 0.0)
+            except (TypeError, ValueError):
+                return 0.0
+
+        def _i(val: Any) -> int:
+            try:
+                return int(val or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        total_initial = 0.0
+        total_cash = 0.0
+        total_open_cost = 0.0
+        total_open_mtm = 0.0
+        total_realized_pnl = 0.0
+        total_unrealized_pnl = 0.0
+        total_open_count = 0
+        total_win_payout = 0.0
+        daily_agg: dict[str, dict[str, Any]] = {}
+
+        for bot in real_bots:
+            m = bot.get("metrics") if isinstance(bot.get("metrics"), dict) else {}
+            b_init = _f(m.get("initial_balance_usd"))
+            b_cash = _f(m.get("cash_usd"))
+            b_open_cost = _f(m.get("open_cost_usd"))
+            b_open_mtm = _f(m.get("open_mtm_value_usd"))
+            b_realized = _f(m.get("realized_pnl_usd"))
+            b_unreal = _f(m.get("unrealized_pnl_usd"))
+            b_open_cnt = _i(m.get("open_positions_count"))
+
+            total_initial += b_init
+            total_cash += b_cash
+            total_open_cost += b_open_cost
+            total_open_mtm += b_open_mtm
+            total_realized_pnl += b_realized
+            total_unrealized_pnl += b_unreal
+            total_open_count += b_open_cnt
+
+            wp = m.get("win_potential") if isinstance(m.get("win_potential"), dict) else None
+            if wp is not None and wp.get("payout_usd") is not None:
+                total_win_payout += _f(wp.get("payout_usd"))
+            else:
+                for pos in bot.get("open_positions") or []:
+                    if not isinstance(pos, dict):
+                        continue
+                    p_wp = pos.get("win_potential") if isinstance(pos.get("win_potential"), dict) else {}
+                    total_win_payout += _f(p_wp.get("payout_usd") if p_wp.get("payout_usd") is not None else pos.get("shares"))
+
+            bot_daily = bot.get("daily_stats")
+            if not isinstance(bot_daily, list) or not bot_daily:
+                b_an = bot.get("analytics") if isinstance(bot.get("analytics"), dict) else {}
+                bot_daily = b_an.get("daily_activity") if isinstance(b_an.get("daily_activity"), list) else []
+            for ds in bot_daily:
+                if not isinstance(ds, dict) or not ds.get("date"):
+                    continue
+                d_key = str(ds["date"])
+                bucket = daily_agg.setdefault(
+                    d_key,
+                    {
+                        "date": d_key,
+                        "buys": 0,
+                        "closes": 0,
+                        "wins": 0,
+                        "losses": 0,
+                        "skips": 0,
+                        "realized_pnl_usd": 0.0,
+                        "buy_volume_usd": 0.0,
+                        "payout_usd": 0.0,
+                        "by_bot_buys": {},
+                    },
+                )
+                bucket["buys"] += _i(ds.get("buys"))
+                bucket["closes"] += _i(ds.get("closes"))
+                bucket["wins"] += _i(ds.get("wins"))
+                bucket["losses"] += _i(ds.get("losses"))
+                bucket["skips"] += _i(ds.get("skips"))
+                bucket["realized_pnl_usd"] = round(bucket["realized_pnl_usd"] + _f(ds.get("realized_pnl_usd")), 2)
+                bucket["buy_volume_usd"] = round(bucket["buy_volume_usd"] + _f(ds.get("buy_volume_usd")), 2)
+                bucket["payout_usd"] = round(bucket["payout_usd"] + _f(ds.get("payout_usd")), 2)
+                bucket["by_bot_buys"][str(bot.get("id") or "")] = _i(ds.get("buys"))
+
+        total_realized_equity = total_cash + total_open_cost
+        total_mtm_equity = total_cash + total_open_mtm
+        total_realized_pnl_pct = (total_realized_pnl / total_initial * 100.0) if total_initial > 0 else 0.0
+        total_unrealized_pnl_pct = (total_unrealized_pnl / total_open_cost * 100.0) if total_open_cost > 0 else 0.0
+        utilization_pct = (total_open_cost / total_realized_equity * 100.0) if total_realized_equity > 0 else 0.0
+        win_net = round(total_win_payout - total_open_cost, 2)
+        win_roi = round((win_net / total_open_cost * 100.0), 1) if total_open_cost > 0 else 0.0
+
+        allocation_segments: list[dict[str, Any]] = []
+        for bot in real_bots:
+            m = bot.get("metrics") if isinstance(bot.get("metrics"), dict) else {}
+            deployed = _f(m.get("open_cost_usd"))
+            allocation_segments.append(
+                {
+                    "id": str(bot.get("id") or ""),
+                    "label": str(bot.get("name") or bot.get("id") or ""),
+                    "color": str(bot.get("accent_color") or "#3b82f6"),
+                    "amount_usd": round(deployed, 2),
+                    "cash_usd": round(_f(m.get("cash_usd")), 2),
+                    "equity_usd": round(_f(m.get("realized_equity_usd")), 2),
+                    "pct_of_portfolio": round((deployed / total_realized_equity * 100.0), 1)
+                    if total_realized_equity > 0
+                    else 0.0,
+                }
+            )
+
+        summary.update(
+            {
+                "initial_balance_usd": round(total_initial, 2),
+                "realized_equity_usd": round(total_realized_equity, 2),
+                "mtm_equity_usd": round(total_mtm_equity, 2),
+                "cash_usd": round(total_cash, 2),
+                "open_cost_usd": round(total_open_cost, 2),
+                "open_mtm_value_usd": round(total_open_mtm, 2),
+                "utilization_pct": round(utilization_pct, 1),
+                "open_positions_count": total_open_count,
+                "realized_pnl_usd": round(total_realized_pnl, 2),
+                "realized_pnl_pct": round(total_realized_pnl_pct, 2),
+                "unrealized_pnl_usd": round(total_unrealized_pnl, 2),
+                "unrealized_pnl_pct": round(total_unrealized_pnl_pct, 2),
+                "win_potential": {
+                    "payout_usd": round(total_win_payout, 2),
+                    "net_profit_usd": win_net,
+                    "roi_pct": win_roi,
+                },
+                "allocation": allocation_segments,
+                "scope": "micro_live_only",
+                "micro_live_bots_count": len(real_bots),
+                "excluded_dry_run_count": len(dry_bots),
+            }
+        )
+
+        sorted_days = sorted(daily_agg.values(), key=lambda x: x["date"])
+        if not sorted_days:
+            today = utc_now_iso()[:10]
+            sorted_days = [
+                {
+                    "date": today,
+                    "buys": 0,
+                    "closes": 0,
+                    "wins": 0,
+                    "losses": 0,
+                    "skips": 0,
+                    "realized_pnl_usd": 0.0,
+                    "buy_volume_usd": 0.0,
+                    "payout_usd": 0.0,
+                    "by_bot_buys": {},
+                }
+            ]
+
+        pnl_series: list[dict[str, Any]] = []
+        cum_realized = 0.0
+        for idx, day in enumerate(sorted_days):
+            cum_realized = round(cum_realized + float(day["realized_pnl_usd"]), 2)
+            is_last = idx == len(sorted_days) - 1
+            mtm_delta = round(total_unrealized_pnl, 2) if is_last else 0.0
+            pnl_series.append(
+                {
+                    "date": day["date"],
+                    "realized_pnl_usd": cum_realized,
+                    "mtm_pnl_usd": round(cum_realized + mtm_delta, 2),
+                    "portfolio_mtm_usd": round(total_initial + cum_realized + mtm_delta, 2),
+                    "daily_realized_pnl_usd": day["realized_pnl_usd"],
+                    "buys": day["buys"],
+                    "closes": day["closes"],
+                    "wins": day.get("wins", 0),
+                    "losses": day.get("losses", 0),
+                    "skips": day["skips"],
+                    "buy_volume_usd": day["buy_volume_usd"],
+                    "payout_usd": day.get("payout_usd", 0.0),
+                }
+            )
+
+        snapshot["analytics"] = {
+            "pnl_series": pnl_series,
+            "daily_activity": sorted_days,
+        }
+
     def _apply_live_bot_modes(self, snapshot: dict[str, Any], env_key: str) -> None:
         if env_key != "live":
             return
         live_info = read_live_bot_modes(self._live_env_path)
-        if live_info.get("source") != "live_env":
-            return
-        bot_modes = live_info.get("bots") or {}
-        bots_list = snapshot.get("bots")
-        if isinstance(bots_list, list):
-            for bot in bots_list:
-                if not isinstance(bot, dict):
-                    continue
-                bid = str(bot.get("id") or "")
-                if bid in bot_modes:
-                    bot["execution_mode"] = bot_modes[bid]["execution_mode"]
-        snapshot["live_execution_mode"] = live_info["live_execution_mode"]
-        snapshot["live_bots"] = live_info
+        if live_info.get("source") == "live_env":
+            bot_modes = live_info.get("bots") or {}
+            bots_list = snapshot.get("bots")
+            if isinstance(bots_list, list):
+                for bot in bots_list:
+                    if not isinstance(bot, dict):
+                        continue
+                    bid = str(bot.get("id") or "")
+                    if bid in bot_modes:
+                        bot["execution_mode"] = bot_modes[bid]["execution_mode"]
+            snapshot["live_execution_mode"] = live_info["live_execution_mode"]
+            snapshot["live_bots"] = live_info
+        self._recompute_hybrid_live_aggregates(snapshot)
 
     async def get_snapshot(self, env: str = "paper") -> dict[str, Any]:
         env_key = normalize_env(env)

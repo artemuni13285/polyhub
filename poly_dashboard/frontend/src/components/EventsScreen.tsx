@@ -1,7 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import { Activity, ChevronDown, ChevronUp, Code2, ExternalLink, Search } from 'lucide-react';
 import { useI18n } from '../i18n';
-import type { BotData, UnifiedEvent } from '../types';
+import type { BotData, ContourEnv, UnifiedEvent } from '../types';
+import { getLiveScope, isMicroLiveBot } from '../utils/liveScope';
 import {
   actionBadgeClass,
   fmtPrice,
@@ -15,6 +16,7 @@ import { humanActionLabel, humanizeEventNote } from '../utils/humanLabels';
 interface EventsScreenProps {
   events: UnifiedEvent[];
   bots: BotData[];
+  activeEnv?: ContourEnv;
   onSelectBot: (botId: string) => void;
 }
 
@@ -23,32 +25,55 @@ type ActionTab = 'all_deals' | 'BUY' | 'RESOLVE' | 'TAKE_PROFIT' | 'SELL' | 'SKI
 export const EventsScreen: React.FC<EventsScreenProps> = ({
   events,
   bots,
+  activeEnv = 'paper',
   onSelectBot,
 }) => {
   const { t, botName } = useI18n();
   const [selectedBot, setSelectedBot] = useState<string>('all');
   const [selectedAction, setSelectedAction] = useState<ActionTab>('all_deals');
+  const [includeDryRun, setIncludeDryRun] = useState<boolean>(false);
   const [query, setQuery] = useState<string>('');
   const [expandedTechIds, setExpandedTechIds] = useState<Record<string, boolean>>({});
+
+  const liveScope = useMemo(() => getLiveScope(activeEnv, bots), [activeEnv, bots]);
+  const { hasMixedLive, scopedBotIds, dryBotIds } = liveScope;
 
   const toggleTechDetails = (id: string) => {
     setExpandedTechIds((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
+  const scopeMatchesEvent = (botId: string): boolean => {
+    if (selectedBot !== 'all') return botId === selectedBot;
+    if (hasMixedLive && !includeDryRun) return scopedBotIds.has(botId);
+    return true;
+  };
+
+  const dryRunDealsCount = useMemo(
+    () =>
+      hasMixedLive
+        ? events.filter(
+            (ev) =>
+              dryBotIds.has(ev.bot_id) &&
+              !ev.action.toUpperCase().startsWith('SKIP_')
+          ).length
+        : 0,
+    [hasMixedLive, events, dryBotIds]
+  );
+
   const skipsCount = useMemo(
     () =>
       events.filter(
         (ev) =>
-          (selectedBot === 'all' || ev.bot_id === selectedBot) &&
+          scopeMatchesEvent(ev.bot_id) &&
           ev.action.toUpperCase().startsWith('SKIP_')
       ).length,
-    [events, selectedBot]
+    [events, selectedBot, hasMixedLive, includeDryRun, scopedBotIds]
   );
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return events.filter((ev) => {
-      if (selectedBot !== 'all' && ev.bot_id !== selectedBot) return false;
+      if (!scopeMatchesEvent(ev.bot_id)) return false;
       const act = (ev.action || '').toUpperCase();
       const isSkip = act.startsWith('SKIP_');
 
@@ -71,7 +96,7 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
         botName(ev.bot_id, ev.bot_name).toLowerCase().includes(q)
       );
     });
-  }, [events, selectedBot, selectedAction, query, botName, t]);
+  }, [events, selectedBot, selectedAction, query, botName, t, hasMixedLive, includeDryRun, scopedBotIds]);
 
   const dealFilters: Array<{ key: ActionTab; label: string }> = [
     { key: 'all_deals', label: t.dealsScreen.allDeals },
@@ -126,23 +151,46 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
                   : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
-              {t.dealsScreen.allStrategies}
+              {hasMixedLive && !includeDryRun ? t.overview.realOnlyLabel : t.dealsScreen.allStrategies}
             </button>
-            {bots.map((b) => (
+            {bots.map((b) => {
+              const isDry = hasMixedLive && !isMicroLiveBot(b);
+              return (
+                <button
+                  key={b.id}
+                  type="button"
+                  onClick={() => setSelectedBot(b.id)}
+                  className={`px-2.5 py-1 rounded-lg font-medium inline-flex items-center gap-1.5 focus:outline-none ${
+                    selectedBot === b.id
+                      ? 'bg-white dark:bg-white/15 text-slate-900 dark:text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <span className="h-2 w-2 rounded-full" style={{ backgroundColor: b.accent_color }} />
+                  <span>{botName(b.module_type, b.name)}</span>
+                  {isDry && (
+                    <span className="px-1 py-0.2 rounded text-[9px] font-bold uppercase bg-amber-500/20 text-amber-700 dark:text-amber-300">
+                      DRY
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+            {hasMixedLive && selectedBot === 'all' && (
               <button
-                key={b.id}
                 type="button"
-                onClick={() => setSelectedBot(b.id)}
-                className={`px-2.5 py-1 rounded-lg font-medium inline-flex items-center gap-1.5 focus:outline-none ${
-                  selectedBot === b.id
-                    ? 'bg-white dark:bg-white/15 text-slate-900 dark:text-white shadow-sm'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                data-testid="events-dryrun-toggle"
+                onClick={() => setIncludeDryRun((v) => !v)}
+                className={`ml-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors focus:outline-none ${
+                  includeDryRun
+                    ? 'bg-amber-500/20 text-amber-800 dark:text-amber-200 border-amber-400/40'
+                    : 'text-slate-500 dark:text-slate-400 border-transparent hover:text-amber-600 dark:hover:text-amber-300'
                 }`}
               >
-                <span className="h-2 w-2 rounded-full" style={{ backgroundColor: b.accent_color }} />
-                {botName(b.module_type, b.name)}
+                {t.overview.includeDryRunChip}
+                {dryRunDealsCount > 0 ? ` (${dryRunDealsCount})` : ''}
               </button>
-            ))}
+            )}
           </div>
 
           {/* Single clean human-readable operation filter row */}

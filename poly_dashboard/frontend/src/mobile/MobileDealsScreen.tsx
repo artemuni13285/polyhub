@@ -1,7 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import { AlertTriangle, Clock, Search, X } from 'lucide-react';
 import { useI18n } from '../i18n';
-import type { DashboardSnapshot, PositionItem } from '../types';
+import type { ContourEnv, DashboardSnapshot, PositionItem } from '../types';
+import { getLiveScope, isMicroLiveBot } from '../utils/liveScope';
 import { resolveClosedPositions, type ClosedOutcomeKind } from '../utils/closedPositions';
 import {
   fmtCompactSignedUsd,
@@ -29,6 +30,7 @@ export type MobileDealsFilter = 'open' | 'closed' | 'upcoming';
 
 interface MobileDealsScreenProps {
   snapshot: DashboardSnapshot;
+  activeEnv?: ContourEnv;
   countdownNowMs: number;
   initialFilter?: MobileDealsFilter;
   onSelectBot: (botId: string) => void;
@@ -61,6 +63,7 @@ function closedBadge(kind: ClosedOutcomeKind, t: ReturnType<typeof useI18n>['t']
 
 export const MobileDealsScreen: React.FC<MobileDealsScreenProps> = ({
   snapshot,
+  activeEnv = 'paper',
   countdownNowMs,
   initialFilter = 'open',
   onSelectBot,
@@ -70,8 +73,12 @@ export const MobileDealsScreen: React.FC<MobileDealsScreenProps> = ({
 
   const [filter, setFilter] = useState<MobileDealsFilter>(initialFilter);
   const [selectedBotId, setSelectedBotId] = useState<string>('all');
+  const [includeDryRun, setIncludeDryRun] = useState<boolean>(false);
   const [upcomingSub, setUpcomingSub] = useState<FeedFilter>('all');
   const [query, setQuery] = useState<string>('');
+
+  const liveScope = useMemo(() => getLiveScope(activeEnv, snapshot.bots || []), [activeEnv, snapshot.bots]);
+  const { hasMixedLive, scopedBotIds, dryBotIds } = liveScope;
 
   // Keep synced when navigated from "Все расчёты →"
   React.useEffect(() => {
@@ -85,12 +92,24 @@ export const MobileDealsScreen: React.FC<MobileDealsScreenProps> = ({
     }
   }, [snapshot.bots, selectedBotId]);
 
-  const allOpen = useMemo(() => {
+  const rawAllOpen = useMemo(() => {
     const raw = snapshot.open_positions || [];
     return [...raw].sort((a, b) => comparePositionsBySettlement(a, b, countdownNowMs, 'asc'));
   }, [snapshot.open_positions, countdownNowMs]);
 
-  const allClosed = useMemo<AggregatedClosedRow[]>(() => {
+  const dryOpenCount = useMemo(
+    () => (hasMixedLive ? rawAllOpen.filter((p) => dryBotIds.has(p.bot_id)).length : 0),
+    [hasMixedLive, rawAllOpen, dryBotIds]
+  );
+
+  const allOpen = useMemo(() => {
+    if (hasMixedLive && !includeDryRun && selectedBotId === 'all') {
+      return rawAllOpen.filter((p) => scopedBotIds.has(p.bot_id));
+    }
+    return rawAllOpen;
+  }, [hasMixedLive, includeDryRun, selectedBotId, rawAllOpen, scopedBotIds]);
+
+  const rawAllClosed = useMemo<AggregatedClosedRow[]>(() => {
     const out: AggregatedClosedRow[] = [];
     for (const bot of snapshot.bots || []) {
       const resolved = resolveClosedPositions(bot.closed_positions || [], bot.details?.trades_log);
@@ -113,6 +132,13 @@ export const MobileDealsScreen: React.FC<MobileDealsScreenProps> = ({
     out.sort((a, b) => b.closedMs - a.closedMs);
     return out;
   }, [snapshot.bots, botName]);
+
+  const allClosed = useMemo(() => {
+    if (hasMixedLive && !includeDryRun && selectedBotId === 'all') {
+      return rawAllClosed.filter((r) => scopedBotIds.has(r.botId));
+    }
+    return rawAllClosed;
+  }, [hasMixedLive, includeDryRun, selectedBotId, rawAllClosed, scopedBotIds]);
 
   const needle = query.trim().toLowerCase();
 
@@ -294,26 +320,47 @@ export const MobileDealsScreen: React.FC<MobileDealsScreenProps> = ({
             selectedBotId === 'all' ? 'bg-blue-600 text-white' : 'm-card-sm m-text-sec'
           }`}
         >
-          {ms.deals.allStrategies}
+          {hasMixedLive && !includeDryRun ? t.overview.realOnlyLabel : ms.deals.allStrategies}
         </button>
-        {snapshot.bots.map((bot) => (
+        {snapshot.bots.map((bot) => {
+          const isDry = hasMixedLive && !isMicroLiveBot(bot);
+          return (
+            <button
+              key={bot.id}
+              type="button"
+              onClick={() => setSelectedBotId(bot.id)}
+              className={`px-3 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
+                selectedBotId === bot.id ? 'bg-blue-600 text-white' : 'm-card-sm m-text-sec'
+              }`}
+            >
+              <span
+                className="h-2 w-2 rounded-full shrink-0"
+                style={{
+                  backgroundColor: selectedBotId === bot.id ? '#ffffff' : bot.accent_color,
+                }}
+              />
+              <span>{botName(bot.module_type, bot.name)}</span>
+              {isDry && (
+                <span className="px-1 rounded text-[9px] font-bold uppercase bg-amber-500/20 text-amber-600 dark:text-amber-300">
+                  DRY
+                </span>
+              )}
+            </button>
+          );
+        })}
+        {hasMixedLive && selectedBotId === 'all' && (
           <button
-            key={bot.id}
             type="button"
-            onClick={() => setSelectedBotId(bot.id)}
-            className={`px-3 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
-              selectedBotId === bot.id ? 'bg-blue-600 text-white' : 'm-card-sm m-text-sec'
+            data-testid="mobile-deals-dryrun-toggle"
+            onClick={() => setIncludeDryRun((v) => !v)}
+            className={`px-2.5 py-1.5 rounded-full text-[11px] font-bold whitespace-nowrap shrink-0 ${
+              includeDryRun ? 'm-pill-amber' : 'm-tile m-text-muted'
             }`}
           >
-            <span
-              className="h-2 w-2 rounded-full shrink-0"
-              style={{
-                backgroundColor: selectedBotId === bot.id ? '#ffffff' : bot.accent_color,
-              }}
-            />
-            <span>{botName(bot.module_type, bot.name)}</span>
+            {ms.portfolio.includeDryRun}
+            {dryOpenCount > 0 ? ` (${dryOpenCount})` : ''}
           </button>
-        ))}
+        )}
       </div>
 
       {/* Upcoming sub-filter when on Ближайшие */}

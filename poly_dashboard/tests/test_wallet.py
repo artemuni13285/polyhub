@@ -723,3 +723,157 @@ def test_read_live_bot_modes_and_telemetry_snapshot_enrichment(tmp_path: Path) -
         "live_poly_copy": "MICRO_LIVE",
         "live_poly_weather": "LIVE_DRY_RUN",
     }
+
+
+def test_hybrid_live_summary_and_analytics_exclude_dry_run_bots(tmp_path: Path) -> None:
+    live_env = tmp_path / ".env"
+    live_env.write_text(
+        "\n".join(
+            [
+                "COPY_EXECUTION_MODE=MICRO_LIVE",
+                "COPY_LIVE_DRY_RUN=false",
+                "WEATHER_EXECUTION_MODE=LIVE_DRY_RUN",
+                "WEATHER_LIVE_DRY_RUN=true",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    reg_path = tmp_path / "bots_registry.json"
+    reg_path.write_text(
+        json.dumps(
+            {
+                "ssh_host": "equicore-server",
+                "collector_remote_path": "~/sim_bots/hub_collector.py",
+                "refresh_interval_seconds": 30,
+                "bots": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    reg = BotRegistry(reg_path)
+
+    collector_payload = {
+        "schema_version": "1.0",
+        "env": "live",
+        "live_execution_mode": "LIVE_DRY_RUN",
+        "collected_at": "2026-12-15T12:00:00Z",
+        "errors": [],
+        "summary": {
+            "initial_balance_usd": 596.06,
+            "realized_equity_usd": 596.06,
+            "mtm_equity_usd": 585.48,
+            "cash_usd": 550.0,
+            "open_cost_usd": 46.06,
+            "open_mtm_value_usd": 35.48,
+            "utilization_pct": 7.7,
+            "open_positions_count": 5,
+            "realized_pnl_usd": 0.0,
+            "realized_pnl_pct": 0.0,
+            "unrealized_pnl_usd": -10.58,
+            "unrealized_pnl_pct": -22.97,
+            "win_potential": {"payout_usd": 500.0, "net_profit_usd": 453.94, "roi_pct": 985.5},
+            "active_bots": 2,
+            "total_bots": 2,
+            "allocation": [],
+            "vertex_ai": None,
+        },
+        "analytics": {"pnl_series": [], "daily_activity": []},
+        "bots": [
+            {
+                "id": "live_poly_copy",
+                "name": "Copy Trader",
+                "accent_color": "#3b82f6",
+                "execution_mode": "LIVE_DRY_RUN",
+                "state": {"is_active": True},
+                "metrics": {
+                    "initial_balance_usd": 396.06,
+                    "realized_equity_usd": 396.06,
+                    "mtm_equity_usd": 388.11,
+                    "cash_usd": 372.30,
+                    "open_cost_usd": 23.76,
+                    "open_mtm_value_usd": 15.81,
+                    "realized_pnl_usd": 0.0,
+                    "unrealized_pnl_usd": -7.95,
+                    "open_positions_count": 2,
+                    "win_potential": {"payout_usd": 432.35, "net_profit_usd": 408.59, "roi_pct": 1719.7},
+                },
+                "daily_stats": [
+                    {"date": "2026-12-15", "buys": 2, "closes": 0, "wins": 0, "losses": 0, "skips": 10, "realized_pnl_usd": 0.0, "buy_volume_usd": 23.76, "payout_usd": 0.0}
+                ],
+                "open_positions": [],
+            },
+            {
+                "id": "live_poly_weather",
+                "name": "Weather v2",
+                "accent_color": "#10b981",
+                "execution_mode": "LIVE_DRY_RUN",
+                "state": {"is_active": True},
+                "metrics": {
+                    "initial_balance_usd": 200.0,
+                    "realized_equity_usd": 200.0,
+                    "mtm_equity_usd": 197.37,
+                    "cash_usd": 177.70,
+                    "open_cost_usd": 22.30,
+                    "open_mtm_value_usd": 19.67,
+                    "realized_pnl_usd": 0.0,
+                    "unrealized_pnl_usd": -2.63,
+                    "open_positions_count": 3,
+                    "win_potential": {"payout_usd": 67.65, "net_profit_usd": 45.35, "roi_pct": 203.4},
+                },
+                "daily_stats": [
+                    {"date": "2026-12-15", "buys": 3, "closes": 0, "wins": 0, "losses": 0, "skips": 5, "realized_pnl_usd": 0.0, "buy_volume_usd": 22.30, "payout_usd": 0.0}
+                ],
+                "open_positions": [],
+            },
+        ],
+        "open_positions": [],
+        "events": [],
+        "system": {},
+    }
+
+    mgr = TelemetryManager(
+        reg,
+        ssh_runner=lambda *a, **kw: (0, json.dumps(collector_payload), "", 5),
+        live_env_path=live_env,
+    )
+    snap = asyncio.run(mgr.get_snapshot(env="live"))
+    s = snap["summary"]
+    # Strictly MICRO_LIVE capital ($388.11, deposit $396.06) — Weather's $200 DRY-RUN excluded!
+    assert s["scope"] == "micro_live_only"
+    assert s["micro_live_bots_count"] == 1
+    assert s["excluded_dry_run_count"] == 1
+    assert s["initial_balance_usd"] == 396.06
+    assert s["mtm_equity_usd"] == 388.11
+    assert s["cash_usd"] == 372.30
+    assert s["open_cost_usd"] == 23.76
+    assert s["unrealized_pnl_usd"] == -7.95
+    assert s["open_positions_count"] == 2
+    assert s["win_potential"]["payout_usd"] == 432.35
+    assert [seg["id"] for seg in s["allocation"]] == ["live_poly_copy"]
+    # Both bots remain visible in bots[] grid
+    assert len(snap["bots"]) == 2
+    # Analytics strictly reflect live_poly_copy (2 buys, $23.76 vol, -$7.95 MTM)
+    assert snap["analytics"]["pnl_series"][-1]["portfolio_mtm_usd"] == 388.11
+    assert snap["analytics"]["daily_activity"][-1]["buys"] == 2
+
+    # When Weather later transitions to MICRO_LIVE, BOTH bots automatically enter summary with zero code edits!
+    live_env.write_text(
+        "\n".join(
+            [
+                "COPY_EXECUTION_MODE=MICRO_LIVE",
+                "COPY_LIVE_DRY_RUN=false",
+                "WEATHER_EXECUTION_MODE=MICRO_LIVE",
+                "WEATHER_LIVE_DRY_RUN=false",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    mgr2 = TelemetryManager(
+        reg,
+        ssh_runner=lambda *a, **kw: (0, json.dumps(collector_payload), "", 5),
+        live_env_path=live_env,
+    )
+    snap2 = asyncio.run(mgr2.get_snapshot(env="live"))
+    assert snap2["summary"]["initial_balance_usd"] == 596.06
+    assert snap2["summary"]["excluded_dry_run_count"] == 0
+    assert snap2["summary"]["micro_live_bots_count"] == 2

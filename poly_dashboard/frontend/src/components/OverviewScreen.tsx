@@ -31,6 +31,11 @@ import {
   fmtBotNextSettlement,
   getLivePhase,
 } from '../utils/settlement';
+import {
+  buildScopedChartSnapshot,
+  getLiveScope,
+  isMicroLiveBot,
+} from '../utils/liveScope';
 import { BotIcon } from './BotIcon';
 import { GlassTooltip } from './GlassTooltip';
 import { OpenPositionsTable } from './OpenPositionsTable';
@@ -63,73 +68,170 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
 }) => {
   const { t, locale, timezone, formatDeals, botName, botTag } = useI18n();
   const [chartPeriod, setChartPeriod] = useState<ChartPeriod>('24h');
+  const [includeDryRunDeals, setIncludeDryRunDeals] = useState<boolean>(false);
   const { summary, bots, open_positions } = snapshot;
-  const winPot = summary.win_potential;
 
-  // Strictly separated financial metrics (Fact vs Floating vs Max Potential)
-  const closedDealsCount = useMemo(
-    () => bots.reduce((sum, b) => sum + (b.closed_positions?.length || 0), 0),
-    [bots]
+  const liveScope = useMemo(() => getLiveScope(activeEnv, bots), [activeEnv, bots]);
+  const { isLive: isLiveContour, hasMixedLive, scopedBots, scopedBotIds } = liveScope;
+
+  const realOpenPositions = useMemo(
+    () =>
+      hasMixedLive
+        ? open_positions.filter((p) => scopedBotIds.has(p.bot_id))
+        : open_positions,
+    [hasMixedLive, open_positions, scopedBotIds]
   );
-  const realizedCapitalUsd = Number((summary.initial_balance_usd + summary.realized_pnl_usd).toFixed(2));
+  const dryOpenPositionsCount = hasMixedLive
+    ? Math.max(0, open_positions.length - realOpenPositions.length)
+    : 0;
+  const visibleOpenPositions =
+    hasMixedLive && !includeDryRunDeals ? realOpenPositions : open_positions;
+
+  // Strictly separated financial metrics (Fact vs Floating vs Max Potential) — scoped to MICRO_LIVE when hybrid
+  const scopedInitialBalanceUsd = useMemo(() => {
+    if (hasMixedLive) {
+      return Number(
+        scopedBots.reduce((sum, b) => sum + (b.metrics?.initial_balance_usd ?? 0), 0).toFixed(2)
+      );
+    }
+    return summary.initial_balance_usd;
+  }, [hasMixedLive, scopedBots, summary.initial_balance_usd]);
+
+  const scopedCashUsd = useMemo(() => {
+    if (hasMixedLive) {
+      return Number(scopedBots.reduce((sum, b) => sum + (b.metrics?.cash_usd ?? 0), 0).toFixed(2));
+    }
+    return summary.cash_usd;
+  }, [hasMixedLive, scopedBots, summary.cash_usd]);
+
+  const scopedOpenCostUsd = useMemo(() => {
+    if (hasMixedLive) {
+      return Number(
+        scopedBots.reduce((sum, b) => sum + (b.metrics?.open_cost_usd ?? 0), 0).toFixed(2)
+      );
+    }
+    return summary.open_cost_usd;
+  }, [hasMixedLive, scopedBots, summary.open_cost_usd]);
+
+  const scopedRealizedPnlUsd = useMemo(() => {
+    if (hasMixedLive) {
+      return Number(
+        scopedBots.reduce((sum, b) => sum + (b.metrics?.realized_pnl_usd ?? 0), 0).toFixed(2)
+      );
+    }
+    return summary.realized_pnl_usd;
+  }, [hasMixedLive, scopedBots, summary.realized_pnl_usd]);
+
+  const scopedRealizedEquityUsd = Number((scopedCashUsd + scopedOpenCostUsd).toFixed(2));
+
+  const scopedAllocation = useMemo(() => {
+    if (!hasMixedLive) return summary.allocation;
+    return scopedBots.map((b) => {
+      const deployed = Number((b.metrics?.open_cost_usd ?? 0).toFixed(2));
+      return {
+        id: b.id,
+        label: b.name,
+        color: b.accent_color,
+        amount_usd: deployed,
+        cash_usd: Number((b.metrics?.cash_usd ?? 0).toFixed(2)),
+        equity_usd: Number((b.metrics?.realized_equity_usd ?? 0).toFixed(2)),
+        pct_of_portfolio:
+          scopedRealizedEquityUsd > 0
+            ? Number(((deployed / scopedRealizedEquityUsd) * 100).toFixed(1))
+            : 0,
+      };
+    });
+  }, [hasMixedLive, scopedBots, scopedRealizedEquityUsd, summary.allocation]);
+
+  const winPot = useMemo(() => {
+    if (!hasMixedLive) return summary.win_potential;
+    const payout = Number(
+      scopedBots
+        .reduce((sum, b) => sum + (b.metrics?.win_potential?.payout_usd ?? 0), 0)
+        .toFixed(2)
+    );
+    const net = Number((payout - scopedOpenCostUsd).toFixed(2));
+    const roi = scopedOpenCostUsd > 0 ? Number(((net / scopedOpenCostUsd) * 100).toFixed(1)) : 0;
+    return { payout_usd: payout, net_profit_usd: net, roi_pct: roi };
+  }, [hasMixedLive, scopedBots, scopedOpenCostUsd, summary.win_potential]);
+
+  const scopedOpenPositionsCount = hasMixedLive
+    ? realOpenPositions.length
+    : summary.open_positions_count;
+
+  const closedDealsCount = useMemo(
+    () => scopedBots.reduce((sum, b) => sum + (b.closed_positions?.length || 0), 0),
+    [scopedBots]
+  );
+  const realizedCapitalUsd = Number((scopedInitialBalanceUsd + scopedRealizedPnlUsd).toFixed(2));
   const realizedPctOfDeposit =
-    summary.initial_balance_usd > 0
-      ? (summary.realized_pnl_usd / summary.initial_balance_usd) * 100
+    scopedInitialBalanceUsd > 0
+      ? (scopedRealizedPnlUsd / scopedInitialBalanceUsd) * 100
       : 0;
-  // Exact-cent reconciliation: Current Capital (MTM) matches the sum of the 4 strategy cards below
+  // Exact-cent reconciliation: Current Capital (MTM) matches the sum of scoped strategy cards
   const strategiesMtmSumUsd = useMemo(
     () =>
-      bots.length > 0
-        ? Number(bots.reduce((sum, b) => sum + (b.metrics?.mtm_equity_usd ?? 0), 0).toFixed(2))
+      scopedBots.length > 0
+        ? Number(scopedBots.reduce((sum, b) => sum + (b.metrics?.mtm_equity_usd ?? 0), 0).toFixed(2))
         : null,
-    [bots]
+    [scopedBots]
   );
   const rawFloatingPnlUsd = useMemo(
     () =>
-      open_positions.length > 0
-        ? computeSettlementFeedSummary(open_positions, 'all', countdownNowMs).mtmPnlUsd
-        : Number((summary.unrealized_pnl_usd ?? 0).toFixed(2)),
-    [open_positions, countdownNowMs, summary.unrealized_pnl_usd]
+      realOpenPositions.length > 0
+        ? computeSettlementFeedSummary(realOpenPositions, 'all', countdownNowMs).mtmPnlUsd
+        : Number(
+            (
+              hasMixedLive
+                ? scopedBots.reduce((sum, b) => sum + (b.metrics?.unrealized_pnl_usd ?? 0), 0)
+                : summary.unrealized_pnl_usd ?? 0
+            ).toFixed(2)
+          ),
+    [realOpenPositions, countdownNowMs, hasMixedLive, scopedBots, summary.unrealized_pnl_usd]
   );
   const currentMtmEquityUsd =
     strategiesMtmSumUsd !== null
       ? strategiesMtmSumUsd
       : Number((realizedCapitalUsd + rawFloatingPnlUsd).toFixed(2));
   const floatingPnlUsd = Number((currentMtmEquityUsd - realizedCapitalUsd).toFixed(2));
-  const openMtmValueUsd = Number(Math.max(0, currentMtmEquityUsd - summary.cash_usd).toFixed(2));
+  const openMtmValueUsd = Number(Math.max(0, currentMtmEquityUsd - scopedCashUsd).toFixed(2));
   const floatingPctOfOpen =
-    summary.open_cost_usd > 0
-      ? (floatingPnlUsd / summary.open_cost_usd) * 100
+    scopedOpenCostUsd > 0
+      ? (floatingPnlUsd / scopedOpenCostUsd) * 100
       : 0;
-  const totalProfitUsd = Number((currentMtmEquityUsd - summary.initial_balance_usd).toFixed(2));
+  const totalProfitUsd = Number((currentMtmEquityUsd - scopedInitialBalanceUsd).toFixed(2));
   const totalProfitPct =
-    summary.initial_balance_usd > 0
-      ? (totalProfitUsd / summary.initial_balance_usd) * 100
+    scopedInitialBalanceUsd > 0
+      ? (totalProfitUsd / scopedInitialBalanceUsd) * 100
       : 0;
+
+  const scopedChartSnapshot = useMemo(
+    () => buildScopedChartSnapshot(snapshot, activeEnv),
+    [snapshot, activeEnv]
+  );
 
   const profitWindow = useMemo(
     () =>
       buildPortfolioProfitWindow(
-        snapshot,
+        scopedChartSnapshot,
         { start: t.overview.chartStart, now: t.overview.chartNow },
         locale,
         timezone,
         chartPeriod
       ),
-    [snapshot, t.overview.chartStart, t.overview.chartNow, locale, timezone, chartPeriod]
+    [scopedChartSnapshot, t.overview.chartStart, t.overview.chartNow, locale, timezone, chartPeriod]
   );
 
   const periodActivity = useMemo(
-    () => buildPeriodActivitySeries(snapshot, locale, timezone, chartPeriod),
-    [snapshot, locale, timezone, chartPeriod]
+    () => buildPeriodActivitySeries(scopedChartSnapshot, locale, timezone, chartPeriod),
+    [scopedChartSnapshot, locale, timezone, chartPeriod]
   );
 
   const freeCashPct =
-    summary.realized_equity_usd > 0
-      ? Math.max(0, (summary.cash_usd / summary.realized_equity_usd) * 100)
+    scopedRealizedEquityUsd > 0
+      ? Math.max(0, (scopedCashUsd / scopedRealizedEquityUsd) * 100)
       : 100;
 
-  const isLiveContour = activeEnv === 'live';
   const liveModeTag =
     snapshot.live_execution_mode === 'MICRO_LIVE' ? 'LIVE · MICRO-LIVE' : 'LIVE · DRY-RUN';
   const geo = snapshot.system?.geoblock;
@@ -217,13 +319,21 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
             {/* KPI 1: Current Capital (Mark-to-Market Equity — exact match to sum of 4 strategy cards) */}
             <div className="glass-card glass-card-hover p-6 flex flex-col justify-between">
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300/85">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300/85 flex-wrap min-w-0">
                   <span>{t.overview.actualCapital}</span>
+                  {hasMixedLive && (
+                    <span
+                      data-testid="kpi-micro-live-scope-badge"
+                      className="px-1.5 py-0.5 rounded-md text-[9.5px] font-bold tracking-wide bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25 shrink-0"
+                    >
+                      {t.overview.onlyMicroLiveBadge}
+                    </span>
+                  )}
                   <GlassTooltip
                     text={`${t.overview.actualCapitalTip} ${t.overview.deposit}: ${fmtUsd(
-                      summary.initial_balance_usd,
+                      scopedInitialBalanceUsd,
                       0
-                    )}.`}
+                    )}.${hasMixedLive ? ` ${t.overview.exclDryRunBadge}.` : ''}`}
                   />
                 </div>
                 <div className="h-9 w-9 rounded-xl bg-blue-500/15 border border-blue-500/25 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
@@ -250,21 +360,21 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                 <div className="mt-2 text-xs text-slate-500 dark:text-slate-300/80 leading-relaxed">
                   {t.overview.freeLabel}{' '}
                   <strong className="text-slate-800 dark:text-slate-100 font-semibold">
-                    {fmtUsd(summary.cash_usd, 0)}
+                    {fmtUsd(scopedCashUsd, 0)}
                   </strong>{' '}
                   · {t.overview.inDeals}{' '}
                   <strong className="text-slate-800 dark:text-slate-100 font-semibold">
                     {fmtUsd(openMtmValueUsd, 0)}
                   </strong>{' '}
                   <span className="text-slate-400 dark:text-slate-400">
-                    ({t.overview.entryShort} {fmtUsd(summary.open_cost_usd, 0)})
+                    ({t.overview.entryShort} {fmtUsd(scopedOpenCostUsd, 0)})
                   </span>
                 </div>
               </div>
 
               <div className="mt-3.5 space-y-2">
                 <div className="h-1.5 w-full rounded-full bg-slate-200/80 dark:bg-white/10 overflow-hidden flex gap-0.5 p-[1px]">
-                  {summary.allocation.map((seg) =>
+                  {scopedAllocation.map((seg) =>
                     seg.pct_of_portfolio > 0 ? (
                       <div
                         key={seg.id}
@@ -279,23 +389,30 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                   )}
                   {freeCashPct > 0 && (
                     <div
-                      title={`${t.overview.freeLabel}: ${fmtUsd(summary.cash_usd, 0)}`}
+                      title={`${t.overview.freeLabel}: ${fmtUsd(scopedCashUsd, 0)}`}
                       className="h-full rounded-full bg-slate-400/35 dark:bg-white/20"
                       style={{ width: `${freeCashPct}%` }}
                     />
                   )}
                 </div>
 
-                <div className="flex items-center gap-3 text-[11px] text-slate-500 dark:text-slate-300/80 tabular-nums truncate">
-                  {summary.allocation.map((seg) => (
-                    <span key={seg.id} className="inline-flex items-center gap-1 shrink-0">
-                      <span
-                        className="h-1.5 w-1.5 rounded-full"
-                        style={{ backgroundColor: seg.color }}
-                      />
-                      <span>{botName(seg.id, seg.label).split(' ')[0]}</span>
+                <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-300/80 tabular-nums">
+                  <div className="flex items-center gap-3 truncate">
+                    {scopedAllocation.map((seg) => (
+                      <span key={seg.id} className="inline-flex items-center gap-1 shrink-0">
+                        <span
+                          className="h-1.5 w-1.5 rounded-full"
+                          style={{ backgroundColor: seg.color }}
+                        />
+                        <span>{botName(seg.id, seg.label).split(' ')[0]}</span>
+                      </span>
+                    ))}
+                  </div>
+                  {hasMixedLive && (
+                    <span className="text-[10px] text-slate-400 dark:text-slate-400 shrink-0">
+                      {t.overview.exclDryRunBadge}
                     </span>
-                  ))}
+                  )}
                 </div>
               </div>
             </div>
@@ -318,14 +435,14 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
               <div className="mt-4 flex items-baseline gap-2.5 flex-wrap tabular-nums">
                 <span
                   className={`text-[28px] font-bold tracking-tight leading-none ${pnlColorClass(
-                    summary.realized_pnl_usd
+                    scopedRealizedPnlUsd
                   )}`}
                 >
-                  {fmtSignedUsd(summary.realized_pnl_usd)}
+                  {fmtSignedUsd(scopedRealizedPnlUsd)}
                 </span>
                 <span
                   className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${pnlBadgeClass(
-                    summary.realized_pnl_usd
+                    scopedRealizedPnlUsd
                   )}`}
                 >
                   {fmtSignedPct(realizedPctOfDeposit)}
@@ -419,7 +536,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                   {fmtSignedUsd(winPot.net_profit_usd, 0)}
                 </span>
                 <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-violet-500/15 text-violet-700 dark:text-violet-300 border border-violet-500/25">
-                  {formatDeals(summary.open_positions_count)}
+                  {formatDeals(scopedOpenPositionsCount)}
                 </span>
               </div>
 
@@ -432,10 +549,19 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
           {/* INLINE SETTLEMENTS FEED ON NARROW SCREENS (< xl) */}
           <div className="xl:hidden">
             <UpcomingSettlementsFeed
-              positions={open_positions}
+              positions={visibleOpenPositions}
               nowMs={countdownNowMs}
               onSelectBot={onSelectBot}
               variant="inline"
+              dryRunToggle={
+                hasMixedLive && dryOpenPositionsCount > 0
+                  ? {
+                      included: includeDryRunDeals,
+                      dryCount: dryOpenPositionsCount,
+                      onToggle: () => setIncludeDryRunDeals((v) => !v),
+                    }
+                  : undefined
+              }
             />
           </div>
 
@@ -468,16 +594,23 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                   ? getLivePhase(bot.next_settlement, countdownNowMs)
                   : null;
 
+                const isExcludedDryRun = hasMixedLive && !isMicroLiveBot(bot);
+
                 return (
                   <div
                     key={bot.id}
+                    data-testid={`strategy-card-${bot.id}`}
                     onClick={() => onSelectBot(bot.id)}
                     role="button"
                     tabIndex={0}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') onSelectBot(bot.id);
                     }}
-                    className="glass-card glass-card-hover p-5 cursor-pointer flex flex-col justify-between group text-left min-w-0 focus:outline-none"
+                    className={`glass-card glass-card-hover p-5 cursor-pointer flex flex-col justify-between group text-left min-w-0 focus:outline-none ${
+                      isExcludedDryRun
+                        ? 'opacity-80 hover:opacity-100 border-amber-400/30 dark:border-amber-400/20'
+                        : ''
+                    }`}
                   >
                     <div>
                       {/* Row 1: Glowing Icon + Status Toggle Pill */}
@@ -529,6 +662,14 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                             </span>
                           )}
                         </div>
+                        {isExcludedDryRun && (
+                          <div
+                            data-testid={`strategy-not-in-capital-${bot.id}`}
+                            className="mt-1 text-[10.5px] font-medium text-amber-700/90 dark:text-amber-300/85"
+                          >
+                            {t.overview.notInCapitalCaption}
+                          </div>
+                        )}
                       </div>
 
                       {/* Row 3: Balance + Return % + Fact vs In-Play 1-line breakdown */}
@@ -631,10 +772,19 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
         <div className="hidden xl:block w-[340px] 2xl:w-[366px] shrink-0">
           <div className="sticky top-[80px]">
             <UpcomingSettlementsFeed
-              positions={open_positions}
+              positions={visibleOpenPositions}
               nowMs={countdownNowMs}
               onSelectBot={onSelectBot}
               variant="sticky"
+              dryRunToggle={
+                hasMixedLive && dryOpenPositionsCount > 0
+                  ? {
+                      included: includeDryRunDeals,
+                      dryCount: dryOpenPositionsCount,
+                      onToggle: () => setIncludeDryRunDeals((v) => !v),
+                    }
+                  : undefined
+              }
             />
           </div>
         </div>
@@ -642,11 +792,20 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
 
       {/* 4. FULL-WIDTH OPEN DEALS TABLE */}
       <OpenPositionsTable
-        positions={open_positions}
-        bots={bots}
+        positions={visibleOpenPositions}
+        bots={hasMixedLive && !includeDryRunDeals ? scopedBots : bots}
         nowMs={countdownNowMs}
         showBotFilter={true}
         onSelectBot={onSelectBot}
+        dryRunToggle={
+          hasMixedLive && dryOpenPositionsCount > 0
+            ? {
+                included: includeDryRunDeals,
+                dryCount: dryOpenPositionsCount,
+                onToggle: () => setIncludeDryRunDeals((v) => !v),
+              }
+            : undefined
+        }
       />
     </div>
   );

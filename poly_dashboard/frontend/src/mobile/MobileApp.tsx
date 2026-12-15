@@ -444,6 +444,7 @@ export const MobileApp: React.FC<MobileAppProps> = ({ onSwitchToDesktop }) => {
                 activeTab === 'deals' ? (
                   <MobileDealsScreen
                     snapshot={snapshot}
+                    activeEnv={activeEnv}
                     countdownNowMs={countdownNowMs}
                     initialFilter={dealsInitialFilter}
                     onSelectBot={handleSelectBot}

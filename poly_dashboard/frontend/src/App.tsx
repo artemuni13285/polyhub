@@ -350,6 +350,7 @@ const DesktopApp: React.FC = () => {
                     <EventsScreen
                       events={snapshot.events}
                       bots={snapshot.bots}
+                      activeEnv={activeEnv}
                       onSelectBot={(botId) => setRoute({ view: 'bot', botId })}
                     />
                   )}

@@ -171,6 +171,13 @@ export const en: TranslationDict = {
     closedDealsSeries: 'Closed deals',
     syncing: 'Syncing portfolio and strategies…',
     retry: 'Retry',
+    onlyMicroLiveBadge: 'MICRO_LIVE only',
+    exclDryRunBadge: 'Excl. DRY-RUN',
+    notInCapitalCaption: 'excluded from capital',
+    dryRunTestBalanceBanner: 'DRY-RUN · test balance',
+    dryRunTestBalanceDesc: 'No real orders are sent; this virtual balance is excluded from total MICRO_LIVE capital.',
+    includeDryRunChip: '+ DRY-RUN',
+    realOnlyLabel: 'Live only',
   },
   feed: {
     title: 'Upcoming Settlements',

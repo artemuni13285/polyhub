@@ -59,6 +59,7 @@ import {
   getSecondsToEnd,
   isSettlementDelayed,
 } from '../utils/settlement';
+import { isMicroLiveBot } from '../utils/liveScope';
 import { MobileDynamicsChart } from './MobileDynamicsChart';
 import { getMobileStrings } from './mobileI18n';
 
@@ -793,12 +794,27 @@ export const MobileStrategyDetailScreen: React.FC<MobileStrategyDetailScreenProp
                 />
                 {isActive ? t.status.active : t.status.paused}
               </span>
+              {activeEnv === 'live' && isMicroLiveBot(bot) && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold m-pill-pos">
+                  {bot.execution_mode || 'MICRO_LIVE'}
+                </span>
+              )}
             </div>
             <p className="text-xs m-text-muted mt-0.5 line-clamp-1">
               {botSubtitle(bot.module_type, bot.subtitle)}
             </p>
           </div>
         </div>
+
+        {activeEnv === 'live' && !isMicroLiveBot(bot) && (
+          <div
+            data-testid="mobile-strategy-dryrun-banner"
+            className="p-3 rounded-2xl m-pill-amber text-xs space-y-0.5"
+          >
+            <div className="font-bold">{ms.portfolio.dryRunBanner}</div>
+            <div className="text-[11px] opacity-90 leading-snug">{ms.portfolio.dryRunBannerDesc}</div>
+          </div>
+        )}
 
         <div className="tabular-nums space-y-1.5">
           <div className="text-[32px] font-extrabold tracking-tight leading-none">

@@ -517,7 +517,7 @@ class PolyCopyBot:
         )
         logger.info(
             "Инициализировано состояние бота %s [mode=%s, proxy=%s]: cash=$%.2f, peak=$%.2f, active=%s, wallets=%d, "
-            "sizing=%s, max_buys_per_mkt=%dx, dedup=%.0fs, max_open_per_whale=%d, poll=%.1fs (step=%.2fs), reaction_delay=%.1fs",
+            "sizing=%s, max_buys_per_mkt=%dx, dedup=%.0fs, max_open_per_whale=%d, price=[$%.2f,$%.2f], poll=%.1fs (step=%.2fs), reaction_delay=%.1fs",
             state.bot_id,
             self.cfg.execution_mode,
             mask_proxy_url(self.cfg.proxy_url) or "direct",
@@ -529,6 +529,8 @@ class PolyCopyBot:
             self.cfg.max_buys_per_market,
             self.cfg.market_dedup_cooldown_sec,
             self.cfg.max_open_positions_per_whale,
+            self.cfg.min_whale_price,
+            self.cfg.max_whale_price,
             self.cfg.poll_interval_sec,
             self.cfg.wallet_poll_delay_sec,
             self.cfg.reaction_delay_sec,
@@ -1135,11 +1137,17 @@ class PolyCopyBot:
         if whale_usdc < self.cfg.min_whale_trade_usd:
             return False, f"whale_size_low (${whale_usdc:.2f} < ${self.cfg.min_whale_trade_usd:.2f})"
 
-        if not (self.cfg.min_whale_price <= wallet_price <= self.cfg.max_whale_price):
+        if wallet_price < self.cfg.min_whale_price:
             return (
                 False,
-                f"price_out_of_range (${wallet_price:.4f} not in "
-                f"[${self.cfg.min_whale_price:.2f}, ${self.cfg.max_whale_price:.2f}])",
+                f"price_out_of_range (SKIP_PRICE_LOW: ${wallet_price:.4f} < min ${self.cfg.min_whale_price:.2f}, "
+                f"range [${self.cfg.min_whale_price:.2f}, ${self.cfg.max_whale_price:.2f}])",
+            )
+        if wallet_price > self.cfg.max_whale_price:
+            return (
+                False,
+                f"price_out_of_range (SKIP_PRICE_HIGH: ${wallet_price:.4f} > max ${self.cfg.max_whale_price:.2f}, "
+                f"range [${self.cfg.min_whale_price:.2f}, ${self.cfg.max_whale_price:.2f}])",
             )
 
         plan = sizing

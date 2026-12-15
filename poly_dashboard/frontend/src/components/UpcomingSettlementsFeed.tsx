@@ -24,11 +24,18 @@ import {
   type FeedFilter,
 } from '../utils/settlement';
 
+interface DryRunToggleProp {
+  included: boolean;
+  dryCount: number;
+  onToggle: () => void;
+}
+
 interface UpcomingSettlementsFeedProps {
   positions: PositionItem[];
   nowMs: number;
   onSelectBot: (botId: string) => void;
   variant?: 'sticky' | 'inline';
+  dryRunToggle?: DryRunToggleProp;
 }
 
 export const UpcomingSettlementsFeed: React.FC<UpcomingSettlementsFeedProps> = ({
@@ -36,6 +43,7 @@ export const UpcomingSettlementsFeed: React.FC<UpcomingSettlementsFeedProps> = (
   nowMs,
   onSelectBot,
   variant = 'sticky',
+  dryRunToggle,
 }) => {
   const { t, locale, timezone, tzShort, formatDeals, botName } = useI18n();
   const [filter, setFilter] = useState<FeedFilter>('all');
@@ -85,9 +93,28 @@ export const UpcomingSettlementsFeed: React.FC<UpcomingSettlementsFeedProps> = (
             </h2>
           </div>
 
-          <span className="tabular-nums text-[11px] font-semibold px-2 py-0.5 rounded-full bg-blue-500/15 text-blue-700 dark:text-sky-300 border border-blue-400/25 shrink-0">
-            {filtered.length}
-          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {dryRunToggle && (
+              <button
+                type="button"
+                data-testid="feed-dryrun-toggle"
+                onClick={dryRunToggle.onToggle}
+                className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold border transition-colors tabular-nums focus:outline-none ${
+                  dryRunToggle.included
+                    ? 'bg-amber-500/20 text-amber-800 dark:text-amber-200 border-amber-400/40'
+                    : 'bg-slate-200/70 dark:bg-white/[0.06] text-slate-600 dark:text-slate-300 border-slate-300/60 dark:border-white/10 hover:text-amber-600 dark:hover:text-amber-300'
+                }`}
+              >
+                {t.overview.includeDryRunChip} ({dryRunToggle.dryCount})
+              </button>
+            )}
+            <span
+              data-testid="feed-count-badge"
+              className="tabular-nums text-[11px] font-semibold px-2 py-0.5 rounded-full bg-blue-500/15 text-blue-700 dark:text-sky-300 border border-blue-400/25 shrink-0"
+            >
+              {filtered.length}
+            </span>
+          </div>
         </div>
 
         {/* Filter Pills */}

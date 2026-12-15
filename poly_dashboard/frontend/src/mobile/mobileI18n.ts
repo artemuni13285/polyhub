@@ -33,6 +33,11 @@ export interface MobileStrings {
     deposit: string;
     realized: string;
     floating: string;
+    onlyMicroLive: string;
+    notInCapital: string;
+    dryRunBanner: string;
+    dryRunBannerDesc: string;
+    includeDryRun: string;
   };
   strategy: {
     pause: string;
@@ -179,6 +184,11 @@ const RU_MOBILE: MobileStrings = {
     deposit: 'Депозит',
     realized: 'Зафикс.',
     floating: 'В игре',
+    onlyMicroLive: 'Только MICRO_LIVE',
+    notInCapital: 'не учитывается в капитале',
+    dryRunBanner: 'DRY-RUN · тестовый баланс',
+    dryRunBannerDesc: 'Виртуальный баланс — не входит в сводный капитал MICRO_LIVE.',
+    includeDryRun: '+ DRY-RUN',
   },
   strategy: {
     pause: 'Пауза',
@@ -337,6 +347,11 @@ const EN_MOBILE: MobileStrings = {
     deposit: 'Deposit',
     realized: 'Realized',
     floating: 'Floating',
+    onlyMicroLive: 'MICRO_LIVE only',
+    notInCapital: 'excluded from capital',
+    dryRunBanner: 'DRY-RUN · test balance',
+    dryRunBannerDesc: 'Virtual balance — excluded from total MICRO_LIVE capital.',
+    includeDryRun: '+ DRY-RUN',
   },
   strategy: {
     pause: 'Pause',

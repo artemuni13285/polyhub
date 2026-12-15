@@ -1134,8 +1134,44 @@ class TestSetupLiveWalletCli(unittest.TestCase):
         self.assertAlmostEqual(float(live_cfg["poll_interval_sec"]), 5.0)
         self.assertAlmostEqual(float(live_cfg["wallet_poll_delay_sec"]), 0.4)
         self.assertAlmostEqual(float(live_cfg["reaction_delay_sec"]), 0.0)
+        self.assertAlmostEqual(float(live_cfg["min_whale_price"]), 0.20)
+        self.assertAlmostEqual(float(live_cfg["max_whale_price"]), 0.82)
         active_wallets = [w for w in live_cfg["tracked_wallets"] if w.get("is_active")]
         self.assertEqual(len(active_wallets), 5)
+
+        # Verify low lottery prices ($0.05 / $0.19) are rejected while $0.20..$0.82 pass
+        with tempfile.TemporaryDirectory() as td_px:
+            px_cfg = BotConfig(
+                bot_id="live_poly_copy",
+                db_path=str(Path(td_px) / "px.db"),
+                execution_mode="PAPER",
+                sizing_mode="percent",
+                min_whale_trade_usd=200.0,
+                min_whale_price=0.20,
+                max_whale_price=0.82,
+            )
+            px_bot = PolyCopyBot(px_cfg)
+
+            async def _check_px():
+                await px_bot.db.connect()
+                await px_bot.db.ensure_bot_state("live_poly_copy", 396.06, "2026-12-15")
+                ok_low, reason_low = await px_bot._check_buy_filters("cond_xrp", 0.05, 500.0)
+                ok_edge, reason_edge = await px_bot._check_buy_filters("cond_xrp", 0.199, 500.0)
+                ok_min, _ = await px_bot._check_buy_filters("cond_btc", 0.20, 500.0)
+                ok_mid, _ = await px_bot._check_buy_filters("cond_btc", 0.72, 500.0)
+                ok_high, reason_high = await px_bot._check_buy_filters("cond_btc", 0.85, 500.0)
+                await px_bot.db.close()
+                return ok_low, reason_low, ok_edge, reason_edge, ok_min, ok_mid, ok_high, reason_high
+
+            ok_low, reason_low, ok_edge, reason_edge, ok_min, ok_mid, ok_high, reason_high = asyncio.run(_check_px())
+            self.assertFalse(ok_low)
+            self.assertIn("SKIP_PRICE_LOW", reason_low)
+            self.assertFalse(ok_edge)
+            self.assertIn("SKIP_PRICE_LOW", reason_edge)
+            self.assertTrue(ok_min)
+            self.assertTrue(ok_mid)
+            self.assertFalse(ok_high)
+            self.assertIn("SKIP_PRICE_HIGH", reason_high)
 
         # 2) _sleep_cancelable(0.0) returns immediately without calling asyncio.wait_for
         with tempfile.TemporaryDirectory() as td:

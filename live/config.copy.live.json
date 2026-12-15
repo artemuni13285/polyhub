@@ -20,7 +20,7 @@
   "max_open_positions_per_whale": 4,
   "whale_cap_log_throttle_sec": 1200,
   "min_whale_trade_usd": 200.0,
-  "min_whale_price": 0.10,
+  "min_whale_price": 0.20,
   "max_whale_price": 0.82,
   "max_days_to_resolution": 2,
   "reaction_delay_sec": 0.0,

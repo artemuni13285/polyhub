@@ -65,6 +65,7 @@ import {
   humanSkipDescription,
   humanizeEventNote,
 } from '../utils/humanLabels';
+import { isMicroLiveBot } from '../utils/liveScope';
 import { BotIcon } from './BotIcon';
 import { BotSettingsPanel } from './BotSettingsPanel';
 import { GlassTooltip } from './GlassTooltip';
@@ -335,9 +336,26 @@ export const BotDetailScreen: React.FC<BotDetailScreenProps> = ({
     bot.module_type
   );
   const supportsWhaleRating = bot.module_type === 'poly_copy';
+  const isLiveDryRunBot = activeEnv === 'live' && !isMicroLiveBot(bot);
+  const isLiveRealBot = activeEnv === 'live' && isMicroLiveBot(bot);
 
   return (
     <div className="space-y-6">
+      {isLiveDryRunBot && (
+        <div
+          data-testid="bot-detail-dryrun-banner"
+          className="glass-card px-5 py-3.5 border border-amber-400/40 bg-amber-500/[0.08] flex flex-wrap items-center justify-between gap-2 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="px-2.5 py-0.5 rounded-full font-bold tracking-wide bg-amber-500/20 text-amber-800 dark:text-amber-200 border border-amber-400/40">
+              {t.overview.dryRunTestBalanceBanner}
+            </span>
+            <span className="text-amber-900/90 dark:text-amber-100/85">
+              {t.overview.dryRunTestBalanceDesc}
+            </span>
+          </div>
+        </div>
+      )}
       {/* Shared Strategy Header Banner */}
       <section className="glass-card p-6">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
@@ -370,6 +388,16 @@ export const BotDetailScreen: React.FC<BotDetailScreenProps> = ({
                   />
                   {isActive ? t.status.active : t.status.paused}
                 </span>
+                {isLiveRealBot && (
+                  <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-400/35">
+                    {bot.execution_mode || 'MICRO_LIVE'}
+                  </span>
+                )}
+                {isLiveDryRunBot && (
+                  <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/15 text-amber-800 dark:text-amber-200 border border-amber-400/35">
+                    DRY-RUN
+                  </span>
+                )}
                 {bot.state?.pause_reason && !isActive && (
                   <span className="text-xs text-amber-600 dark:text-amber-400">
                     ({bot.state.pause_reason})

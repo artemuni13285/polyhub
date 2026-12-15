@@ -30,6 +30,11 @@ import {
   getSecondsToEnd,
   isSettlementDelayed,
 } from '../utils/settlement';
+import {
+  buildScopedChartSnapshot,
+  getLiveScope,
+  isMicroLiveBot,
+} from '../utils/liveScope';
 import { MobileDynamicsChart } from './MobileDynamicsChart';
 import { getMobileStrings } from './mobileI18n';
 
@@ -63,51 +68,108 @@ export const MobilePortfolioScreen: React.FC<MobilePortfolioScreenProps> = ({
   const ms = getMobileStrings(lang);
 
   const [chartPeriod, setChartPeriod] = useState<ChartPeriod>('24h');
+  const [includeDryRunUpcoming, setIncludeDryRunUpcoming] = useState<boolean>(false);
   const { summary, bots, open_positions } = snapshot;
 
-  // Exact same cent-reconciled capital math as Desktop OverviewScreen
+  const liveScope = useMemo(() => getLiveScope(activeEnv, bots), [activeEnv, bots]);
+  const { isLive, hasMixedLive, scopedBots, scopedBotIds } = liveScope;
+
+  const realOpenPositions = useMemo(
+    () =>
+      hasMixedLive
+        ? open_positions.filter((p) => scopedBotIds.has(p.bot_id))
+        : open_positions,
+    [hasMixedLive, open_positions, scopedBotIds]
+  );
+  const dryOpenPositionsCount = hasMixedLive
+    ? Math.max(0, open_positions.length - realOpenPositions.length)
+    : 0;
+  const visibleUpcomingSource =
+    hasMixedLive && !includeDryRunUpcoming ? realOpenPositions : open_positions;
+
+  // Exact same cent-reconciled capital math as Desktop OverviewScreen (strictly MICRO_LIVE in hybrid Live)
+  const scopedInitialBalanceUsd = useMemo(() => {
+    if (hasMixedLive) {
+      return Number(
+        scopedBots.reduce((sum, b) => sum + (b.metrics?.initial_balance_usd ?? 0), 0).toFixed(2)
+      );
+    }
+    return summary.initial_balance_usd;
+  }, [hasMixedLive, scopedBots, summary.initial_balance_usd]);
+
+  const scopedCashUsd = useMemo(() => {
+    if (hasMixedLive) {
+      return Number(scopedBots.reduce((sum, b) => sum + (b.metrics?.cash_usd ?? 0), 0).toFixed(2));
+    }
+    return summary.cash_usd;
+  }, [hasMixedLive, scopedBots, summary.cash_usd]);
+
+  const scopedOpenCostUsd = useMemo(() => {
+    if (hasMixedLive) {
+      return Number(
+        scopedBots.reduce((sum, b) => sum + (b.metrics?.open_cost_usd ?? 0), 0).toFixed(2)
+      );
+    }
+    return summary.open_cost_usd;
+  }, [hasMixedLive, scopedBots, summary.open_cost_usd]);
+
+  const scopedRealizedPnlUsd = useMemo(() => {
+    if (hasMixedLive) {
+      return Number(
+        scopedBots.reduce((sum, b) => sum + (b.metrics?.realized_pnl_usd ?? 0), 0).toFixed(2)
+      );
+    }
+    return summary.realized_pnl_usd;
+  }, [hasMixedLive, scopedBots, summary.realized_pnl_usd]);
+
   const currentMtmEquityUsd = useMemo(() => {
-    if (bots.length > 0) {
-      return Number(bots.reduce((sum, b) => sum + (b.metrics?.mtm_equity_usd ?? 0), 0).toFixed(2));
+    if (scopedBots.length > 0) {
+      return Number(
+        scopedBots.reduce((sum, b) => sum + (b.metrics?.mtm_equity_usd ?? 0), 0).toFixed(2)
+      );
     }
     return Number((summary.mtm_equity_usd ?? 0).toFixed(2));
-  }, [bots, summary.mtm_equity_usd]);
+  }, [scopedBots, summary.mtm_equity_usd]);
 
-  const totalProfitUsd = Number((currentMtmEquityUsd - summary.initial_balance_usd).toFixed(2));
+  const totalProfitUsd = Number((currentMtmEquityUsd - scopedInitialBalanceUsd).toFixed(2));
   const totalProfitPct =
-    summary.initial_balance_usd > 0
-      ? (totalProfitUsd / summary.initial_balance_usd) * 100
+    scopedInitialBalanceUsd > 0
+      ? (totalProfitUsd / scopedInitialBalanceUsd) * 100
       : 0;
 
   const deployedPct =
     currentMtmEquityUsd > 0
-      ? Math.min(100, Math.max(0, (summary.open_cost_usd / currentMtmEquityUsd) * 100))
+      ? Math.min(100, Math.max(0, (scopedOpenCostUsd / currentMtmEquityUsd) * 100))
       : 0;
+
+  const scopedChartSnapshot = useMemo(
+    () => buildScopedChartSnapshot(snapshot, activeEnv),
+    [snapshot, activeEnv]
+  );
 
   const profitWindow = useMemo(
     () =>
       buildPortfolioProfitWindow(
-        snapshot,
+        scopedChartSnapshot,
         { start: t.overview.chartStart, now: t.overview.chartNow },
         locale,
         timezone,
         chartPeriod
       ),
-    [snapshot, t.overview.chartStart, t.overview.chartNow, locale, timezone, chartPeriod]
+    [scopedChartSnapshot, t.overview.chartStart, t.overview.chartNow, locale, timezone, chartPeriod]
   );
 
   const activitySeries = useMemo(
-    () => buildPeriodActivitySeries(snapshot, locale, timezone, chartPeriod),
-    [snapshot, locale, timezone, chartPeriod]
+    () => buildPeriodActivitySeries(scopedChartSnapshot, locale, timezone, chartPeriod),
+    [scopedChartSnapshot, locale, timezone, chartPeriod]
   );
 
   const topSettlements = useMemo(() => {
-    return [...open_positions]
+    return [...visibleUpcomingSource]
       .sort((a, b) => comparePositionsBySettlement(a, b, countdownNowMs, 'asc'))
       .slice(0, 5);
-  }, [open_positions, countdownNowMs]);
+  }, [visibleUpcomingSource, countdownNowMs]);
 
-  const isLive = activeEnv === 'live';
   const isMicroLive = snapshot.live_execution_mode === 'MICRO_LIVE';
   const accountLabel = isLive
     ? isMicroLive
@@ -123,25 +185,35 @@ export const MobilePortfolioScreen: React.FC<MobilePortfolioScreenProps> = ({
       <section data-testid="mobile-hero-card" className="m-card p-5 space-y-4">
         <div className="space-y-2">
           <div className="flex items-center justify-between gap-2">
-            <span
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold ${
-                isLive ? (isMicroLive ? 'm-pill-pos' : 'm-pill-amber') : 'm-pill-accent'
-              }`}
-            >
+            <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
               <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  isLive
-                    ? isMicroLive
-                      ? 'bg-emerald-400 animate-pulse'
-                      : 'bg-amber-400 animate-pulse'
-                    : 'bg-blue-500'
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold ${
+                  isLive ? (isMicroLive ? 'm-pill-pos' : 'm-pill-amber') : 'm-pill-accent'
                 }`}
-              />
-              <span>{accountLabel}</span>
-            </span>
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    isLive
+                      ? isMicroLive
+                        ? 'bg-emerald-400 animate-pulse'
+                        : 'bg-amber-400 animate-pulse'
+                      : 'bg-blue-500'
+                  }`}
+                />
+                <span>{accountLabel}</span>
+              </span>
+              {hasMixedLive && (
+                <span
+                  data-testid="mobile-micro-live-scope-pill"
+                  className="text-[10px] font-semibold px-2 py-0.5 rounded-full m-tile m-text-sec"
+                >
+                  {ms.portfolio.onlyMicroLive}
+                </span>
+              )}
+            </div>
 
-            <span className="text-[11px] font-medium m-text-muted tabular-nums">
-              {ms.portfolio.deposit} {fmtUsd(summary.initial_balance_usd, 0)}
+            <span className="text-[11px] font-medium m-text-muted tabular-nums shrink-0">
+              {ms.portfolio.deposit} {fmtUsd(scopedInitialBalanceUsd, 0)}
             </span>
           </div>
 
@@ -169,8 +241,8 @@ export const MobilePortfolioScreen: React.FC<MobilePortfolioScreenProps> = ({
             </span>
             <span className="text-[11.5px] m-text-muted">
               {ms.portfolio.realized}{' '}
-              <strong className={summary.realized_pnl_usd >= 0 ? 'm-text-pos' : 'm-text-neg'}>
-                {fmtSignedUsd(summary.realized_pnl_usd)}
+              <strong className={scopedRealizedPnlUsd >= 0 ? 'm-text-pos' : 'm-text-neg'}>
+                {fmtSignedUsd(scopedRealizedPnlUsd)}
               </strong>
             </span>
           </div>
@@ -180,11 +252,11 @@ export const MobilePortfolioScreen: React.FC<MobilePortfolioScreenProps> = ({
             <div className="text-xs font-medium m-text-sec flex items-center justify-between gap-2">
               <span>
                 {ms.portfolio.free}{' '}
-                <strong style={{ color: 'var(--m-text)' }}>{fmtShortCash(summary.cash_usd)}</strong>
+                <strong style={{ color: 'var(--m-text)' }}>{fmtShortCash(scopedCashUsd)}</strong>
                 {' · '}
                 {ms.portfolio.inDeals}{' '}
                 <strong style={{ color: 'var(--m-text)' }}>
-                  {fmtShortCash(summary.open_cost_usd)}
+                  {fmtShortCash(scopedOpenCostUsd)}
                 </strong>
               </span>
               <span className="text-[11px] m-text-muted">{Math.round(deployedPct)}%</span>
@@ -214,9 +286,12 @@ export const MobilePortfolioScreen: React.FC<MobilePortfolioScreenProps> = ({
           >
             <div className="relative h-9 w-9 rounded-full m-pill-accent flex items-center justify-center">
               <ArrowLeftRight size={17} />
-              {open_positions.length > 0 && (
-                <span className="absolute -top-1 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-blue-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
-                  {open_positions.length}
+              {realOpenPositions.length > 0 && (
+                <span
+                  data-testid="mobile-quick-deals-count"
+                  className="absolute -top-1 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-blue-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums"
+                >
+                  {realOpenPositions.length}
                 </span>
               )}
             </div>
@@ -284,6 +359,7 @@ export const MobilePortfolioScreen: React.FC<MobilePortfolioScreenProps> = ({
               m.initial_balance_usd > 0 ? (totalBotPnl / m.initial_balance_usd) * 100 : 0;
             const isActive = Boolean(bot.state?.is_active);
             const displayName = botName(bot.module_type, bot.name);
+            const isExcludedDryRun = hasMixedLive && !isMicroLiveBot(bot);
 
             return (
               <React.Fragment key={bot.id}>
@@ -292,7 +368,9 @@ export const MobilePortfolioScreen: React.FC<MobilePortfolioScreenProps> = ({
                   type="button"
                   data-testid={`mobile-strategy-row-${bot.id}`}
                   onClick={() => onSelectBot(bot.id)}
-                  className="m-row-tap w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left"
+                  className={`m-row-tap w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left ${
+                    isExcludedDryRun ? 'opacity-80' : ''
+                  }`}
                 >
                   <div className="flex items-center gap-3 min-w-0">
                     <BotIcon icon={bot.icon} color={bot.accent_color} size="md" />
@@ -327,6 +405,14 @@ export const MobilePortfolioScreen: React.FC<MobilePortfolioScreenProps> = ({
                           </span>
                         </span>
                       </div>
+                      {isExcludedDryRun && (
+                        <div
+                          data-testid={`mobile-strategy-not-in-capital-${bot.id}`}
+                          className="mt-0.5 text-[10.5px] font-medium text-amber-500/90 dark:text-amber-300/85 truncate"
+                        >
+                          {ms.portfolio.notInCapital}
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -359,17 +445,39 @@ export const MobilePortfolioScreen: React.FC<MobilePortfolioScreenProps> = ({
       {/* 4. UPCOMING SETTLEMENTS TOP-5 */}
       <section data-testid="mobile-upcoming-card" className="m-card overflow-hidden">
         <div className="px-4 pt-4 pb-2.5 flex items-center justify-between gap-2">
-          <h2 className="text-[15px] font-bold">{ms.portfolio.upcomingTitle}</h2>
-          <button
-            type="button"
-            data-testid="mobile-all-settlements-btn"
-            onClick={() => onOpenDeals('upcoming')}
-            className="text-xs font-semibold inline-flex items-center gap-0.5"
-            style={{ color: 'var(--m-accent)' }}
-          >
-            <span>{ms.portfolio.allSettlements}</span>
-            <span>→</span>
-          </button>
+          <div className="flex items-center gap-2 min-w-0">
+            <h2 className="text-[15px] font-bold truncate">{ms.portfolio.upcomingTitle}</h2>
+            <span
+              data-testid="mobile-upcoming-count"
+              className="px-2 py-0.5 rounded-full text-[10.5px] font-bold m-pill-accent tabular-nums shrink-0"
+            >
+              {visibleUpcomingSource.length}
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {hasMixedLive && dryOpenPositionsCount > 0 && (
+              <button
+                type="button"
+                data-testid="mobile-upcoming-dryrun-toggle"
+                onClick={() => setIncludeDryRunUpcoming((v) => !v)}
+                className={`px-2 py-0.5 rounded-full text-[10px] font-bold tabular-nums ${
+                  includeDryRunUpcoming ? 'm-pill-amber' : 'm-tile m-text-muted'
+                }`}
+              >
+                {ms.portfolio.includeDryRun} ({dryOpenPositionsCount})
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="mobile-all-settlements-btn"
+              onClick={() => onOpenDeals('upcoming')}
+              className="text-xs font-semibold inline-flex items-center gap-0.5"
+              style={{ color: 'var(--m-accent)' }}
+            >
+              <span>{ms.portfolio.allSettlements}</span>
+              <span>→</span>
+            </button>
+          </div>
         </div>
 
         {topSettlements.length === 0 ? (

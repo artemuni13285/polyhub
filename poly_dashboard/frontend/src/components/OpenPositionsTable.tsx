@@ -69,6 +69,11 @@ interface OpenPositionsTableProps {
   showBotFilter?: boolean;
   onSelectBot?: (botId: string) => void;
   title?: string;
+  dryRunToggle?: {
+    included: boolean;
+    dryCount: number;
+    onToggle: () => void;
+  };
 }
 
 export const OpenPositionsTable: React.FC<OpenPositionsTableProps> = ({
@@ -78,6 +83,7 @@ export const OpenPositionsTable: React.FC<OpenPositionsTableProps> = ({
   showBotFilter = true,
   onSelectBot,
   title,
+  dryRunToggle,
 }) => {
   const { t, tzShort, botName } = useI18n();
   const [selectedBot, setSelectedBot] = useState<string>('all');
@@ -136,6 +142,20 @@ export const OpenPositionsTable: React.FC<OpenPositionsTableProps> = ({
           <span className="tabular-nums text-xs font-semibold px-2.5 py-0.5 rounded-full bg-blue-500/15 text-blue-700 dark:text-sky-300 border border-blue-400/25">
             {filtered.length}
           </span>
+          {dryRunToggle && (
+            <button
+              type="button"
+              data-testid="open-table-dryrun-toggle"
+              onClick={dryRunToggle.onToggle}
+              className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold border transition-colors tabular-nums focus:outline-none ${
+                dryRunToggle.included
+                  ? 'bg-amber-500/20 text-amber-800 dark:text-amber-200 border-amber-400/40'
+                  : 'bg-slate-200/70 dark:bg-white/[0.06] text-slate-600 dark:text-slate-300 border-slate-300/60 dark:border-white/10 hover:text-amber-600 dark:hover:text-amber-300'
+              }`}
+            >
+              {t.overview.includeDryRunChip} ({dryRunToggle.dryCount})
+            </button>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">

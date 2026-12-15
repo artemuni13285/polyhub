@@ -64,6 +64,9 @@ export interface SummaryMetrics {
   total_bots: number;
   allocation: AllocationSegment[];
   vertex_ai: VertexAISummary | null;
+  scope?: 'micro_live_only' | 'all';
+  micro_live_bots_count?: number;
+  excluded_dry_run_count?: number;
 }
 
 export interface ContainerInfo {

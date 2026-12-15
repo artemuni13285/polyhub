@@ -171,6 +171,13 @@ export const vi: TranslationDict = {
     closedDealsSeries: 'Lệnh đã đóng',
     syncing: 'Đang đồng bộ danh mục và chiến lược…',
     retry: 'Thử lại',
+    onlyMicroLiveBadge: 'Chỉ MICRO_LIVE',
+    exclDryRunBadge: 'Không gồm DRY-RUN',
+    notInCapitalCaption: 'không tính vào vốn',
+    dryRunTestBalanceBanner: 'DRY-RUN · số dư thử nghiệm',
+    dryRunTestBalanceDesc: 'Không gửi lệnh thật; số dư ảo này không tính vào tổng vốn MICRO_LIVE.',
+    includeDryRunChip: '+ DRY-RUN',
+    realOnlyLabel: 'Lệnh thật',
   },
   feed: {
     title: 'Sắp thanh toán',

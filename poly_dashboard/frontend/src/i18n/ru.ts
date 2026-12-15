@@ -171,6 +171,13 @@ export const ru: TranslationDict = {
     closedDealsSeries: 'Закрытых сделок',
     syncing: 'Синхронизируем портфель и стратегии…',
     retry: 'Повторить',
+    onlyMicroLiveBadge: 'Только MICRO_LIVE',
+    exclDryRunBadge: 'Без DRY-RUN',
+    notInCapitalCaption: 'не учитывается в капитале',
+    dryRunTestBalanceBanner: 'DRY-RUN · тестовый баланс',
+    dryRunTestBalanceDesc: 'Реальные ордера не отправляются; виртуальный баланс не входит в сводный капитал MICRO_LIVE.',
+    includeDryRunChip: '+ DRY-RUN',
+    realOnlyLabel: 'Реальные',
   },
   feed: {
     title: 'Ближайшие расчёты',
