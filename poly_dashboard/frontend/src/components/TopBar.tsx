@@ -162,7 +162,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               <span className="hidden md:inline">
                 {activeEnv === 'live'
                   ? liveExecutionMode === 'MICRO_LIVE'
-                    ? 'LIVE'
+                    ? 'LIVE · MICRO-LIVE'
                     : 'LIVE · DRY-RUN'
                   : 'Live'}
               </span>

@@ -20,14 +20,32 @@ from .registry import BASE_DIR
 logger = logging.getLogger("poly_dashboard.wallet")
 
 DEFAULT_VAULT_KEY_PATH = BASE_DIR / "data" / ".vault_key"
+DEFAULT_LIVE_ENV_PATH = Path(os.getenv("POLYHUB_LIVE_ENV_PATH", "/root/live_bots/.env"))
 
-# Polygon Mainnet (Chain ID 137 / 0x89) read-only contract addresses
+# Polygon Mainnet (Chain ID 137 / 0x89) read-only Polymarket CLOB V2 contract addresses
 POLYGON_CHAIN_ID = 137
 POLYGON_CHAIN_ID_HEX = "0x89"
+PUSD_CONTRACT = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
 USDC_E_CONTRACT = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
 USDC_NATIVE_CONTRACT = "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359"
-CTF_EXCHANGE_CONTRACT = "0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E"
-NEG_RISK_EXCHANGE_CONTRACT = "0xC5d563A36AE78145C45a50134d48A1215220f80a"
+CTF_CONTRACT = "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045"
+
+# Polymarket CLOB V2/V3 exchange & adapter spenders (8/8 approvals = 4x pUSD + 4x CTF)
+CTF_EXCHANGE_V2_CONTRACT = "0xE111180000d2663C0091e4f400237545B87B996B"
+NEG_RISK_EXCHANGE_V2_CONTRACT = "0xe2222d279d744050d28e00520010520000310F59"
+EXCHANGE_V3_CONTRACT = "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"
+NEG_RISK_ADAPTER_CONTRACT = "0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296"
+
+# Backwards-compatible aliases
+CTF_EXCHANGE_CONTRACT = CTF_EXCHANGE_V2_CONTRACT
+NEG_RISK_EXCHANGE_CONTRACT = NEG_RISK_EXCHANGE_V2_CONTRACT
+
+V2_EXCHANGE_SPENDERS: tuple[tuple[str, str, str], ...] = (
+    ("ctf_exchange_v2", "CTFExchangeV2", CTF_EXCHANGE_V2_CONTRACT),
+    ("neg_risk_exchange_v2", "NegRiskCtfExchangeV2", NEG_RISK_EXCHANGE_V2_CONTRACT),
+    ("exchange_v3", "ExchangeV3", EXCHANGE_V3_CONTRACT),
+    ("neg_risk_adapter", "NegRiskAdapter", NEG_RISK_ADAPTER_CONTRACT),
+)
 
 POLYGON_RPC_URLS = (
     "https://polygon-bor-rpc.publicnode.com",
@@ -113,6 +131,83 @@ def _encode_balance_of(owner: str) -> str:
 def _encode_allowance(owner: str, spender: str) -> str:
     # allowance(address,address) selector: 0xdd62ed3e
     return "0xdd62ed3e" + _pad_address_word(owner) + _pad_address_word(spender)
+
+
+def _encode_is_approved_for_all(owner: str, operator: str) -> str:
+    # ERC-1155 isApprovedForAll(address,address) selector: 0xe985e9c5
+    return "0xe985e9c5" + _pad_address_word(owner) + _pad_address_word(operator)
+
+
+def _parse_env_bool(raw: str | None, default: bool = True) -> bool:
+    if raw is None:
+        return default
+    val = raw.strip().strip('"').strip("'").lower()
+    if val in ("false", "0", "no", "off"):
+        return False
+    if val in ("true", "1", "yes", "on"):
+        return True
+    return default
+
+
+def read_live_bot_modes(env_path: Path | str | None = None) -> dict[str, Any]:
+    """Read-only parser for non-secret Live bot execution mode flags from /root/live_bots/.env."""
+    path = Path(env_path) if env_path is not None else DEFAULT_LIVE_ENV_PATH
+    allowed_keys = {
+        "COPY_EXECUTION_MODE",
+        "COPY_LIVE_DRY_RUN",
+        "WEATHER_EXECUTION_MODE",
+        "WEATHER_LIVE_DRY_RUN",
+        "LIVE_DRY_RUN",
+    }
+    parsed: dict[str, str] = {}
+    source = "unavailable"
+    try:
+        if path.is_file():
+            source = "live_env"
+            for raw_line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                if key in allowed_keys:
+                    parsed[key] = val.strip().strip('"').strip("'")
+    except OSError as exc:
+        logger.debug("Could not read live env %s: %s", path, exc)
+
+    fallback_dry = _parse_env_bool(parsed.get("LIVE_DRY_RUN"), default=True)
+
+    def _resolve_bot_mode(exec_key: str, dry_key: str) -> tuple[str, bool]:
+        dry_run = _parse_env_bool(parsed.get(dry_key), default=fallback_dry)
+        raw_exec = (parsed.get(exec_key) or "").strip().upper()
+        if not dry_run:
+            mode = raw_exec if raw_exec in ("MICRO_LIVE", "LIVE") else "MICRO_LIVE"
+            return mode, False
+        return "LIVE_DRY_RUN", True
+
+    copy_mode, copy_dry = _resolve_bot_mode("COPY_EXECUTION_MODE", "COPY_LIVE_DRY_RUN")
+    weather_mode, weather_dry = _resolve_bot_mode("WEATHER_EXECUTION_MODE", "WEATHER_LIVE_DRY_RUN")
+
+    bots_map = {
+        "live_poly_copy": {
+            "bot_id": "live_poly_copy",
+            "execution_mode": copy_mode,
+            "dry_run": copy_dry,
+        },
+        "live_poly_weather": {
+            "bot_id": "live_poly_weather",
+            "execution_mode": weather_mode,
+            "dry_run": weather_dry,
+        },
+    }
+    any_micro_live = any(not item["dry_run"] for item in bots_map.values())
+    live_execution_mode = "MICRO_LIVE" if any_micro_live else "LIVE_DRY_RUN"
+    return {
+        "source": source,
+        "live_execution_mode": live_execution_mode,
+        "any_micro_live": any_micro_live,
+        "bots": bots_map,
+    }
 
 
 def _hex_to_int(val: Any) -> int:
@@ -201,64 +296,110 @@ class PolygonRpcReader:
         if not force_refresh and cached is not None and (now - cached[0]) < self.cache_ttl:
             return {**cached[1], "cached": True}
 
-        batch = [
+        batch: list[dict[str, Any]] = [
             {"jsonrpc": "2.0", "id": 1, "method": "eth_getBalance", "params": [norm, "latest"]},
             {
                 "jsonrpc": "2.0",
                 "id": 2,
                 "method": "eth_call",
-                "params": [{"to": USDC_E_CONTRACT, "data": _encode_balance_of(norm)}, "latest"],
+                "params": [{"to": PUSD_CONTRACT, "data": _encode_balance_of(norm)}, "latest"],
             },
             {
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "eth_call",
-                "params": [{"to": USDC_NATIVE_CONTRACT, "data": _encode_balance_of(norm)}, "latest"],
+                "params": [{"to": USDC_E_CONTRACT, "data": _encode_balance_of(norm)}, "latest"],
             },
             {
                 "jsonrpc": "2.0",
                 "id": 4,
                 "method": "eth_call",
-                "params": [
-                    {"to": USDC_E_CONTRACT, "data": _encode_allowance(norm, CTF_EXCHANGE_CONTRACT)},
-                    "latest",
-                ],
-            },
-            {
-                "jsonrpc": "2.0",
-                "id": 5,
-                "method": "eth_call",
-                "params": [
-                    {"to": USDC_E_CONTRACT, "data": _encode_allowance(norm, NEG_RISK_EXCHANGE_CONTRACT)},
-                    "latest",
-                ],
+                "params": [{"to": USDC_NATIVE_CONTRACT, "data": _encode_balance_of(norm)}, "latest"],
             },
         ]
+        for idx, (_key, _label, spender_addr) in enumerate(V2_EXCHANGE_SPENDERS):
+            batch.append(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5 + idx * 2,
+                    "method": "eth_call",
+                    "params": [
+                        {"to": PUSD_CONTRACT, "data": _encode_allowance(norm, spender_addr)},
+                        "latest",
+                    ],
+                }
+            )
+            batch.append(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6 + idx * 2,
+                    "method": "eth_call",
+                    "params": [
+                        {"to": CTF_CONTRACT, "data": _encode_is_approved_for_all(norm, spender_addr)},
+                        "latest",
+                    ],
+                }
+            )
+
+        required_ids = tuple(range(1, 5 + len(V2_EXCHANGE_SPENDERS) * 2))
+        total_required = len(V2_EXCHANGE_SPENDERS) * 2
 
         last_err: str | None = None
         for rpc_url in self.rpc_urls:
             try:
                 rows = await self._post_batch(rpc_url, batch)
                 by_id = {int(item.get("id", -1)): item for item in rows if isinstance(item, dict)}
-                if not all(k in by_id for k in (1, 2, 3, 4, 5)):
+                if not all(k in by_id for k in required_ids):
                     raise ValueError("Incomplete JSON-RPC batch response")
-                if any("error" in by_id[k] for k in (1, 2, 3, 4, 5)):
-                    first_err = next(by_id[k]["error"] for k in (1, 2, 3, 4, 5) if "error" in by_id[k])
+                if any("error" in by_id[k] for k in required_ids):
+                    first_err = next(by_id[k]["error"] for k in required_ids if "error" in by_id[k])
                     raise ValueError(f"RPC error: {first_err}")
 
                 pol_wei = _hex_to_int(by_id[1].get("result"))
-                usdc_e_raw = _hex_to_int(by_id[2].get("result"))
-                usdc_native_raw = _hex_to_int(by_id[3].get("result"))
-                allow_ctf_raw = _hex_to_int(by_id[4].get("result"))
-                allow_negrisk_raw = _hex_to_int(by_id[5].get("result"))
+                pusd_raw = _hex_to_int(by_id[2].get("result"))
+                usdc_e_raw = _hex_to_int(by_id[3].get("result"))
+                usdc_native_raw = _hex_to_int(by_id[4].get("result"))
 
                 pol_balance = round(pol_wei / 1e18, 4)
+                pusd_balance = round(pusd_raw / 1e6, 2)
                 usdc_e_balance = round(usdc_e_raw / 1e6, 2)
+                total_collateral_usd = round(pusd_balance + usdc_e_balance, 2)
                 usdc_native_balance = round(usdc_native_raw / 1e6, 2)
-                allowance_ctf_usd = round(min(allow_ctf_raw / 1e6, 1e12), 2)
-                allowance_negrisk_usd = round(min(allow_negrisk_raw / 1e6, 1e12), 2)
-                allowance_ctf_ok = allowance_ctf_usd >= MIN_ALLOWANCE_USD
-                allowance_negrisk_ok = allowance_negrisk_usd >= MIN_ALLOWANCE_USD
+
+                allowances_v2: list[dict[str, Any]] = []
+                approved_count = 0
+                for idx, (key, label, spender_addr) in enumerate(V2_EXCHANGE_SPENDERS):
+                    allow_raw = _hex_to_int(by_id[5 + idx * 2].get("result"))
+                    ctf_approved = _hex_to_int(by_id[6 + idx * 2].get("result")) != 0
+                    allow_usd = round(min(allow_raw / 1e6, 1e12), 2)
+                    pusd_ok = allow_usd >= MIN_ALLOWANCE_USD
+                    if pusd_ok:
+                        approved_count += 1
+                    if ctf_approved:
+                        approved_count += 1
+                    allowances_v2.append(
+                        {
+                            "key": key,
+                            "label": label,
+                            "address": spender_addr,
+                            "pusd_allowance_usd": allow_usd,
+                            "pusd_ok": pusd_ok,
+                            "ctf_approved": ctf_approved,
+                            "ready": pusd_ok and ctf_approved,
+                        }
+                    )
+
+                by_key = {item["key"]: item for item in allowances_v2}
+                allowance_ctf_usd = float(by_key["ctf_exchange_v2"]["pusd_allowance_usd"])
+                allowance_negrisk_usd = float(by_key["neg_risk_exchange_v2"]["pusd_allowance_usd"])
+                allowance_ctf_ok = bool(
+                    by_key["ctf_exchange_v2"]["ready"] and by_key["exchange_v3"]["ready"]
+                )
+                allowance_negrisk_ok = bool(
+                    by_key["neg_risk_exchange_v2"]["ready"] and by_key["neg_risk_adapter"]["ready"]
+                )
+                allowances_ok = approved_count == total_required
+                collateral_recommended_ok = total_collateral_usd >= MIN_RECOMMENDED_USDC_E
 
                 payload = {
                     "ok": True,
@@ -267,16 +408,23 @@ class PolygonRpcReader:
                     "checked_at": utc_now_iso(),
                     "cached": False,
                     "pol_balance": pol_balance,
+                    "pusd_balance": pusd_balance,
                     "usdc_e_balance": usdc_e_balance,
+                    "total_collateral_usd": total_collateral_usd,
                     "usdc_native_balance": usdc_native_balance,
                     "native_usdc_warning": usdc_native_balance >= 0.5,
                     "gas_ok": pol_balance >= MIN_RECOMMENDED_POL_GAS,
-                    "usdc_e_recommended_ok": usdc_e_balance >= MIN_RECOMMENDED_USDC_E,
+                    "pusd_recommended_ok": collateral_recommended_ok,
+                    "usdc_e_recommended_ok": collateral_recommended_ok,
                     "allowance_ctf_usd": allowance_ctf_usd,
                     "allowance_negrisk_usd": allowance_negrisk_usd,
                     "allowance_ctf_ok": allowance_ctf_ok,
                     "allowance_negrisk_ok": allowance_negrisk_ok,
-                    "allowances_ok": allowance_ctf_ok and allowance_negrisk_ok,
+                    "approved_count": approved_count,
+                    "total_required": total_required,
+                    "allowances_ready": allowances_ok,
+                    "allowances_ok": allowances_ok,
+                    "allowances_v2": allowances_v2,
                     "error": None,
                 }
                 self._cache[norm] = (now, payload)
@@ -293,16 +441,23 @@ class PolygonRpcReader:
             "checked_at": utc_now_iso(),
             "cached": False,
             "pol_balance": 0.0,
+            "pusd_balance": 0.0,
             "usdc_e_balance": 0.0,
+            "total_collateral_usd": 0.0,
             "usdc_native_balance": 0.0,
             "native_usdc_warning": False,
             "gas_ok": False,
+            "pusd_recommended_ok": False,
             "usdc_e_recommended_ok": False,
             "allowance_ctf_usd": 0.0,
             "allowance_negrisk_usd": 0.0,
             "allowance_ctf_ok": False,
             "allowance_negrisk_ok": False,
+            "approved_count": 0,
+            "total_required": total_required,
+            "allowances_ready": False,
             "allowances_ok": False,
+            "allowances_v2": [],
             "error": last_err or "Polygon RPC unreachable",
         }
 
@@ -368,6 +523,7 @@ class WalletStore:
         rpc_reader: PolygonRpcReader | None = None,
         geoblock_fetcher: Callable[[str | None], Awaitable[dict[str, Any]]] | None = None,
         server_geoblock_checker: Callable[[str | None], Awaitable[dict[str, Any]]] | None = None,
+        live_env_path: Path | str | None = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -375,6 +531,7 @@ class WalletStore:
         self.rpc_reader = rpc_reader or PolygonRpcReader()
         self._geoblock_fetcher = geoblock_fetcher
         self._server_geoblock_checker = server_geoblock_checker
+        self.live_env_path = Path(live_env_path) if live_env_path is not None else DEFAULT_LIVE_ENV_PATH
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -453,12 +610,14 @@ class WalletStore:
         onchain: dict[str, Any] | None,
     ) -> dict[str, Any]:
         wallet_connected = bool(row["wallet_address"])
+        pusd = float((onchain or {}).get("pusd_balance") or 0.0)
         usdc_e = float((onchain or {}).get("usdc_e_balance") or 0.0)
+        total_collateral = float((onchain or {}).get("total_collateral_usd") or (pusd + usdc_e))
         pol = float((onchain or {}).get("pol_balance") or 0.0)
         balances_ready = bool(
             wallet_connected
             and (onchain or {}).get("ok")
-            and usdc_e >= MIN_RECOMMENDED_USDC_E
+            and total_collateral >= MIN_RECOMMENDED_USDC_E
             and pol >= MIN_RECOMMENDED_POL_GAS
         )
         allowances_ready = bool(wallet_connected and (onchain or {}).get("allowances_ok"))
@@ -499,12 +658,14 @@ class WalletStore:
         has_clob_credentials = bool(api_key_plain and has_secret and has_passphrase)
 
         readiness = self._build_readiness(row, onchain)
+        live_bots = read_live_bot_modes(self.live_env_path)
 
         return {
             "wallet_address": row["wallet_address"],
             "connection_mode": str(row["connection_mode"] or "watch_only"),
             "trading_mode": str(row["trading_mode"] or "paper"),
             "onchain": onchain,
+            "live_bots": live_bots,
             "proxy": {
                 "configured": bool(proxy_plain),
                 "proxy_masked": mask_proxy_url(proxy_plain),
@@ -528,10 +689,17 @@ class WalletStore:
             "contracts": {
                 "chain_id": POLYGON_CHAIN_ID,
                 "chain_id_hex": POLYGON_CHAIN_ID_HEX,
+                "pusd": PUSD_CONTRACT,
                 "usdc_e": USDC_E_CONTRACT,
                 "usdc_native": USDC_NATIVE_CONTRACT,
-                "ctf_exchange": CTF_EXCHANGE_CONTRACT,
-                "neg_risk_exchange": NEG_RISK_EXCHANGE_CONTRACT,
+                "ctf": CTF_CONTRACT,
+                "ctf_exchange": CTF_EXCHANGE_V2_CONTRACT,
+                "neg_risk_exchange": NEG_RISK_EXCHANGE_V2_CONTRACT,
+                "ctf_exchange_v2": CTF_EXCHANGE_V2_CONTRACT,
+                "neg_risk_exchange_v2": NEG_RISK_EXCHANGE_V2_CONTRACT,
+                "exchange_v3": EXCHANGE_V3_CONTRACT,
+                "neg_risk_adapter": NEG_RISK_ADAPTER_CONTRACT,
+                "min_recommended_pusd": MIN_RECOMMENDED_USDC_E,
                 "min_recommended_usdc_e": MIN_RECOMMENDED_USDC_E,
                 "min_recommended_pol": MIN_RECOMMENDED_POL_GAS,
             },

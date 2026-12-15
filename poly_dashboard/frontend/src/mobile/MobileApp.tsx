@@ -233,7 +233,8 @@ export const MobileApp: React.FC<MobileAppProps> = ({ onSwitchToDesktop }) => {
   const sshOk = snapshot?.ssh?.status === 'connected';
   const sshErr = snapshot?.ssh?.status === 'error';
   const isLive = activeEnv === 'live';
-  const isMicroLive = snapshot?.live_execution_mode === 'MICRO_LIVE';
+  const isMicroLive =
+    (snapshot?.live_execution_mode || walletStatus?.live_bots?.live_execution_mode) === 'MICRO_LIVE';
 
   const navItems: Array<{
     key: MobileTab;
@@ -324,7 +325,7 @@ export const MobileApp: React.FC<MobileAppProps> = ({ onSwitchToDesktop }) => {
                       data-testid="mobile-env-live"
                       aria-pressed={activeEnv === 'live'}
                       onClick={() => handleSelectEnv('live')}
-                      className={`px-3 py-1.5 rounded-full font-bold inline-flex items-center gap-1.5 transition-all whitespace-nowrap ${
+                      className={`px-2.5 py-1.5 rounded-full font-bold inline-flex items-center gap-1.5 transition-all whitespace-nowrap ${
                         isLive
                           ? isMicroLive
                             ? 'bg-emerald-600 text-white shadow-sm'
@@ -342,7 +343,7 @@ export const MobileApp: React.FC<MobileAppProps> = ({ onSwitchToDesktop }) => {
                         }`}
                       />
                       <span>
-                        {isLive ? (isMicroLive ? 'LIVE' : 'LIVE · DRY-RUN') : 'Live'}
+                        {isLive ? (isMicroLive ? 'LIVE · MICRO' : 'LIVE · DRY-RUN') : 'Live'}
                       </span>
                     </button>
                   </div>

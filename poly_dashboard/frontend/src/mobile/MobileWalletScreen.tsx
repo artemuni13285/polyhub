@@ -198,6 +198,16 @@ export const MobileWalletScreen: React.FC<MobileWalletScreenProps> = ({
   const onchain = status?.onchain;
   const readiness = status?.readiness;
   const proxyInfo = status?.proxy;
+  const liveBots = status?.live_bots;
+  const anyMicroLive = Boolean(liveBots?.any_micro_live);
+  const copyLiveMode = liveBots?.bots?.live_poly_copy?.execution_mode || 'LIVE_DRY_RUN';
+  const weatherLiveMode = liveBots?.bots?.live_poly_weather?.execution_mode || 'LIVE_DRY_RUN';
+  const pusdBalance = onchain?.pusd_balance ?? onchain?.usdc_e_balance ?? 0;
+  const usdcEBalance = onchain?.usdc_e_balance ?? 0;
+  const hasUnwrappedUsdcE = onchain?.pusd_balance !== undefined && usdcEBalance > 0.004;
+  const collateralOk = Boolean(onchain?.pusd_recommended_ok ?? onchain?.usdc_e_recommended_ok);
+  const approvedCount = onchain?.approved_count ?? (onchain?.allowances_ok ? 8 : 0);
+  const totalRequired = onchain?.total_required ?? 8;
 
   // Fallback to VPS geoblock when proxy status not explicitly tested yet
   const proxyStatus =
@@ -253,21 +263,55 @@ export const MobileWalletScreen: React.FC<MobileWalletScreenProps> = ({
           </button>
         </div>
 
-        {/* Large USDC.e + POL */}
+        {/* Hybrid Live Status Strip when at least one Live bot runs MICRO_LIVE */}
+        {anyMicroLive && (
+          <div
+            data-testid="mobile-live-hybrid-strip"
+            className="p-3 rounded-2xl m-pill-pos space-y-2"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-extrabold tracking-wide">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                LIVE · MICRO-LIVE
+              </span>
+              <span className="text-[10.5px] opacity-80 font-medium">Read-only</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] font-bold">
+              <span className="px-2 py-0.5 rounded-full bg-emerald-500/20">
+                {botName('poly_copy', 'Копитрейдер')}:{' '}
+                {copyLiveMode === 'LIVE_DRY_RUN' ? 'DRY-RUN' : copyLiveMode}
+              </span>
+              <span className="px-2 py-0.5 rounded-full m-pill-amber">
+                {botName('poly_weather', 'Погода v2')}:{' '}
+                {weatherLiveMode === 'LIVE_DRY_RUN' ? 'DRY-RUN' : weatherLiveMode}
+              </span>
+            </div>
+          </div>
+        )}
+
+        {/* Large pUSD + POL */}
         <div className="grid grid-cols-2 gap-2.5 tabular-nums">
           <div className="m-tile p-3.5 space-y-1">
             <div className="flex items-center justify-between text-[11px] m-text-muted">
-              <span>{ms.wallet.usdcBalance}</span>
+              <span className="truncate">{ms.wallet.usdcBalance}</span>
               <span
-                className={`h-2 w-2 rounded-full ${
-                  onchain?.usdc_e_recommended_ok ? 'bg-emerald-500' : 'bg-amber-400'
+                className={`h-2 w-2 rounded-full shrink-0 ${
+                  collateralOk ? 'bg-emerald-500' : 'bg-amber-400'
                 }`}
               />
             </div>
-            <div className="text-2xl font-extrabold tracking-tight leading-none pt-0.5">
-              {fmtUsd(onchain?.usdc_e_balance ?? 0)}
+            <div
+              data-testid="mobile-wallet-pusd"
+              className="text-2xl font-extrabold tracking-tight leading-none pt-0.5"
+            >
+              {fmtUsd(pusdBalance)}
             </div>
-            <div className="text-[10.5px] m-text-muted">USDC.e</div>
+            <div className="text-[10.5px] m-text-muted truncate">CLOB V2 · Polygon</div>
+            {hasUnwrappedUsdcE && (
+              <div className="text-[10px] m-text-muted truncate">
+                USDC.e: {fmtUsd(usdcEBalance)}
+              </div>
+            )}
           </div>
 
           <div className="m-tile p-3.5 space-y-1">
@@ -279,7 +323,10 @@ export const MobileWalletScreen: React.FC<MobileWalletScreenProps> = ({
                 }`}
               />
             </div>
-            <div className="text-2xl font-extrabold tracking-tight leading-none pt-0.5">
+            <div
+              data-testid="mobile-wallet-pol"
+              className="text-2xl font-extrabold tracking-tight leading-none pt-0.5"
+            >
               {(onchain?.pol_balance ?? 0).toFixed(2)}
             </div>
             <div className="text-[10.5px] m-text-muted">POL</div>
@@ -344,11 +391,14 @@ export const MobileWalletScreen: React.FC<MobileWalletScreenProps> = ({
             <div className="flex items-center justify-between text-xs px-1">
               <span className="m-text-muted">{w.allowancesLabel}</span>
               <span
+                data-testid="mobile-wallet-allowances"
                 className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
                   onchain?.allowances_ok ? 'm-pill-pos' : 'm-pill-amber'
                 }`}
               >
-                {onchain?.allowances_ok ? ms.wallet.allowancesOk : ms.wallet.allowancesNeeded}
+                {onchain?.allowances_ok
+                  ? `${ms.wallet.allowancesOk} (${approvedCount}/${totalRequired})`
+                  : `${ms.wallet.allowancesNeeded} (${approvedCount}/${totalRequired})`}
               </span>
             </div>
           </div>
@@ -487,8 +537,12 @@ export const MobileWalletScreen: React.FC<MobileWalletScreenProps> = ({
       <section className="m-card p-5 space-y-4">
         <div className="flex items-center justify-between gap-2">
           <h2 className="text-[15px] font-bold">{ms.wallet.limitsTitle}</h2>
-          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold m-tile m-text-sec uppercase">
-            {status?.trading_mode || 'paper'}
+          <span
+            className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase ${
+              anyMicroLive ? 'm-pill-pos' : 'm-tile m-text-sec'
+            }`}
+          >
+            {anyMicroLive ? 'MICRO-LIVE' : status?.trading_mode || 'paper'}
           </span>
         </div>
 

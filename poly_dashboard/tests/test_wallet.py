@@ -19,11 +19,19 @@ from backend.auth import AuthStore  # noqa: E402
 from backend.registry import BotRegistry  # noqa: E402
 from backend.ssh_client import TelemetryManager  # noqa: E402
 from backend.wallet import (  # noqa: E402
+    CTF_CONTRACT,
+    CTF_EXCHANGE_V2_CONTRACT,
+    EXCHANGE_V3_CONTRACT,
+    NEG_RISK_ADAPTER_CONTRACT,
+    NEG_RISK_EXCHANGE_V2_CONTRACT,
+    PUSD_CONTRACT,
     PolygonRpcReader,
     SecretVault,
+    USDC_E_CONTRACT,
     WalletStore,
     mask_api_key,
     mask_proxy_url,
+    read_live_bot_modes,
     validate_eth_address,
     validate_proxy_url,
 )
@@ -34,23 +42,32 @@ def _to_hex(value: int) -> str:
 
 
 def _mock_rpc_batch_ok(
-    pol_wei: int = int(2.5 * 1e18),
-    usdc_e_units: int = int(250.0 * 1e6),
-    usdc_native_units: int = int(12.5 * 1e6),
-    allow_ctf_units: int = int(5_000.0 * 1e6),
-    allow_negrisk_units: int = int(5_000.0 * 1e6),
+    pol_wei: int = int(84.7043 * 1e18),
+    pusd_units: int = int(396.06 * 1e6),
+    usdc_e_units: int = 0,
+    usdc_native_units: int = 0,
+    pusd_allowances: tuple[int, int, int, int] = (
+        int(10_000.0 * 1e6),
+        int(10_000.0 * 1e6),
+        int(10_000.0 * 1e6),
+        int(10_000.0 * 1e6),
+    ),
+    ctf_approvals: tuple[bool, bool, bool, bool] = (True, True, True, True),
 ):
     calls: list[str] = []
 
     async def transport(url: str, batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
         calls.append(url)
-        return [
+        rows = [
             {"jsonrpc": "2.0", "id": 1, "result": _to_hex(pol_wei)},
-            {"jsonrpc": "2.0", "id": 2, "result": _to_hex(usdc_e_units)},
-            {"jsonrpc": "2.0", "id": 3, "result": _to_hex(usdc_native_units)},
-            {"jsonrpc": "2.0", "id": 4, "result": _to_hex(allow_ctf_units)},
-            {"jsonrpc": "2.0", "id": 5, "result": _to_hex(allow_negrisk_units)},
+            {"jsonrpc": "2.0", "id": 2, "result": _to_hex(pusd_units)},
+            {"jsonrpc": "2.0", "id": 3, "result": _to_hex(usdc_e_units)},
+            {"jsonrpc": "2.0", "id": 4, "result": _to_hex(usdc_native_units)},
         ]
+        for idx in range(4):
+            rows.append({"jsonrpc": "2.0", "id": 5 + idx * 2, "result": _to_hex(pusd_allowances[idx])})
+            rows.append({"jsonrpc": "2.0", "id": 6 + idx * 2, "result": _to_hex(1 if ctf_approvals[idx] else 0)})
+        return rows
 
     return transport, calls
 
@@ -111,17 +128,32 @@ def test_secret_vault_fernet_roundtrip(tmp_path: Path) -> None:
 
 def test_polygon_rpc_reader_fallback_cache_and_native_usdc_warning() -> None:
     attempts: list[str] = []
+    seen_targets: list[str] = []
 
     async def flaky_transport(url: str, batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
         attempts.append(url)
         if url == "https://rpc-fail.local":
             raise RuntimeError("timeout")
+        seen_targets.extend(
+            str(item["params"][0]["to"]) for item in batch if item.get("method") == "eth_call"
+        )
         return [
             {"jsonrpc": "2.0", "id": 1, "result": _to_hex(int(1.25 * 1e18))},
-            {"jsonrpc": "2.0", "id": 2, "result": _to_hex(int(310.45 * 1e6))},
-            {"jsonrpc": "2.0", "id": 3, "result": _to_hex(int(50.0 * 1e6))},
-            {"jsonrpc": "2.0", "id": 4, "result": _to_hex(int(1000.0 * 1e6))},
-            {"jsonrpc": "2.0", "id": 5, "result": _to_hex(int(0))},
+            {"jsonrpc": "2.0", "id": 2, "result": _to_hex(int(310.45 * 1e6))},  # pUSD
+            {"jsonrpc": "2.0", "id": 3, "result": _to_hex(int(12.50 * 1e6))},   # USDC.e
+            {"jsonrpc": "2.0", "id": 4, "result": _to_hex(int(50.0 * 1e6))},    # USDC native
+            # CTFExchangeV2: pUSD OK, CTF OK
+            {"jsonrpc": "2.0", "id": 5, "result": _to_hex(int(1000.0 * 1e6))},
+            {"jsonrpc": "2.0", "id": 6, "result": _to_hex(1)},
+            # NegRiskCtfExchangeV2: pUSD missing, CTF OK
+            {"jsonrpc": "2.0", "id": 7, "result": _to_hex(0)},
+            {"jsonrpc": "2.0", "id": 8, "result": _to_hex(1)},
+            # ExchangeV3: pUSD OK, CTF OK
+            {"jsonrpc": "2.0", "id": 9, "result": _to_hex(int(1000.0 * 1e6))},
+            {"jsonrpc": "2.0", "id": 10, "result": _to_hex(1)},
+            # NegRiskAdapter: pUSD OK, CTF missing
+            {"jsonrpc": "2.0", "id": 11, "result": _to_hex(int(1000.0 * 1e6))},
+            {"jsonrpc": "2.0", "id": 12, "result": _to_hex(0)},
         ]
 
     reader = PolygonRpcReader(
@@ -134,14 +166,24 @@ def test_polygon_rpc_reader_fallback_cache_and_native_usdc_warning() -> None:
     assert first["ok"] is True
     assert first["rpc_url"] == "https://rpc-good.local"
     assert first["pol_balance"] == 1.25
-    assert first["usdc_e_balance"] == 310.45
+    assert first["pusd_balance"] == 310.45
+    assert first["usdc_e_balance"] == 12.5
+    assert first["total_collateral_usd"] == 322.95
     assert first["usdc_native_balance"] == 50.0
     assert first["native_usdc_warning"] is True
     assert first["gas_ok"] is True
+    assert first["pusd_recommended_ok"] is True
     assert first["usdc_e_recommended_ok"] is True
     assert first["allowance_ctf_ok"] is True
     assert first["allowance_negrisk_ok"] is False
+    assert first["approved_count"] == 6
+    assert first["total_required"] == 8
+    assert first["allowances_ready"] is False
     assert first["allowances_ok"] is False
+    assert len(first["allowances_v2"]) == 4
+    assert PUSD_CONTRACT in seen_targets
+    assert USDC_E_CONTRACT in seen_targets
+    assert CTF_CONTRACT in seen_targets
     assert attempts == ["https://rpc-fail.local", "https://rpc-good.local"]
 
     # Cached call hits memory cache without another RPC call
@@ -168,11 +210,24 @@ def test_wallet_api_lifecycle_secrets_masking_and_live_guardrails(tmp_path: Path
     auth = AuthStore(tmp_path / "users.db")
 
     rpc_transport, _ = _mock_rpc_batch_ok(
-        pol_wei=int(2.5 * 1e18),
-        usdc_e_units=int(275.0 * 1e6),
+        pol_wei=int(84.7043 * 1e18),
+        pusd_units=int(396.06 * 1e6),
+        usdc_e_units=0,
         usdc_native_units=0,
-        allow_ctf_units=int(10_000.0 * 1e6),
-        allow_negrisk_units=int(10_000.0 * 1e6),
+    )
+
+    live_env = tmp_path / "live.env"
+    live_env.write_text(
+        "\n".join(
+            [
+                "COPY_EXECUTION_MODE=MICRO_LIVE",
+                "COPY_LIVE_DRY_RUN=false",
+                "WEATHER_EXECUTION_MODE=LIVE_DRY_RUN",
+                "WEATHER_LIVE_DRY_RUN=true",
+                "TELEGRAM_BOT_TOKEN=SHOULD_NEVER_BE_EXPOSED_12345",
+            ]
+        ),
+        encoding="utf-8",
     )
 
     async def mock_geoblock(proxy_url: str | None) -> dict[str, Any]:
@@ -185,6 +240,7 @@ def test_wallet_api_lifecycle_secrets_masking_and_live_guardrails(tmp_path: Path
         vault=SecretVault(tmp_path / ".vault_key"),
         rpc_reader=PolygonRpcReader(rpc_urls=("https://rpc.mock",), rpc_transport=rpc_transport),
         geoblock_fetcher=mock_geoblock,
+        live_env_path=live_env,
     )
     app = create_app(
         registry=reg,
@@ -233,12 +289,27 @@ def test_wallet_api_lifecycle_secrets_masking_and_live_guardrails(tmp_path: Path
             },
         )
         assert conn.status_code == 200
+        assert "SHOULD_NEVER_BE_EXPOSED_12345" not in conn.text
         d1 = conn.json()["wallet"]
         assert d1["wallet_address"] == "0xd8da6bf26964af9d7eed9e03e53415d37aa96045"
         assert d1["onchain"]["ok"] is True
-        assert d1["onchain"]["usdc_e_balance"] == 275.0
-        assert d1["onchain"]["pol_balance"] == 2.5
+        assert d1["onchain"]["pusd_balance"] == 396.06
+        assert d1["onchain"]["usdc_e_balance"] == 0.0
+        assert d1["onchain"]["total_collateral_usd"] == 396.06
+        assert d1["onchain"]["pol_balance"] == 84.7043
+        assert d1["onchain"]["approved_count"] == 8
+        assert d1["onchain"]["total_required"] == 8
+        assert d1["onchain"]["allowances_ready"] is True
         assert d1["onchain"]["allowances_ok"] is True
+        assert d1["contracts"]["pusd"] == PUSD_CONTRACT
+        assert d1["contracts"]["ctf_exchange_v2"] == CTF_EXCHANGE_V2_CONTRACT
+        assert d1["contracts"]["neg_risk_exchange_v2"] == NEG_RISK_EXCHANGE_V2_CONTRACT
+        assert d1["contracts"]["exchange_v3"] == EXCHANGE_V3_CONTRACT
+        assert d1["contracts"]["neg_risk_adapter"] == NEG_RISK_ADAPTER_CONTRACT
+        assert d1["live_bots"]["any_micro_live"] is True
+        assert d1["live_bots"]["live_execution_mode"] == "MICRO_LIVE"
+        assert d1["live_bots"]["bots"]["live_poly_copy"]["execution_mode"] == "MICRO_LIVE"
+        assert d1["live_bots"]["bots"]["live_poly_weather"]["execution_mode"] == "LIVE_DRY_RUN"
         assert d1["readiness"]["completed_count"] == 4
         assert d1["readiness"]["can_enable_live"] is False
         assert d1["readiness"]["missing_for_live"] == ["proxy_ready"]
@@ -505,3 +576,86 @@ def test_wallet_store_migrates_legacy_usd_columns_to_percent_guardrails(tmp_path
     assert status["limits"]["max_utilization_pct"] == 60.0
     assert "max_trade_usd" not in status["limits"]
     assert "daily_stop_loss_usd" not in status["limits"]
+
+
+def test_read_live_bot_modes_and_telemetry_snapshot_enrichment(tmp_path: Path) -> None:
+    live_env = tmp_path / ".env"
+    live_env.write_text(
+        "\n".join(
+            [
+                "# Live contour flags",
+                "COPY_EXECUTION_MODE=MICRO_LIVE",
+                "COPY_LIVE_DRY_RUN=false",
+                "WEATHER_EXECUTION_MODE=LIVE_DRY_RUN",
+                "WEATHER_LIVE_DRY_RUN=true",
+                "TELEGRAM_BOT_TOKEN=secret_token_never_read",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    modes = read_live_bot_modes(live_env)
+    assert modes["source"] == "live_env"
+    assert modes["any_micro_live"] is True
+    assert modes["live_execution_mode"] == "MICRO_LIVE"
+    assert modes["bots"]["live_poly_copy"] == {
+        "bot_id": "live_poly_copy",
+        "execution_mode": "MICRO_LIVE",
+        "dry_run": False,
+    }
+    assert modes["bots"]["live_poly_weather"] == {
+        "bot_id": "live_poly_weather",
+        "execution_mode": "LIVE_DRY_RUN",
+        "dry_run": True,
+    }
+    assert "secret_token_never_read" not in json.dumps(modes)
+
+    # Missing file falls back safely to LIVE_DRY_RUN
+    missing = read_live_bot_modes(tmp_path / "does_not_exist.env")
+    assert missing["source"] == "unavailable"
+    assert missing["any_micro_live"] is False
+    assert missing["live_execution_mode"] == "LIVE_DRY_RUN"
+
+    # TelemetryManager enriches live snapshots with hybrid per-bot modes
+    reg_path = tmp_path / "bots_registry.json"
+    reg_path.write_text(
+        json.dumps(
+            {
+                "ssh_host": "equicore-server",
+                "collector_remote_path": "~/sim_bots/hub_collector.py",
+                "refresh_interval_seconds": 30,
+                "bots": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    reg = BotRegistry(reg_path)
+    collector_payload = {
+        "schema_version": "1.0",
+        "env": "live",
+        "live_execution_mode": "LIVE_DRY_RUN",
+        "collected_at": "2026-12-15T12:00:00Z",
+        "errors": [],
+        "summary": {},
+        "analytics": {"pnl_series": [], "daily_activity": []},
+        "bots": [
+            {"id": "live_poly_copy", "execution_mode": "LIVE_DRY_RUN", "open_positions": []},
+            {"id": "live_poly_weather", "execution_mode": "LIVE_DRY_RUN", "open_positions": []},
+        ],
+        "open_positions": [],
+        "events": [],
+        "system": {},
+    }
+    mgr = TelemetryManager(
+        reg,
+        ssh_runner=lambda *a, **kw: (0, json.dumps(collector_payload), "", 5),
+        live_env_path=live_env,
+    )
+    snap = asyncio.run(mgr.get_snapshot(env="live"))
+    assert snap["live_execution_mode"] == "MICRO_LIVE"
+    assert snap["live_bots"]["any_micro_live"] is True
+    by_id = {b["id"]: b["execution_mode"] for b in snap["bots"]}
+    assert by_id == {
+        "live_poly_copy": "MICRO_LIVE",
+        "live_poly_weather": "LIVE_DRY_RUN",
+    }

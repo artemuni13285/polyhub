@@ -157,7 +157,7 @@ const RU_MOBILE: MobileStrings = {
   header: {
     paperAccount: 'Счёт Paper',
     liveDryRunAccount: 'Счёт Live · Dry-Run',
-    liveAccount: 'Счёт Live',
+    liveAccount: 'Live · Micro-Live',
     online: 'Онлайн',
     offline: 'Офлайн',
     syncing: 'Обновление',
@@ -237,10 +237,10 @@ const RU_MOBILE: MobileStrings = {
   },
   wallet: {
     title: 'Кошелёк и Live',
-    usdcBalance: 'USDC.e (Polygon)',
+    usdcBalance: 'Баланс pUSD',
     polBalance: 'POL (газ)',
     refreshBalance: 'Обновить баланс',
-    readinessTitle: 'Готовность к Live',
+    readinessTitle: 'Готовность к Micro-Live',
     proxyTitle: 'Прокси и геоблок',
     proxyAllowed: 'ALLOWED',
     proxyBlocked: 'BLOCKED',
@@ -252,7 +252,7 @@ const RU_MOBILE: MobileStrings = {
     disconnectWallet: 'Отключить',
     saveLimits: 'Сохранить лимиты',
     saved: 'Лимиты сохранены',
-    allowancesOk: 'Разрешения OK',
+    allowancesOk: 'Активны',
     allowancesNeeded: 'Нужен Approve',
   },
   assistant: {
@@ -315,7 +315,7 @@ const EN_MOBILE: MobileStrings = {
   header: {
     paperAccount: 'Paper Account',
     liveDryRunAccount: 'Live · Dry-Run',
-    liveAccount: 'Live Account',
+    liveAccount: 'Live · Micro-Live',
     online: 'Online',
     offline: 'Offline',
     syncing: 'Syncing',
@@ -395,10 +395,10 @@ const EN_MOBILE: MobileStrings = {
   },
   wallet: {
     title: 'Wallet & Live',
-    usdcBalance: 'USDC.e (Polygon)',
+    usdcBalance: 'pUSD Balance',
     polBalance: 'POL (gas)',
     refreshBalance: 'Refresh balance',
-    readinessTitle: 'Live readiness',
+    readinessTitle: 'Micro-Live Readiness',
     proxyTitle: 'Proxy & geoblock',
     proxyAllowed: 'ALLOWED',
     proxyBlocked: 'BLOCKED',
@@ -410,7 +410,7 @@ const EN_MOBILE: MobileStrings = {
     disconnectWallet: 'Disconnect',
     saveLimits: 'Save limits',
     saved: 'Limits saved',
-    allowancesOk: 'Allowances OK',
+    allowancesOk: 'Active',
     allowancesNeeded: 'Approve needed',
   },
   assistant: {

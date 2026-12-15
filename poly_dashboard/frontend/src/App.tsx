@@ -249,8 +249,12 @@ const DesktopApp: React.FC = () => {
               user={user}
               ssh={snapshot?.ssh}
               activeEnv={activeEnv}
-              liveExecutionMode={snapshot?.live_execution_mode}
-              tradingMode={walletStatus?.trading_mode || 'paper'}
+              liveExecutionMode={snapshot?.live_execution_mode || walletStatus?.live_bots?.live_execution_mode}
+              tradingMode={
+                walletStatus?.live_bots?.any_micro_live
+                  ? 'micro_live'
+                  : walletStatus?.trading_mode || 'paper'
+              }
               refreshing={refreshing}
               onSelectEnv={handleSelectEnv}
               onRefresh={() => loadSnapshot(true, activeEnv)}

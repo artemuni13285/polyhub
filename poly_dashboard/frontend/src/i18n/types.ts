@@ -486,6 +486,7 @@ export interface TranslationDict {
     title: string;
     subtitle: string;
     paperSafetyNotice: string;
+    liveActiveNotice: string;
     connectCardTitle: string;
     connectCardSubtitle: string;
     tabWeb3: string;

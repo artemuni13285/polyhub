@@ -7,10 +7,12 @@ import os
 import subprocess
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable
 
 from .registry import BOT_ID_RE, BotRegistry, normalize_env
 from .settlement import GammaSettlementCache
+from .wallet import DEFAULT_LIVE_ENV_PATH, read_live_bot_modes
 
 logger = logging.getLogger("poly_dashboard.ssh")
 
@@ -91,11 +93,13 @@ class TelemetryManager:
         registry: BotRegistry,
         ssh_runner: Callable[..., tuple[int, str, str, int]] | None = None,
         settlement_cache: GammaSettlementCache | None = None,
+        live_env_path: Path | str | None = None,
     ) -> None:
         self.registry = registry
         self._ssh_runner = ssh_runner or get_default_command_runner()
         self._exec_mode = "local" if self._ssh_runner is _run_local_sync else "ssh"
         self._settlement_cache = settlement_cache or GammaSettlementCache()
+        self._live_env_path = Path(live_env_path) if live_env_path is not None else DEFAULT_LIVE_ENV_PATH
         self._lock = asyncio.Lock()
         self._snapshots: dict[str, dict[str, Any]] = {}
         self._last_success_ts_by_env: dict[str, float] = {}
@@ -156,13 +160,31 @@ class TelemetryManager:
             "next_refresh_in_seconds": next_in,
         }
 
+    def _apply_live_bot_modes(self, snapshot: dict[str, Any], env_key: str) -> None:
+        if env_key != "live":
+            return
+        live_info = read_live_bot_modes(self._live_env_path)
+        if live_info.get("source") != "live_env":
+            return
+        bot_modes = live_info.get("bots") or {}
+        bots_list = snapshot.get("bots")
+        if isinstance(bots_list, list):
+            for bot in bots_list:
+                if not isinstance(bot, dict):
+                    continue
+                bid = str(bot.get("id") or "")
+                if bid in bot_modes:
+                    bot["execution_mode"] = bot_modes[bid]["execution_mode"]
+        snapshot["live_execution_mode"] = live_info["live_execution_mode"]
+        snapshot["live_bots"] = live_info
+
     async def get_snapshot(self, env: str = "paper") -> dict[str, Any]:
         env_key = normalize_env(env)
         if env_key not in self._snapshots:
             await self.refresh(force=True, env=env_key)
         snap = self._snapshots.get(env_key)
         if snap is None:
-            return {
+            fallback: dict[str, Any] = {
                 "schema_version": "1.0",
                 "env": env_key,
                 "live_execution_mode": "LIVE_DRY_RUN" if env_key == "live" else "PAPER",
@@ -195,9 +217,12 @@ class TelemetryManager:
                 "system": {"containers": [], "geoblock": {}, "cpu": {}, "ram": {}, "disk": {}, "swap": {}},
                 "ssh": self.get_ssh_meta(env_key),
             }
+            self._apply_live_bot_modes(fallback, env_key)
+            return fallback
 
         result = dict(snap)
         await self._settlement_cache.enrich_snapshot(result)
+        self._apply_live_bot_modes(result, env_key)
         result["env"] = env_key
         result["ssh"] = self.get_ssh_meta(env_key)
         return result
@@ -241,6 +266,7 @@ class TelemetryManager:
                     else:
                         parsed["env"] = env_key
                         await self._settlement_cache.enrich_snapshot(parsed)
+                        self._apply_live_bot_modes(parsed, env_key)
                         self._snapshots[env_key] = parsed
                         self._last_success_ts_by_env[env_key] = time.time()
                         self._last_success_at_by_env[env_key] = utc_now_iso()

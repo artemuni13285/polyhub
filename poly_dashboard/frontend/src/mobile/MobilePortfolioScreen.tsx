@@ -297,8 +297,21 @@ export const MobilePortfolioScreen: React.FC<MobilePortfolioScreenProps> = ({
                   <div className="flex items-center gap-3 min-w-0">
                     <BotIcon icon={bot.icon} color={bot.accent_color} size="md" />
                     <div className="min-w-0">
-                      <div className="text-[14.5px] font-bold truncate leading-snug">
-                        {displayName}
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="text-[14.5px] font-bold truncate leading-snug">
+                          {displayName}
+                        </span>
+                        {isLive && bot.execution_mode && (
+                          <span
+                            className={`px-1.5 py-0.5 rounded-md text-[9.5px] font-bold uppercase shrink-0 ${
+                              bot.execution_mode === 'MICRO_LIVE' || bot.execution_mode === 'LIVE'
+                                ? 'm-pill-pos'
+                                : 'm-pill-amber'
+                            }`}
+                          >
+                            {bot.execution_mode === 'LIVE_DRY_RUN' ? 'DRY-RUN' : bot.execution_mode}
+                          </span>
+                        )}
                       </div>
                       <div className="mt-0.5 flex items-center gap-1.5 text-[11.5px] m-text-muted tabular-nums truncate">
                         <span>{formatDeals(m.open_positions_count)}</span>

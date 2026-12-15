@@ -130,9 +130,13 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
       : 100;
 
   const isLiveContour = activeEnv === 'live';
-  const liveModeTag = snapshot.live_execution_mode === 'MICRO_LIVE' ? 'LIVE' : 'LIVE · DRY-RUN';
+  const liveModeTag =
+    snapshot.live_execution_mode === 'MICRO_LIVE' ? 'LIVE · MICRO-LIVE' : 'LIVE · DRY-RUN';
   const geo = snapshot.system?.geoblock;
   const onchain = walletStatus?.onchain;
+  const onchainPusd = onchain?.pusd_balance ?? onchain?.usdc_e_balance ?? 0;
+  const onchainHasUnwrappedUsdcE =
+    onchain?.pusd_balance !== undefined && (onchain?.usdc_e_balance ?? 0) > 0.004;
 
   return (
     <div className="space-y-6">
@@ -156,6 +160,23 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
               <ShieldCheck size={13} />
               <span>{liveModeTag}</span>
             </span>
+            {bots.map((b) => {
+              const mode = b.execution_mode || 'LIVE_DRY_RUN';
+              const isBotReal = mode === 'MICRO_LIVE' || mode === 'LIVE';
+              return (
+                <span
+                  key={`live-mode-${b.id}`}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full font-semibold border ${
+                    isBotReal
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-400/35'
+                      : 'bg-amber-500/15 text-amber-800 dark:text-amber-200 border-amber-400/35'
+                  }`}
+                >
+                  <span>{botName(b.module_type, b.name)}:</span>
+                  <span>{isBotReal ? mode : 'DRY-RUN'}</span>
+                </span>
+              );
+            })}
             <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/60 dark:bg-white/[0.06] border border-slate-200/80 dark:border-white/10 text-slate-700 dark:text-slate-200 font-medium">
               <Globe size={12} className={geo?.blocked === false ? 'text-emerald-500' : 'text-amber-500'} />
               <span>
@@ -166,7 +187,8 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
               <Wallet size={12} className="text-sky-500" />
               {walletStatus?.wallet_address ? (
                 <span>
-                  On-chain: <b>{fmtUsd(onchain?.usdc_e_balance ?? 0)}</b> USDC.e ·{' '}
+                  On-chain: <b>{fmtUsd(onchainPusd)}</b> pUSD
+                  {onchainHasUnwrappedUsdcE ? ` (+${fmtUsd(onchain?.usdc_e_balance ?? 0)} USDC.e)` : ''} ·{' '}
                   {(onchain?.pol_balance ?? 0).toFixed(2)} POL
                 </span>
               ) : (
@@ -491,8 +513,21 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                             className="text-slate-400 group-hover:text-sky-400 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 shrink-0"
                           />
                         </div>
-                        <div className="text-xs text-slate-500 dark:text-slate-300/75 mt-0.5 truncate">
-                          {botTag(bot.module_type, bot.strategy_type)}
+                        <div className="flex items-center gap-1.5 mt-0.5 min-w-0">
+                          <span className="text-xs text-slate-500 dark:text-slate-300/75 truncate">
+                            {botTag(bot.module_type, bot.strategy_type)}
+                          </span>
+                          {isLiveContour && bot.execution_mode && (
+                            <span
+                              className={`px-1.5 py-0.5 rounded-md text-[9.5px] font-bold tracking-wide uppercase border shrink-0 ${
+                                bot.execution_mode === 'MICRO_LIVE' || bot.execution_mode === 'LIVE'
+                                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-400/35'
+                                  : 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-400/35'
+                              }`}
+                            >
+                              {bot.execution_mode === 'LIVE_DRY_RUN' ? 'DRY-RUN' : bot.execution_mode}
+                            </span>
+                          )}
                         </div>
                       </div>
 

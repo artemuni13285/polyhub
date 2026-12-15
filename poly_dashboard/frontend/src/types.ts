@@ -506,10 +506,24 @@ export interface SshMeta {
   next_refresh_in_seconds: number;
 }
 
+export interface LiveBotModeItem {
+  bot_id: string;
+  execution_mode: 'MICRO_LIVE' | 'LIVE' | 'LIVE_DRY_RUN' | string;
+  dry_run: boolean;
+}
+
+export interface LiveBotsModeSummary {
+  source: 'live_env' | 'unavailable' | string;
+  live_execution_mode: 'MICRO_LIVE' | 'LIVE' | 'LIVE_DRY_RUN' | string;
+  any_micro_live: boolean;
+  bots: Record<string, LiveBotModeItem>;
+}
+
 export interface DashboardSnapshot {
   schema_version: string;
   env?: ContourEnv;
   live_execution_mode?: string;
+  live_bots?: LiveBotsModeSummary;
   collected_at: string;
   collect_duration_ms?: number;
   clob_midpoints_fetched?: number;
@@ -562,6 +576,16 @@ export interface AuthSessionItem {
   is_current: boolean;
 }
 
+export interface WalletAllowanceV2Item {
+  key: string;
+  label: string;
+  address: string;
+  pusd_allowance_usd: number;
+  pusd_ok: boolean;
+  ctf_approved: boolean;
+  ready: boolean;
+}
+
 export interface WalletOnchainInfo {
   ok: boolean;
   rpc_url: string | null;
@@ -569,16 +593,23 @@ export interface WalletOnchainInfo {
   checked_at: string;
   cached: boolean;
   pol_balance: number;
+  pusd_balance?: number;
   usdc_e_balance: number;
+  total_collateral_usd?: number;
   usdc_native_balance: number;
   native_usdc_warning: boolean;
   gas_ok: boolean;
+  pusd_recommended_ok?: boolean;
   usdc_e_recommended_ok: boolean;
   allowance_ctf_usd: number;
   allowance_negrisk_usd: number;
   allowance_ctf_ok: boolean;
   allowance_negrisk_ok: boolean;
+  approved_count?: number;
+  total_required?: number;
+  allowances_ready?: boolean;
   allowances_ok: boolean;
+  allowances_v2?: WalletAllowanceV2Item[];
   error: string | null;
 }
 
@@ -619,6 +650,7 @@ export interface WalletStatusData {
   connection_mode: 'metamask' | 'watch_only' | 'bot_subwallet';
   trading_mode: 'paper' | 'micro_live' | 'live';
   onchain: WalletOnchainInfo | null;
+  live_bots?: LiveBotsModeSummary;
   proxy: WalletProxyInfo;
   limits: WalletLimitsInfo;
   credentials: {
@@ -629,10 +661,17 @@ export interface WalletStatusData {
   contracts: {
     chain_id: number;
     chain_id_hex: string;
+    pusd?: string;
     usdc_e: string;
     usdc_native: string;
+    ctf?: string;
     ctf_exchange: string;
     neg_risk_exchange: string;
+    ctf_exchange_v2?: string;
+    neg_risk_exchange_v2?: string;
+    exchange_v3?: string;
+    neg_risk_adapter?: string;
+    min_recommended_pusd?: number;
     min_recommended_usdc_e: number;
     min_recommended_pol: number;
   };

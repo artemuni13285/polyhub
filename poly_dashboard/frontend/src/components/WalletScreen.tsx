@@ -247,15 +247,22 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
         await handleSwitchToPolygon();
       }
       const spenders: string[] = [];
-      if (!status.onchain?.allowance_ctf_ok) spenders.push(status.contracts.ctf_exchange);
-      if (!status.onchain?.allowance_negrisk_ok) spenders.push(status.contracts.neg_risk_exchange);
+      if (status.onchain?.allowances_v2 && status.onchain.allowances_v2.length > 0) {
+        for (const item of status.onchain.allowances_v2) {
+          if (!item.pusd_ok) spenders.push(item.address);
+        }
+      } else {
+        if (!status.onchain?.allowance_ctf_ok) spenders.push(status.contracts.ctf_exchange);
+        if (!status.onchain?.allowance_negrisk_ok) spenders.push(status.contracts.neg_risk_exchange);
+      }
+      const tokenContract = status.contracts.pusd || status.contracts.usdc_e;
       for (const spender of spenders) {
         await window.ethereum.request({
           method: 'eth_sendTransaction',
           params: [
             {
               from: status.wallet_address,
-              to: status.contracts.usdc_e,
+              to: tokenContract,
               data: encodeApproveCalldata(spender),
             },
           ],
@@ -420,6 +427,25 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
   const onchain = status?.onchain;
   const readiness = status?.readiness;
   const proxyInfo = status?.proxy;
+  const liveBots = status?.live_bots;
+  const anyMicroLive = Boolean(liveBots?.any_micro_live);
+  const copyLiveMode = liveBots?.bots?.live_poly_copy?.execution_mode || 'LIVE_DRY_RUN';
+  const weatherLiveMode = liveBots?.bots?.live_poly_weather?.execution_mode || 'LIVE_DRY_RUN';
+  const pusdBalance = onchain?.pusd_balance ?? onchain?.usdc_e_balance ?? 0;
+  const usdcEBalance = onchain?.usdc_e_balance ?? 0;
+  const hasUnwrappedUsdcE = onchain?.pusd_balance !== undefined && usdcEBalance > 0.004;
+  const collateralOk = Boolean(onchain?.pusd_recommended_ok ?? onchain?.usdc_e_recommended_ok);
+  const approvedCount = onchain?.approved_count ?? (onchain?.allowances_ok ? 8 : 0);
+  const totalRequired = onchain?.total_required ?? 8;
+  const v2Tooltip =
+    onchain?.allowances_v2 && onchain.allowances_v2.length > 0
+      ? onchain.allowances_v2
+          .map(
+            (item) =>
+              `${item.label}: pUSD ${item.pusd_ok ? 'OK' : '—'}, CTF ${item.ctf_approved ? 'OK' : '—'}`
+          )
+          .join(' | ')
+      : `${w.ctfLabel} / ${w.negRiskLabel}`;
 
   const checklistItems = [
     { key: 'wallet_connected', done: Boolean(readiness?.steps.wallet_connected), title: w.step1Title, desc: w.step1Desc },
@@ -440,17 +466,57 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Safety Notice Banner */}
-      <div className="glass-card px-5 py-4 flex items-start gap-3 border-emerald-500/20">
-        <div className="h-9 w-9 rounded-xl bg-emerald-500/15 border border-emerald-500/25 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
-          <ShieldCheck size={18} />
+      {/* Safety / Live Status Banner */}
+      <div
+        data-testid="wallet-status-banner"
+        className={`glass-card px-5 py-4 flex flex-col md:flex-row md:items-center md:justify-between gap-3 ${
+          anyMicroLive ? 'border-emerald-500/35 bg-emerald-500/[0.05]' : 'border-emerald-500/20'
+        }`}
+      >
+        <div className="flex items-start gap-3 min-w-0">
+          <div className="h-9 w-9 rounded-xl bg-emerald-500/15 border border-emerald-500/25 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+            <ShieldCheck size={18} />
+          </div>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-sm font-bold text-slate-900 dark:text-white">{w.title}</h2>
+              {anyMicroLive && (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/20 text-emerald-700 dark:text-emerald-200 border border-emerald-400/40">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                  LIVE · MICRO-LIVE
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5 leading-relaxed">
+              {anyMicroLive ? w.liveActiveNotice : w.paperSafetyNotice}
+            </p>
+          </div>
         </div>
-        <div className="min-w-0">
-          <h2 className="text-sm font-bold text-slate-900 dark:text-white">{w.title}</h2>
-          <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5 leading-relaxed">
-            {w.paperSafetyNotice}
-          </p>
-        </div>
+
+        {anyMicroLive && (
+          <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold shrink-0">
+            <span
+              className={`px-2.5 py-1 rounded-full border ${
+                copyLiveMode === 'MICRO_LIVE' || copyLiveMode === 'LIVE'
+                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-400/35'
+                  : 'bg-amber-500/15 text-amber-800 dark:text-amber-200 border-amber-400/35'
+              }`}
+            >
+              {botName('poly_copy', 'Копитрейдер')}:{' '}
+              {copyLiveMode === 'LIVE_DRY_RUN' ? 'DRY-RUN' : copyLiveMode}
+            </span>
+            <span
+              className={`px-2.5 py-1 rounded-full border ${
+                weatherLiveMode === 'MICRO_LIVE' || weatherLiveMode === 'LIVE'
+                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-400/35'
+                  : 'bg-amber-500/15 text-amber-800 dark:text-amber-200 border-amber-400/35'
+              }`}
+            >
+              {botName('poly_weather', 'Погода v2')}:{' '}
+              {weatherLiveMode === 'LIVE_DRY_RUN' ? 'DRY-RUN' : weatherLiveMode}
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Main 2-Column Layout */}
@@ -572,25 +638,35 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
 
                 {/* 3 Live On-Chain Metric Tiles */}
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5 tabular-nums">
-                  {/* USDC.e */}
+                  {/* pUSD (CLOB V2) */}
                   <div className="p-4 rounded-2xl bg-slate-100/70 dark:bg-white/[0.04] border border-slate-200/80 dark:border-white/10">
                     <div className="flex items-center justify-between gap-1 text-[11px] text-slate-500 dark:text-slate-400">
                       <span className="flex items-center gap-1 font-medium">
                         {w.usdcELabel}
-                        <GlassTooltip text={`${w.usdcESub} (${status.contracts.usdc_e})`} />
+                        <GlassTooltip
+                          text={`${w.usdcESub} (${status.contracts.pusd || status.contracts.usdc_e})`}
+                        />
                       </span>
                       <span
                         className={`h-2 w-2 rounded-full ${
-                          onchain?.usdc_e_recommended_ok ? 'bg-emerald-400' : 'bg-amber-400'
+                          collateralOk ? 'bg-emerald-400' : 'bg-amber-400'
                         }`}
                       />
                     </div>
-                    <div className="text-xl font-bold text-slate-900 dark:text-white mt-2">
-                      {fmtUsd(onchain?.usdc_e_balance ?? 0)}
+                    <div
+                      data-testid="wallet-pusd-balance"
+                      className="text-xl font-bold text-slate-900 dark:text-white mt-2"
+                    >
+                      {fmtUsd(pusdBalance)}
                     </div>
                     <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                      USDC.e · Polygon
+                      {w.usdcESub}
                     </div>
+                    {hasUnwrappedUsdcE && (
+                      <div className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-0.5">
+                        USDC.e: <span className="font-semibold">{fmtUsd(usdcEBalance)}</span>
+                      </div>
+                    )}
                   </div>
 
                   {/* POL Gas */}
@@ -603,7 +679,10 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
                         }`}
                       />
                     </div>
-                    <div className="text-xl font-bold text-slate-900 dark:text-white mt-2">
+                    <div
+                      data-testid="wallet-pol-balance"
+                      className="text-xl font-bold text-slate-900 dark:text-white mt-2"
+                    >
                       {(onchain?.pol_balance ?? 0).toFixed(4)} <span className="text-xs font-semibold opacity-70">POL</span>
                     </div>
                     <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 truncate">
@@ -611,10 +690,13 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
                     </div>
                   </div>
 
-                  {/* Allowances */}
+                  {/* Allowances V2/V3 (8/8) */}
                   <div className="p-4 rounded-2xl bg-slate-100/70 dark:bg-white/[0.04] border border-slate-200/80 dark:border-white/10">
                     <div className="flex items-center justify-between gap-1 text-[11px] text-slate-500 dark:text-slate-400">
-                      <span className="font-medium">{w.allowancesLabel}</span>
+                      <span className="flex items-center gap-1 font-medium">
+                        {w.allowancesLabel}
+                        <GlassTooltip text={v2Tooltip} />
+                      </span>
                       <span
                         className={`h-2 w-2 rounded-full ${
                           onchain?.allowances_ok ? 'bg-emerald-400' : 'bg-amber-400'
@@ -622,15 +704,18 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
                       />
                     </div>
                     <div
+                      data-testid="wallet-allowances-status"
                       className={`text-sm font-bold mt-2 ${
                         onchain?.allowances_ok
                           ? 'text-emerald-600 dark:text-emerald-400'
                           : 'text-amber-600 dark:text-amber-300'
                       }`}
                     >
-                      {onchain?.allowances_ok ? w.allowanceOk : w.allowanceNeeded}
+                      {onchain?.allowances_ok
+                        ? `${w.allowanceOk} (${approvedCount}/${totalRequired})`
+                        : `${w.allowanceNeeded} (${approvedCount}/${totalRequired})`}
                     </div>
-                    <div className="mt-1.5 flex items-center gap-2 text-[10.5px]">
+                    <div className="mt-1.5 flex items-center gap-1.5 text-[10.5px] flex-wrap">
                       <span
                         className={
                           onchain?.allowance_ctf_ok
@@ -638,7 +723,7 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
                             : 'text-slate-400'
                         }
                       >
-                        {w.ctfLabel}: {onchain?.allowance_ctf_ok ? 'OK' : '—'}
+                        V2/V3: {onchain?.allowance_ctf_ok ? 'OK' : '—'}
                       </span>
                       <span className="text-slate-400">·</span>
                       <span
@@ -1049,7 +1134,14 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
                   {w.checklistSubtitle}
                 </p>
               </div>
-              <span className="tabular-nums px-2.5 py-1 rounded-full text-xs font-bold bg-blue-500/15 text-blue-700 dark:text-sky-300 border border-blue-500/25 shrink-0">
+              <span
+                data-testid="wallet-readiness-count"
+                className={`tabular-nums px-2.5 py-1 rounded-full text-xs font-bold border shrink-0 ${
+                  readiness?.can_enable_live
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/25'
+                    : 'bg-blue-500/15 text-blue-700 dark:text-sky-300 border-blue-500/25'
+                }`}
+              >
                 {readiness?.completed_count ?? 0} / {readiness?.total_count ?? 5}
               </span>
             </div>
@@ -1101,6 +1193,24 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
                 {w.modeCardSubtitle}
               </p>
             </div>
+
+            {anyMicroLive && (
+              <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-400/30 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="font-bold text-emerald-700 dark:text-emerald-300">
+                  VPS: LIVE · MICRO-LIVE
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5 font-semibold">
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-700 dark:text-emerald-200">
+                    {botName('poly_copy', 'Копитрейдер')}:{' '}
+                    {copyLiveMode === 'LIVE_DRY_RUN' ? 'DRY-RUN' : copyLiveMode}
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-800 dark:text-amber-200">
+                    {botName('poly_weather', 'Погода v2')}:{' '}
+                    {weatherLiveMode === 'LIVE_DRY_RUN' ? 'DRY-RUN' : weatherLiveMode}
+                  </span>
+                </div>
+              </div>
+            )}
 
             {modeError && (
               <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-400/35 text-xs text-amber-800 dark:text-amber-200">
