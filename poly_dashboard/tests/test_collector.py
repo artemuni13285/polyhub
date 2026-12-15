@@ -235,6 +235,19 @@ def test_pause_and_resume_toggle(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         hub_collector.execute_bot_toggle(bots_cfg, "unknown_bot", "pause")
 
+    # P1-8 regression: rowcount == 0 on missing bot_id MUST fail and NOT update other rows!
+    conn = sqlite3.connect(copy_db)
+    conn.execute("UPDATE bots_state SET is_active = 0, pause_reason = 'kill_switch' WHERE bot_id = 'poly_copy'")
+    conn.commit()
+    conn.close()
+    wrong_id_cfg = [{"id": "live_poly_copy", "name": "Mismatch", "module_type": "poly_copy", "db_path": str(copy_db)}]
+    with pytest.raises(LookupError, match="bot_state_not_found:live_poly_copy"):
+        hub_collector.execute_bot_toggle(wrong_id_cfg, "live_poly_copy", "resume")
+    conn = sqlite3.connect(copy_db)
+    row = conn.execute("SELECT is_active, pause_reason FROM bots_state WHERE bot_id = 'poly_copy'").fetchone()
+    conn.close()
+    assert row == (0, "kill_switch")
+
 
 def test_weather_settlement_timezones_tomsk_and_phases() -> None:
     # Fixed reference: 2026-12-12 08:40:00 UTC = 2026-12-12 15:40:00 Asia/Tomsk (UTC+7)

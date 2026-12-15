@@ -124,7 +124,7 @@
       "archived": false,
       "extra_files": {
         "station_bias_path": "/root/live_bots/poly_weather/data/station_bias.json",
-        "stations_path": "/root/live_bots/src_repo/poly_weather/stations.json",
+        "stations_path": "/root/sim_bots/poly_weather/stations.json",
         "config_path": "/root/live_bots/poly_weather/config.json"
       }
     }

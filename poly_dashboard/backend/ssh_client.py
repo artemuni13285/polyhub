@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from .control_bridge_client import DashboardControlBridgeClient
 from .registry import BOT_ID_RE, BotRegistry, normalize_env
 from .settlement import GammaSettlementCache
 from .wallet import DEFAULT_LIVE_ENV_PATH, read_live_bot_modes
@@ -94,10 +95,16 @@ class TelemetryManager:
         ssh_runner: Callable[..., tuple[int, str, str, int]] | None = None,
         settlement_cache: GammaSettlementCache | None = None,
         live_env_path: Path | str | None = None,
+        control_bridge: DashboardControlBridgeClient | None = None,
     ) -> None:
         self.registry = registry
         self._ssh_runner = ssh_runner or get_default_command_runner()
         self._exec_mode = "local" if self._ssh_runner is _run_local_sync else "ssh"
+        self._control_bridge = (
+            control_bridge
+            if control_bridge is not None
+            else (DashboardControlBridgeClient.from_env() if self._exec_mode == "local" else None)
+        )
         self._settlement_cache = settlement_cache or GammaSettlementCache()
         self._live_env_path = Path(live_env_path) if live_env_path is not None else DEFAULT_LIVE_ENV_PATH
         self._lock = asyncio.Lock()
@@ -506,6 +513,19 @@ class TelemetryManager:
             raise LookupError(f"Bot '{bot_id}' not found in bots_registry.json")
 
         bot_env = normalize_env(bot_cfg.get("env"))
+
+        if self._control_bridge is not None and self._control_bridge.is_configured():
+            async with self._lock:
+                parsed = await self._control_bridge.toggle_bot(bot_id, action)
+            snapshot = await self.refresh(force=True, env=bot_env)
+            return {
+                "toggle": parsed,
+                "snapshot": snapshot,
+            }
+
+        if self._exec_mode == "local" and bot_env == "live":
+            raise RuntimeError("control_bridge_unavailable_for_live_bot")
+
         reg_data = self.registry.get_registry_for_env(bot_env)
         ssh_host = str(reg_data.get("ssh_host") or "equicore-server")
         collector_path = str(reg_data.get("collector_remote_path") or "~/sim_bots/hub_collector.py")

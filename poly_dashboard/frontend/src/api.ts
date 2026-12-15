@@ -10,8 +10,12 @@ import type {
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: 'include',
-    headers: { 'Content-Type': 'application/json' },
     ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'PolyHubUI',
+      ...(init?.headers || {}),
+    },
   });
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;

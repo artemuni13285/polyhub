@@ -239,10 +239,14 @@ class TestClobExecutor(unittest.TestCase):
     def test_vault_credential_loading_never_leaks_secrets_in_repr(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            key = Fernet.generate_key()
-            f = Fernet(key)
-            key_path = root / ".vault_key"
-            key_path.write_bytes(key)
+            dash_key = Fernet.generate_key()
+            dash_f = Fernet(dash_key)
+            dash_key_path = root / ".vault_key"
+            dash_key_path.write_bytes(dash_key)
+
+            live_key = Fernet.generate_key()
+            live_f = Fernet(live_key)
+
             db_path = root / "users.db"
             conn = sqlite3.connect(str(db_path))
             conn.execute(
@@ -261,10 +265,10 @@ class TestClobExecutor(unittest.TestCase):
                 "INSERT INTO wallet_configs VALUES (1, ?, ?, ?, ?, ?)",
                 (
                     "0x1111111111111111111111111111111111111111",
-                    f.encrypt(b"http://u:topsecret@10.0.0.1:3128").decode("ascii"),
-                    f.encrypt(b"ak_live_secret").decode("ascii"),
-                    f.encrypt(b"as_live_secret").decode("ascii"),
-                    f.encrypt(b"ap_live_secret").decode("ascii"),
+                    dash_f.encrypt(b"http://u:dash_proxy_secret@10.0.0.1:3128").decode("ascii"),
+                    dash_f.encrypt(b"ak_dash_should_be_ignored").decode("ascii"),
+                    dash_f.encrypt(b"as_dash_should_be_ignored").decode("ascii"),
+                    dash_f.encrypt(b"ap_dash_should_be_ignored").decode("ascii"),
                 ),
             )
             conn.commit()
@@ -272,23 +276,86 @@ class TestClobExecutor(unittest.TestCase):
 
             sec_dir = root / "secrets"
             sec_dir.mkdir()
+            live_key_path = sec_dir / ".live_vault_key"
+            live_key_path.write_bytes(live_key)
             (sec_dir / "wallet_private_key.enc").write_text(
-                f.encrypt(("0x" + "12" * 32).encode("utf-8")).decode("ascii"),
+                live_f.encrypt(("0x" + "12" * 32).encode("utf-8")).decode("ascii"),
                 encoding="utf-8",
             )
+            (sec_dir / "clob_credentials.json.enc").write_text(
+                live_f.encrypt(
+                    json.dumps(
+                        {
+                            "wallet_address": "0x1111111111111111111111111111111111111111",
+                            "funder_address": "0x2222222222222222222222222222222222222222",
+                            "signature_type": 3,
+                            "api_key": "ak_live_secret",
+                            "api_secret": "as_live_secret",
+                            "api_passphrase": "ap_live_secret",
+                        }
+                    ).encode("utf-8")
+                ).decode("ascii"),
+                encoding="utf-8",
+            )
+            proxy_env = root / ".proxy.env"
+            proxy_env.write_text("POLY_PROXY_URL=http://u:topsecret@10.0.0.1:3128\n", encoding="utf-8")
 
             creds = load_live_credentials(
                 vault_db_path=db_path,
-                vault_key_path=key_path,
+                vault_key_path=dash_key_path,
+                live_vault_key_path=live_key_path,
                 secrets_dir=sec_dir,
-                proxy_env_path=root / "missing.env",
+                proxy_env_path=proxy_env,
             )
             self.assertTrue(creds.has_private_key)
             self.assertTrue(creds.has_l2_credentials)
             self.assertEqual(creds.api_key, "ak_live_secret")
+            self.assertEqual(creds.funder_address, "0x2222222222222222222222222222222222222222")
+            self.assertEqual(creds.signature_type, 3)
+            self.assertEqual(creds.proxy_url, "http://u:topsecret@10.0.0.1:3128")
             self.assertNotIn("topsecret", repr(creds))
             self.assertNotIn("ak_live_secret", repr(creds))
             self.assertNotIn("121212", repr(creds))
+
+            # Dashboard key MUST NOT decrypt live secrets (P0-3 isolation)
+            wrong_key_creds = load_live_credentials(
+                vault_db_path=db_path,
+                live_vault_key_path=dash_key_path,
+                secrets_dir=sec_dir,
+                proxy_env_path=root / "missing.env",
+            )
+            self.assertFalse(wrong_key_creds.has_private_key)
+            self.assertFalse(wrong_key_creds.has_l2_credentials)
+            self.assertEqual(wrong_key_creds.proxy_url, "")
+
+    def test_plaintext_private_key_fallbacks_are_strictly_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sec_dir = root / "secrets"
+            sec_dir.mkdir()
+            # Plaintext wallet_private_key file and clob_credentials.json must be ignored (P2-8)
+            (sec_dir / "wallet_private_key").write_text("0x" + "ab" * 32, encoding="utf-8")
+            (sec_dir / "clob_credentials.json").write_text(
+                json.dumps(
+                    {
+                        "private_key": "0x" + "cd" * 32,
+                        "api_key": "plain_k",
+                        "api_secret": "plain_s",
+                        "api_passphrase": "plain_p",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with patch.dict("os.environ", {"LIVE_WALLET_PRIVATE_KEY": "0x" + "ef" * 32}, clear=False):
+                creds = load_live_credentials(
+                    vault_db_path=root / "missing.db",
+                    live_vault_key_path=sec_dir / ".live_vault_key",
+                    secrets_dir=sec_dir,
+                    proxy_env_path=root / "missing.env",
+                )
+            self.assertFalse(creds.has_private_key)
+            self.assertEqual(creds.private_key, "")
+            self.assertFalse(creds.has_l2_credentials)
 
 
 class TestDustSellAndSlippageGuard(unittest.TestCase):
@@ -846,12 +913,12 @@ class TestSetupLiveWalletCli(unittest.TestCase):
         with self.assertRaises(ValueError):
             mod.normalize_private_key("not_a_key")
 
-        # 3) Vault write + ClobExecutor load_live_credentials interoperability (zero plaintext on disk)
+        # 3) Vault write + ClobExecutor load_live_credentials interoperability (zero plaintext on disk, isolated .live_vault_key)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            vkey = root / ".vault_key"
             vdb = root / "users.db"
             sdir = root / "secrets"
+            vkey = sdir / ".live_vault_key"
             fernet, created = mod.load_or_create_fernet(vkey)
             self.assertTrue(created)
 
@@ -903,12 +970,23 @@ class TestSetupLiveWalletCli(unittest.TestCase):
                 self.assertNotIn("test_api_secret_5678", txt)
                 self.assertNotIn("test_api_pass_9012", txt)
 
-            # ClobExecutor MUST cleanly decrypt everything from Vault
+            # Dashboard users.db MUST NOT receive live L2 secrets (P0-3)
+            conn = sqlite3.connect(str(vdb))
+            row = conn.execute(
+                "SELECT clob_api_key_enc, clob_api_secret_enc, clob_api_passphrase_enc FROM wallet_configs WHERE user_id = 1"
+            ).fetchone()
+            conn.close()
+            self.assertEqual(row, (None, None, None))
+
+            proxy_env = root / ".proxy.env"
+            proxy_env.write_text("POLY_PROXY_URL=http://u:supersecretpw@31.58.78.4:31280\n", encoding="utf-8")
+
+            # ClobExecutor MUST cleanly decrypt everything from isolated live Vault
             loaded = load_live_credentials(
                 vault_db_path=vdb,
-                vault_key_path=vkey,
+                live_vault_key_path=vkey,
                 secrets_dir=sdir,
-                proxy_env_path=root / "none.env",
+                proxy_env_path=proxy_env,
             )
             self.assertEqual(loaded.wallet_address, addr)
             self.assertTrue(loaded.has_private_key)
@@ -970,9 +1048,9 @@ class TestSetupLiveWalletCli(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            vkey = root / ".vault_key"
             vdb = root / "users.db"
             sdir = root / "secrets"
+            vkey = sdir / ".live_vault_key"
             fernet, _ = mod.load_or_create_fernet(vkey)
             mod.write_secret_file_0600(
                 sdir / "wallet_private_key.enc",
@@ -993,7 +1071,7 @@ class TestSetupLiveWalletCli(unittest.TestCase):
             )
             loaded = load_live_credentials(
                 vault_db_path=vdb,
-                vault_key_path=vkey,
+                live_vault_key_path=vkey,
                 secrets_dir=sdir,
                 proxy_env_path=root / "none.env",
             )

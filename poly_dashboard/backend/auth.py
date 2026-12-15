@@ -21,6 +21,7 @@ SESSION_TTL_DAYS = 30
 PBKDF2_ITERATIONS = 260_000
 
 ALLOWED_LANGUAGES = {"ru", "en", "fr", "vi"}
+ALLOWED_ROLES = {"owner", "viewer"}
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 DEMO_USER_EMAIL = "demo@polyhub.local"
@@ -198,6 +199,7 @@ class AuthStore:
                     timezone TEXT NOT NULL DEFAULT 'Asia/Tomsk',
                     two_factor_enabled INTEGER NOT NULL DEFAULT 0,
                     is_demo INTEGER NOT NULL DEFAULT 0,
+                    role TEXT NOT NULL DEFAULT 'viewer',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -214,6 +216,16 @@ class AuthStore:
                 CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
                 """
             )
+            user_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+            if "role" not in user_cols:
+                conn.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'viewer';")
+            # Ensure existing Owner Pro / configured owner email rows carry owner role
+            conn.execute("UPDATE users SET role = 'owner' WHERE plan_name = 'Owner Pro' AND is_demo = 0")
+            if self._owner_email:
+                conn.execute(
+                    "UPDATE users SET role = 'owner' WHERE LOWER(email) = ? AND is_demo = 0",
+                    (self._owner_email,),
+                )
             if self.disable_demo:
                 # Production mode: strictly remove any demo user & sessions so demo@polyhub.local can never sign in
                 conn.execute(
@@ -231,8 +243,8 @@ class AuthStore:
                         """
                         INSERT INTO users (
                             first_name, last_name, email, password_hash, plan_name,
-                            language, timezone, two_factor_enabled, is_demo, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?)
+                            language, timezone, two_factor_enabled, is_demo, role, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 1, 'owner', ?, ?)
                         """,
                         (
                             "Артём",
@@ -246,6 +258,8 @@ class AuthStore:
                             now,
                         ),
                     )
+                else:
+                    conn.execute("UPDATE users SET role = 'owner' WHERE id = ?", (existing["id"],))
             conn.commit()
         finally:
             conn.close()
@@ -283,8 +297,8 @@ class AuthStore:
                     """
                     INSERT INTO users (
                         first_name, last_name, email, password_hash, plan_name,
-                        language, timezone, two_factor_enabled, is_demo, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, 'Owner Pro', ?, ?, 0, 0, ?, ?)
+                        language, timezone, two_factor_enabled, is_demo, role, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 'Owner Pro', ?, ?, 0, 0, 'owner', ?, ?)
                     """,
                     (
                         first_name.strip() or "Owner",
@@ -300,10 +314,13 @@ class AuthStore:
                 conn.commit()
                 row = conn.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
             else:
-                if not verify_password(password, str(row["password_hash"])):
+                pw_changed = not verify_password(password, str(row["password_hash"]))
+                role_changed = str(row["role"] or "").lower() != "owner"
+                if pw_changed or role_changed:
+                    new_hash = hash_password(password) if pw_changed else str(row["password_hash"])
                     conn.execute(
-                        "UPDATE users SET password_hash = ?, is_demo = 0, updated_at = ? WHERE id = ?",
-                        (hash_password(password), now, row["id"]),
+                        "UPDATE users SET password_hash = ?, is_demo = 0, role = 'owner', updated_at = ? WHERE id = ?",
+                        (new_hash, now, row["id"]),
                     )
                     conn.commit()
                     row = conn.execute("SELECT * FROM users WHERE id = ?", (row["id"],)).fetchone()
@@ -324,6 +341,7 @@ class AuthStore:
             "timezone": str(row["timezone"]),
             "two_factor_enabled": bool(row["two_factor_enabled"]),
             "is_demo": bool(row["is_demo"]),
+            "role": str(row["role"] or "viewer").lower() if "role" in row.keys() else "viewer",
             "created_at": str(row["created_at"]),
             "updated_at": str(row["updated_at"]),
         }
@@ -366,8 +384,8 @@ class AuthStore:
                 """
                 INSERT INTO users (
                     first_name, last_name, email, password_hash, plan_name,
-                    language, timezone, two_factor_enabled, is_demo, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 'Pro Demo', ?, ?, 0, 0, ?, ?)
+                    language, timezone, two_factor_enabled, is_demo, role, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'Pro Demo', ?, ?, 0, 0, 'viewer', ?, ?)
                 """,
                 (fn, ln, em, hash_password(password), lang, tz, now, now),
             )

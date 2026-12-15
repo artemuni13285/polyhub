@@ -15,6 +15,7 @@ import concurrent.futures
 import importlib.util
 import json
 import os
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -165,7 +166,7 @@ DEFAULT_BOTS: list[dict[str, Any]] = [
         "archived": False,
         "extra_files": {
             "station_bias_path": "/root/live_bots/poly_weather/data/station_bias.json",
-            "stations_path": "/root/live_bots/src_repo/poly_weather/stations.json",
+            "stations_path": "/root/sim_bots/poly_weather/stations.json",
             "config_path": "/root/live_bots/poly_weather/config.json",
         },
     },
@@ -1038,6 +1039,37 @@ def _parse_mem_to_mb(mem_str: str) -> float:
     return 0.0
 
 
+def _collect_docker_via_control_bridge() -> list[dict[str, Any]]:
+    """Query read-only allowlisted container status via host control bridge (no docker.sock in dashboard)."""
+    sock_path = os.getenv("CONTROL_SOCKET_PATH", "/run/poly_control/control.sock").strip()
+    secret = os.getenv("CONTROL_BRIDGE_SECRET", "").strip()
+    if not sock_path or not secret or not os.path.exists(sock_path) or not hasattr(socket, "AF_UNIX"):
+        return []
+    try:
+        payload = (json.dumps({"token": secret, "action": "docker_status"}, ensure_ascii=False) + "\n").encode("utf-8")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(8.0)
+            s.connect(sock_path)
+            s.sendall(payload)
+            chunks: list[bytes] = []
+            total = 0
+            while total < 262_144:
+                data = s.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+                total += len(data)
+                if b"\n" in data:
+                    break
+        raw = b"".join(chunks).decode("utf-8").strip()
+        parsed = json.loads(raw) if raw else {}
+        if isinstance(parsed, dict) and parsed.get("ok") and isinstance(parsed.get("containers"), list):
+            return list(parsed["containers"])
+    except Exception:
+        return []
+    return []
+
+
 def collect_docker_containers() -> list[dict[str, Any]]:
     ps_map: dict[str, dict[str, Any]] = {}
     try:
@@ -1065,7 +1097,7 @@ def collect_docker_containers() -> list[dict[str, Any]]:
                     "net_io": "-",
                 }
     except Exception:
-        return []
+        return _collect_docker_via_control_bridge()
 
     try:
         stats_out = subprocess.check_output(
@@ -3119,12 +3151,13 @@ def execute_bot_toggle(
             (is_active, pause_reason, now_iso, bot_id),
         )
         if cur.rowcount == 0:
-            cur = conn.execute(
-                "UPDATE bots_state SET is_active = ?, pause_reason = ?, updated_at = ?",
-                (is_active, pause_reason, now_iso),
-            )
+            conn.rollback()
+            raise LookupError(f"bot_state_not_found:{bot_id}")
         conn.commit()
-        row = conn.execute("SELECT bot_id, is_active, pause_reason, updated_at FROM bots_state LIMIT 1").fetchone()
+        row = conn.execute(
+            "SELECT bot_id, is_active, pause_reason, updated_at FROM bots_state WHERE bot_id = ? LIMIT 1",
+            (bot_id,),
+        ).fetchone()
         state = dict(row) if row else {}
     finally:
         conn.close()

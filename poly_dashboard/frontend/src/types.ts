@@ -566,6 +566,7 @@ export interface AuthUser {
   timezone: string;
   two_factor_enabled: boolean;
   is_demo: boolean;
+  role?: 'owner' | 'viewer' | string;
   created_at: string;
   updated_at: string;
 }

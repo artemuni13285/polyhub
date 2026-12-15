@@ -255,27 +255,39 @@ def load_live_credentials(
     *,
     vault_db_path: str | Path | None = None,
     vault_key_path: str | Path | None = None,
+    live_vault_key_path: str | Path | None = None,
     secrets_dir: str | Path | None = None,
     proxy_env_path: str | Path | None = None,
 ) -> LiveCredentials:
-    """Load Live credentials strictly in memory from PolyHub SecretVault + chmod-600 secrets dir + env."""
+    """Load Live credentials strictly in memory from isolated .live_vault_key + chmod-600 secrets dir + .proxy.env.
+
+    Security invariants (P0-3 / P2-8):
+    - Encrypted live secrets (`wallet_private_key.enc`, `clob_credentials.json.enc`) are decrypted
+      EXCLUSIVELY with the dedicated live vault key (`/root/live_bots/secrets/.live_vault_key`),
+      which is never mounted into `poly_dashboard`.
+    - Plaintext private key fallbacks (`wallet_private_key`, `clob_credentials.json`,
+      `LIVE_WALLET_PRIVATE_KEY`) are strictly disabled.
+    - Dashboard `users.db` is never used to supply live L2 secrets or proxy credentials; only non-secret
+      `wallet_address` may be read as a fallback if missing from `clob_credentials.json.enc`.
+    """
+    _ = vault_key_path  # Deprecated/ignored for live secrets isolation (P0-3)
     creds = LiveCredentials()
     sources: list[str] = []
 
-    v_key_p = Path(
-        vault_key_path
-        or os.getenv("POLY_VAULT_KEY_PATH")
-        or "/vault_ro/.vault_key"
+    sec_dir = Path(
+        secrets_dir
+        or os.getenv("LIVE_SECRETS_DIR")
+        or "/app/secrets"
+    )
+    live_key_p = Path(
+        live_vault_key_path
+        or os.getenv("LIVE_VAULT_KEY_PATH")
+        or (sec_dir / ".live_vault_key")
     )
     v_db_p = Path(
         vault_db_path
         or os.getenv("POLY_VAULT_DB_PATH")
         or "/vault_ro/users.db"
-    )
-    sec_dir = Path(
-        secrets_dir
-        or os.getenv("LIVE_SECRETS_DIR")
-        or "/app/secrets"
     )
     proxy_file = Path(
         proxy_env_path
@@ -283,93 +295,67 @@ def load_live_credentials(
         or "/run/secrets/proxy.env"
     )
 
-    vault = SecretVaultReader(v_key_p)
+    live_vault = SecretVaultReader(live_key_p)
 
-    # 1. Read encrypted CLOB API credentials & wallet address from PolyHub Vault (read-only)
-    if v_db_p.exists():
+    # 1. Read encrypted chmod-600 secrets strictly using the isolated live vault key (.live_vault_key).
+    #    Plaintext private key / JSON fallbacks are strictly disabled (P2-8).
+    if sec_dir.is_dir() and live_vault.available:
+        enc_pk = sec_dir / "wallet_private_key.enc"
+        if enc_pk.exists():
+            try:
+                dec_pk = live_vault.decrypt(enc_pk.read_text(encoding="utf-8").strip())
+                if dec_pk:
+                    creds.private_key = dec_pk.strip()
+                    sources.append("secrets_pk_enc")
+            except OSError:
+                pass
+
+        enc_clob = sec_dir / "clob_credentials.json.enc"
+        if enc_clob.exists():
+            try:
+                raw_txt = live_vault.decrypt(enc_clob.read_text(encoding="utf-8").strip())
+                if raw_txt:
+                    data = json.loads(raw_txt)
+                    if isinstance(data, dict):
+                        if data.get("wallet_address"):
+                            creds.wallet_address = str(data["wallet_address"]).strip().lower()
+                        if data.get("private_key") and not creds.private_key:
+                            creds.private_key = str(data["private_key"]).strip()
+                        if data.get("api_key"):
+                            creds.api_key = str(data["api_key"]).strip()
+                        if data.get("api_secret"):
+                            creds.api_secret = str(data["api_secret"]).strip()
+                        if data.get("api_passphrase"):
+                            creds.api_passphrase = str(data["api_passphrase"]).strip()
+                        if data.get("funder_address"):
+                            creds.funder_address = str(data["funder_address"]).strip().lower()
+                        if data.get("signature_type") is not None:
+                            creds.signature_type = int(data["signature_type"])
+                        sources.append("secrets:clob_credentials.json.enc")
+            except Exception as exc:
+                logger.warning("Failed reading clob_credentials.json.enc: %s", type(exc).__name__)
+
+    # 2. Read ONLY non-secret wallet_address fallback from PolyHub users.db (read-only).
+    if not creds.wallet_address and v_db_p.exists():
         try:
             conn = sqlite3.connect(f"file:{v_db_p}?mode=ro", uri=True, timeout=2.0)
             conn.row_factory = sqlite3.Row
             row = conn.execute(
                 """
-                SELECT wallet_address, proxy_url_enc,
-                       clob_api_key_enc, clob_api_secret_enc, clob_api_passphrase_enc
+                SELECT wallet_address
                   FROM wallet_configs
                  ORDER BY user_id ASC
                  LIMIT 1
                 """
             ).fetchone()
             conn.close()
-            if row is not None:
-                if row["wallet_address"]:
-                    creds.wallet_address = str(row["wallet_address"]).strip().lower()
-                if vault.available:
-                    ak = vault.decrypt(row["clob_api_key_enc"])
-                    asec = vault.decrypt(row["clob_api_secret_enc"])
-                    apass = vault.decrypt(row["clob_api_passphrase_enc"])
-                    px = vault.decrypt(row["proxy_url_enc"])
-                    if ak and asec and apass:
-                        creds.api_key = ak
-                        creds.api_secret = asec
-                        creds.api_passphrase = apass
-                        sources.append("vault_l2")
-                    if px:
-                        creds.proxy_url = px
-                        sources.append("vault_proxy")
+            if row is not None and row["wallet_address"]:
+                creds.wallet_address = str(row["wallet_address"]).strip().lower()
+                sources.append("vault_db_addr")
         except Exception as exc:
-            logger.debug("Vault read skipped (%s): %s", v_db_p, exc)
+            logger.debug("Vault address fallback skipped (%s): %s", v_db_p, exc)
 
-    # 2. Read chmod-600 secrets directory (encrypted or plaintext files mounted :ro)
-    if sec_dir.is_dir():
-        enc_pk = sec_dir / "wallet_private_key.enc"
-        plain_pk = sec_dir / "wallet_private_key"
-        if enc_pk.exists() and vault.available:
-            dec_pk = vault.decrypt(enc_pk.read_text(encoding="utf-8").strip())
-            if dec_pk:
-                creds.private_key = dec_pk.strip()
-                sources.append("secrets_pk_enc")
-        elif plain_pk.exists():
-            try:
-                raw_pk = plain_pk.read_text(encoding="utf-8").strip()
-                if raw_pk:
-                    creds.private_key = raw_pk
-                    sources.append("secrets_pk")
-            except OSError:
-                pass
-
-        for fname in ("clob_credentials.json.enc", "clob_credentials.json"):
-            fpath = sec_dir / fname
-            if not fpath.exists():
-                continue
-            try:
-                raw_txt = fpath.read_text(encoding="utf-8").strip()
-                if fname.endswith(".enc"):
-                    if not vault.available:
-                        continue
-                    raw_txt = vault.decrypt(raw_txt)
-                if not raw_txt:
-                    continue
-                data = json.loads(raw_txt)
-                if isinstance(data, dict):
-                    if data.get("wallet_address") and not creds.wallet_address:
-                        creds.wallet_address = str(data["wallet_address"]).strip().lower()
-                    if data.get("private_key") and not creds.private_key:
-                        creds.private_key = str(data["private_key"]).strip()
-                    if data.get("api_key") and not creds.api_key:
-                        creds.api_key = str(data["api_key"]).strip()
-                    if data.get("api_secret") and not creds.api_secret:
-                        creds.api_secret = str(data["api_secret"]).strip()
-                    if data.get("api_passphrase") and not creds.api_passphrase:
-                        creds.api_passphrase = str(data["api_passphrase"]).strip()
-                    if data.get("funder_address") and not creds.funder_address:
-                        creds.funder_address = str(data["funder_address"]).strip().lower()
-                    if data.get("signature_type") is not None:
-                        creds.signature_type = int(data["signature_type"])
-                    sources.append(f"secrets:{fname}")
-            except Exception as exc:
-                logger.warning("Failed reading %s: %s", fname, type(exc).__name__)
-
-    # 3. Environment variable fallbacks / explicit proxy mount (.proxy.env)
+    # 3. Environment variable metadata & explicit proxy mount (.proxy.env) — NO plaintext PK env fallback (P2-8).
     env_proxy = (os.getenv("POLY_PROXY_URL") or "").strip()
     if env_proxy:
         creds.proxy_url = env_proxy
@@ -389,9 +375,6 @@ def load_live_credentials(
             creds.signature_type = int(os.getenv("LIVE_SIGNATURE_TYPE", "0").strip())
         except ValueError:
             pass
-    if os.getenv("LIVE_WALLET_PRIVATE_KEY") and not creds.private_key:
-        creds.private_key = os.getenv("LIVE_WALLET_PRIVATE_KEY", "").strip()
-        sources.append("env_pk")
     if os.getenv("CLOB_API_KEY") and os.getenv("CLOB_API_SECRET") and os.getenv("CLOB_API_PASSPHRASE"):
         creds.api_key = os.getenv("CLOB_API_KEY", "").strip()
         creds.api_secret = os.getenv("CLOB_API_SECRET", "").strip()

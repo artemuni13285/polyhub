@@ -235,6 +235,13 @@ def test_prod_mode_disables_demo_enforces_auth_rate_limit_and_secure_cookies(tmp
     )
 
     with TestClient(app, base_url="https://poly.prod-n8n.ru") as client:
+        prod_hdrs = {"Origin": "https://poly.prod-n8n.ru"}
+
+        # Public Swagger/OpenAPI docs strictly disabled in prod (P2-8)
+        assert client.get("/docs").status_code == 404
+        assert client.get("/redoc").status_code == 404
+        assert client.get("/openapi.json").status_code == 404
+
         # Public auth config reports locked-down prod mode
         cfg = client.get("/api/auth/config")
         assert cfg.status_code == 200
@@ -244,16 +251,24 @@ def test_prod_mode_disables_demo_enforces_auth_rate_limit_and_secure_cookies(tmp
         assert cfg.headers.get("x-frame-options") == "DENY"
         assert "max-age=31536000" in (cfg.headers.get("strict-transport-security") or "")
 
+        # CSRF check blocks state-changing POST without Origin/Referer or with foreign Origin (P1-9)
+        assert client.post("/api/refresh").status_code == 403
+        assert (
+            client.post("/api/refresh", headers={"Origin": "https://evil.prod-n8n.ru"}).status_code == 403
+        )
+        assert client.post("/api/refresh", headers={"Origin": "null"}).status_code == 403
+
         # Telemetry & control endpoints strictly require auth in prod
         assert client.get("/api/snapshot").status_code == 401
-        assert client.post("/api/refresh").status_code == 401
-        assert client.post("/api/bots/poly_copy/pause").status_code == 401
+        assert client.post("/api/refresh", headers=prod_hdrs).status_code == 401
+        assert client.post("/api/bots/poly_copy/pause", headers=prod_hdrs).status_code == 401
 
         # Demo endpoint & public registration disabled
-        assert client.post("/api/auth/demo").status_code == 403
+        assert client.post("/api/auth/demo", headers=prod_hdrs).status_code == 403
         assert (
             client.post(
                 "/api/auth/register",
+                headers=prod_hdrs,
                 json={
                     "first_name": "Evil",
                     "last_name": "Bot",
@@ -269,7 +284,7 @@ def test_prod_mode_disables_demo_enforces_auth_rate_limit_and_secure_cookies(tmp
         bad_demo = client.post(
             "/api/auth/login",
             json={"email": DEMO_USER_EMAIL, "password": DEMO_USER_PASSWORD},
-            headers={"X-Forwarded-For": "203.0.113.10"},
+            headers={**prod_hdrs, "X-Forwarded-For": "203.0.113.10"},
         )
         assert bad_demo.status_code == 401
 
@@ -278,7 +293,7 @@ def test_prod_mode_disables_demo_enforces_auth_rate_limit_and_secure_cookies(tmp
             client.post(
                 "/api/auth/login",
                 json={"email": owner_email, "password": "wrong1"},
-                headers={"X-Forwarded-For": "203.0.113.10"},
+                headers={**prod_hdrs, "X-Forwarded-For": "203.0.113.10"},
             ).status_code
             == 401
         )
@@ -286,30 +301,31 @@ def test_prod_mode_disables_demo_enforces_auth_rate_limit_and_secure_cookies(tmp
             client.post(
                 "/api/auth/login",
                 json={"email": owner_email, "password": "wrong2"},
-                headers={"X-Forwarded-For": "203.0.113.10"},
+                headers={**prod_hdrs, "X-Forwarded-For": "203.0.113.10"},
             ).status_code
             == 401
         )
         blocked = client.post(
             "/api/auth/login",
             json={"email": owner_email, "password": owner_pass},
-            headers={"X-Forwarded-For": "203.0.113.10"},
+            headers={**prod_hdrs, "X-Forwarded-For": "203.0.113.10"},
         )
         assert blocked.status_code == 429
         assert blocked.json()["detail"] == "rate_limited"
         assert "retry-after" in {k.lower() for k in blocked.headers.keys()}
 
-        # Real owner login from non-blocked IP succeeds with Secure + HttpOnly cookie
+        # Real owner login from non-blocked IP succeeds with Secure + HttpOnly + SameSite=Strict cookie
         ok = client.post(
             "/api/auth/login",
             json={"email": owner_email, "password": owner_pass},
-            headers={"X-Forwarded-For": "203.0.113.20"},
+            headers={**prod_hdrs, "X-Forwarded-For": "203.0.113.20"},
         )
         assert ok.status_code == 200
+        assert ok.json()["user"]["role"] == "owner"
         set_cookie = ok.headers.get("set-cookie") or ""
         assert "HttpOnly" in set_cookie
         assert "Secure" in set_cookie
-        assert "SameSite=lax" in set_cookie or "samesite=lax" in set_cookie.lower()
+        assert "samesite=strict" in set_cookie.lower()
 
         # Authenticated snapshot now succeeds
         snap = client.get("/api/snapshot")

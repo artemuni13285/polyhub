@@ -14,9 +14,9 @@ grants pUSD + CTF V2/V3 allowances, refreshes CLOB balance/allowance cache):
 Security guarantees:
 - Private key is prompted strictly via getpass.getpass() (never echoed, never in CLI args/history).
 - Plaintext secrets are NEVER written to disk, logs, SQLite, or stdout.
-- Private key is encrypted with PolyHub's Fernet .vault_key into /root/live_bots/secrets/wallet_private_key.enc (chmod 0600).
+- Private key is encrypted with the isolated live Fernet key (`/root/live_bots/secrets/.live_vault_key`, never mounted in `poly_dashboard`) into /root/live_bots/secrets/wallet_private_key.enc (chmod 0600).
 - Polymarket L2 CLOB credentials are derived via poly-riga proxy and stored Fernet-encrypted (chmod 0600)
-  in both /root/live_bots/secrets/clob_credentials.json.enc and PolyHub users.db wallet_configs.
+  strictly in /root/live_bots/secrets/clob_credentials.json.enc (only non-secret wallet metadata is synced to PolyHub users.db).
 - If host Python lacks crypto/CLOB dependencies, automatically re-execs inside the isolated
   `live_bots-live_poly_copy` Docker image preserving interactive TTY for getpass.
 """
@@ -156,7 +156,7 @@ def _maybe_reexec_in_docker() -> None:
         "-e",
         "POLY_SETUP_IN_DOCKER=1",
         "-e",
-        "POLY_VAULT_KEY_PATH=/vault_rw/.vault_key",
+        "LIVE_VAULT_KEY_PATH=/app/secrets/.live_vault_key",
         "-e",
         "POLY_VAULT_DB_PATH=/vault_rw/users.db",
         "-e",
@@ -368,7 +368,11 @@ def save_clob_creds_to_vault(
     funder_address: str = "",
     signature_type: int | None = None,
 ) -> None:
-    """Save Fernet-encrypted CLOB L2 credentials to secrets/clob_credentials.json.enc AND users.db."""
+    """Save Fernet-encrypted CLOB L2 credentials strictly to secrets/clob_credentials.json.enc.
+
+    Updates ONLY non-secret wallet status metadata (wallet_address, connection_mode, geoblock)
+    in PolyHub users.db so live L2 secrets are never exposed to poly_dashboard (P0-3).
+    """
     eff_sig_type = (
         int(signature_type)
         if signature_type is not None
@@ -397,48 +401,35 @@ def save_clob_creds_to_vault(
     try:
         conn.execute("PRAGMA busy_timeout = 5000;")
         row = conn.execute(
-            "SELECT user_id, proxy_url_enc FROM wallet_configs ORDER BY user_id ASC LIMIT 1"
+            "SELECT user_id FROM wallet_configs ORDER BY user_id ASC LIMIT 1"
         ).fetchone()
         if row is None:
             return
         uid = int(row["user_id"])
-        enc_key = fernet.encrypt(api_key.encode("utf-8")).decode("ascii")
-        enc_sec = fernet.encrypt(api_secret.encode("utf-8")).decode("ascii")
-        enc_pass = fernet.encrypt(api_passphrase.encode("utf-8")).decode("ascii")
-        enc_proxy = (
-            row["proxy_url_enc"]
-            if row["proxy_url_enc"]
-            else (fernet.encrypt(proxy_url.encode("utf-8")).decode("ascii") if proxy_url else None)
-        )
         geo_status = "ALLOWED" if not geoblock.get("blocked", True) else "BLOCKED"
         conn.execute(
             """
             UPDATE wallet_configs
                SET wallet_address = ?,
                    connection_mode = 'bot_subwallet',
-                   proxy_url_enc = ?,
                    last_geoblock_status = ?,
                    last_geoblock_ip = ?,
                    last_geoblock_country = ?,
                    last_geoblock_region = ?,
                    last_geoblock_checked_at = ?,
-                   clob_api_key_enc = ?,
-                   clob_api_secret_enc = ?,
-                   clob_api_passphrase_enc = ?,
+                   clob_api_key_enc = NULL,
+                   clob_api_secret_enc = NULL,
+                   clob_api_passphrase_enc = NULL,
                    updated_at = ?
              WHERE user_id = ?
             """,
             (
                 wallet_address.lower(),
-                enc_proxy,
                 geo_status,
                 str(geoblock.get("ip") or ""),
                 str(geoblock.get("country") or ""),
                 str(geoblock.get("region") or ""),
                 now,
-                enc_key,
-                enc_sec,
-                enc_pass,
                 now,
                 uid,
             ),
@@ -1048,9 +1039,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    vault_key_path = Path(os.getenv("POLY_VAULT_KEY_PATH", "/root/sim_bots/poly_dashboard/data/.vault_key"))
-    vault_db_path = Path(os.getenv("POLY_VAULT_DB_PATH", "/root/sim_bots/poly_dashboard/data/users.db"))
     secrets_dir = Path(os.getenv("LIVE_SECRETS_DIR", "/root/live_bots/secrets"))
+    vault_key_path = Path(os.getenv("LIVE_VAULT_KEY_PATH", str(secrets_dir / ".live_vault_key")))
+    vault_db_path = Path(os.getenv("POLY_VAULT_DB_PATH", "/root/sim_bots/poly_dashboard/data/users.db"))
     proxy_env_path = Path(os.getenv("POLY_PROXY_ENV_PATH", "/root/sim_bots/.proxy.env"))
 
     expected_addr = (
@@ -1077,7 +1068,7 @@ def main(argv: list[str] | None = None) -> int:
     print("=" * 74)
 
     fernet, created_key = load_or_create_fernet(vault_key_path)
-    print(f"[1/5] Fernet Vault: {'создан новый .vault_key (0600)' if created_key else 'используется существующий .vault_key (0600)'}")
+    print(f"[1/5] Live Fernet Vault: {'создан новый .live_vault_key (0600)' if created_key else 'используется существующий .live_vault_key (0600)'}")
 
     proxy_url = read_proxy_url(proxy_env_path, vault_db_path, fernet)
     if not proxy_url:
@@ -1106,7 +1097,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.withdraw_to_eoa is not None:
         creds = load_live_credentials(
             vault_db_path=vault_db_path,
-            vault_key_path=vault_key_path,
+            live_vault_key_path=vault_key_path,
             secrets_dir=secrets_dir,
             proxy_env_path=proxy_env_path,
         )
@@ -1156,7 +1147,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.check_only:
         creds = load_live_credentials(
             vault_db_path=vault_db_path,
-            vault_key_path=vault_key_path,
+            live_vault_key_path=vault_key_path,
             secrets_dir=secrets_dir,
             proxy_env_path=proxy_env_path,
         )
@@ -1199,7 +1190,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.migrate_v2:
         creds = load_live_credentials(
             vault_db_path=vault_db_path,
-            vault_key_path=vault_key_path,
+            live_vault_key_path=vault_key_path,
             secrets_dir=secrets_dir,
             proxy_env_path=proxy_env_path,
         )
@@ -1280,7 +1271,7 @@ def main(argv: list[str] | None = None) -> int:
 
         reloaded = load_live_credentials(
             vault_db_path=vault_db_path,
-            vault_key_path=vault_key_path,
+            live_vault_key_path=vault_key_path,
             secrets_dir=secrets_dir,
             proxy_env_path=proxy_env_path,
         )

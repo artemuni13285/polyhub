@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import os
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -113,6 +116,8 @@ def create_app(
     require_auth_all: bool | None = None,
     cookie_secure: bool | None = None,
     login_rate_limiter: LoginRateLimiter | None = None,
+    allowed_origins: list[str] | None = None,
+    trusted_proxies: list[str] | None = None,
 ) -> FastAPI:
     is_prod = env_flag("POLYHUB_PROD_MODE", False) if prod_mode is None else bool(prod_mode)
     reg_disabled = (
@@ -232,22 +237,109 @@ def create_app(
         title="PolyHub — Центр управления ботами",
         version="1.0.0",
         lifespan=lifespan,
+        docs_url=None if is_prod else "/docs",
+        redoc_url=None if is_prod else "/redoc",
+        openapi_url=None if is_prod else "/openapi.json",
     )
 
-    allowed_origins_raw = os.getenv("POLYHUB_ALLOWED_ORIGINS", "").strip()
-    allowed_origins = [o.strip() for o in allowed_origins_raw.split(",") if o.strip()]
+    def _normalize_origin(raw: str | None) -> str:
+        s = (raw or "").strip()
+        if not s or s.lower() == "null":
+            return ""
+        try:
+            parsed = urlparse(s)
+        except Exception:
+            return ""
+        scheme = (parsed.scheme or "").lower()
+        netloc = (parsed.netloc or "").lower()
+        if scheme not in ("http", "https") or not netloc:
+            return ""
+        return f"{scheme}://{netloc}"
+
+    if allowed_origins is not None:
+        raw_origins = list(allowed_origins)
+    else:
+        allowed_origins_raw = os.getenv("POLYHUB_ALLOWED_ORIGINS", "").strip()
+        raw_origins = [o.strip() for o in allowed_origins_raw.split(",") if o.strip()]
+        pub_url = os.getenv("POLYHUB_PUBLIC_URL", "").strip()
+        if pub_url:
+            raw_origins.append(pub_url)
+
+    normalized_origins: list[str] = []
+    for o in raw_origins:
+        norm = _normalize_origin(o)
+        if norm and norm not in normalized_origins:
+            normalized_origins.append(norm)
+    if is_prod and not normalized_origins:
+        normalized_origins = ["https://poly.prod-n8n.ru"]
+    csrf_allowed_origins = frozenset(normalized_origins)
+    dev_origin_re = re.compile(r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$|^https?://testserver$")
+
+    # Trusted reverse proxies for X-Forwarded-For unwinding (NEVER accept '*' — P1-9)
+    raw_proxies = (
+        list(trusted_proxies)
+        if trusted_proxies is not None
+        else [
+            p.strip()
+            for p in (os.getenv("FORWARDED_ALLOW_IPS") or os.getenv("POLYHUB_TRUSTED_PROXIES") or "127.0.0.1,::1,172.28.0.2").split(",")
+            if p.strip()
+        ]
+    )
+    trusted_proxy_networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for entry in raw_proxies:
+        if entry == "*":
+            continue
+        try:
+            trusted_proxy_networks.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError:
+            continue
+
+    def _is_trusted_proxy_ip(host: str) -> bool:
+        h = (host or "").strip()
+        if not h:
+            return False
+        if h == "testclient":
+            return True
+        try:
+            ip_obj = ipaddress.ip_address(h)
+        except ValueError:
+            return False
+        return any(ip_obj in net for net in trusted_proxy_networks)
+
+    def _is_origin_allowed(origin: str) -> bool:
+        if not origin:
+            return False
+        if origin in csrf_allowed_origins:
+            return True
+        if not is_prod and dev_origin_re.match(origin):
+            return True
+        return False
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=allowed_origins,
-        allow_origin_regex=r"^http://(127\.0\.0\.1|localhost):\d+$",
+        allow_origins=normalized_origins,
+        allow_origin_regex=None if is_prod else r"^http://(127\.0\.0\.1|localhost):\d+$",
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "Authorization", "X-Requested-With", "X-PolyHub-CSRF"],
     )
 
     @app.middleware("http")
     async def security_headers_middleware(request: Request, call_next):
+        if request.method.upper() in ("POST", "PUT", "PATCH", "DELETE"):
+            raw_origin = request.headers.get("origin")
+            raw_referer = request.headers.get("referer")
+            if raw_origin is not None:
+                norm_origin = _normalize_origin(raw_origin)
+                if not _is_origin_allowed(norm_origin):
+                    return JSONResponse({"detail": "csrf_origin_forbidden"}, status_code=403)
+            elif raw_referer is not None:
+                norm_ref = _normalize_origin(raw_referer)
+                if not _is_origin_allowed(norm_ref):
+                    return JSONResponse({"detail": "csrf_referer_forbidden"}, status_code=403)
+            elif is_prod:
+                return JSONResponse({"detail": "csrf_origin_required"}, status_code=403)
+
         resp = await call_next(request)
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
         resp.headers.setdefault("X-Frame-Options", "DENY")
@@ -268,15 +360,29 @@ def create_app(
     app.state.wallet = wallet
 
     def _client_ip(request: Request) -> str:
-        xff = (request.headers.get("x-forwarded-for") or "").strip()
-        if xff:
-            first = xff.split(",")[0].strip()
-            if first:
-                return first
-        xri = (request.headers.get("x-real-ip") or "").strip()
-        if xri:
-            return xri
-        return request.client.host if request.client else "127.0.0.1"
+        peer = (request.client.host if request.client else "").strip()
+        # Only honor forwarded headers when direct peer is an explicitly trusted reverse proxy (P1-9).
+        # Walk X-Forwarded-For right-to-left so client-spoofed leftmost entries cannot bypass rate limiting.
+        if _is_trusted_proxy_ip(peer):
+            xff = (request.headers.get("x-forwarded-for") or "").strip()
+            if xff:
+                parts = [p.strip() for p in xff.split(",") if p.strip()]
+                for candidate in reversed(parts):
+                    try:
+                        ip_obj = ipaddress.ip_address(candidate)
+                    except ValueError:
+                        continue
+                    if not any(ip_obj in net for net in trusted_proxy_networks):
+                        return str(ip_obj)
+                if parts:
+                    return parts[-1]
+            xri = (request.headers.get("x-real-ip") or "").strip()
+            if xri:
+                try:
+                    return str(ipaddress.ip_address(xri))
+                except ValueError:
+                    pass
+        return peer or "127.0.0.1"
 
     def _extract_token(request: Request) -> str | None:
         header = request.headers.get("Authorization") or ""
@@ -297,7 +403,7 @@ def create_app(
             value=token,
             httponly=True,
             secure=is_https,
-            samesite="lax",
+            samesite="strict",
             max_age=SESSION_TTL_DAYS * 86400,
             path="/",
         )
@@ -307,6 +413,12 @@ def create_app(
         if res is None:
             raise HTTPException(status_code=401, detail="not_authenticated")
         return res
+
+    def _require_owner(request: Request) -> tuple[dict[str, Any], dict[str, Any]]:
+        session, user = _require_auth(request)
+        if str(user.get("role") or "viewer").lower() != "owner":
+            raise HTTPException(status_code=403, detail="owner_role_required")
+        return session, user
 
     @app.get("/api/auth/config")
     async def api_auth_config() -> dict[str, Any]:
@@ -347,8 +459,14 @@ def create_app(
     @app.post("/api/auth/login")
     async def api_auth_login(body: LoginRequest, request: Request, response: Response) -> dict[str, Any]:
         client_ip = _client_ip(request)
-        allowed, retry_after = rate_limiter.check(client_ip)
-        if not allowed:
+        norm_email = (body.email or "").strip().lower()
+        ip_key = f"ip:{client_ip}"
+        email_key = f"email:{norm_email}" if norm_email else ""
+
+        ip_allowed, ip_retry = rate_limiter.check(ip_key)
+        email_allowed, email_retry = rate_limiter.check(email_key) if email_key else (True, 0)
+        if not ip_allowed or not email_allowed:
+            retry_after = max(ip_retry, email_retry, 1)
             raise HTTPException(
                 status_code=429,
                 detail="rate_limited",
@@ -356,9 +474,13 @@ def create_app(
             )
         user = auth.authenticate(body.email, body.password)
         if user is None:
-            rate_limiter.record_failure(client_ip)
+            rate_limiter.record_failure(ip_key)
+            if email_key:
+                rate_limiter.record_failure(email_key)
             raise HTTPException(status_code=401, detail="invalid_credentials")
-        rate_limiter.reset(client_ip)
+        rate_limiter.reset(ip_key)
+        if email_key:
+            rate_limiter.reset(email_key)
         token, session = auth.create_session(
             user["id"],
             user_agent=request.headers.get("User-Agent"),
@@ -389,7 +511,7 @@ def create_app(
             path="/",
             httponly=True,
             secure=secure_cookie_default,
-            samesite="lax",
+            samesite="strict",
         )
         return {"ok": True}
 
@@ -458,7 +580,7 @@ def create_app(
 
     @app.post("/api/wallet/connect")
     async def api_wallet_connect(body: WalletConnectRequest, request: Request) -> dict[str, Any]:
-        _session, user = _require_auth(request)
+        _session, user = _require_owner(request)
         try:
             data = await wallet.connect_wallet(
                 user["id"],
@@ -471,13 +593,13 @@ def create_app(
 
     @app.post("/api/wallet/disconnect")
     async def api_wallet_disconnect(request: Request) -> dict[str, Any]:
-        _session, user = _require_auth(request)
+        _session, user = _require_owner(request)
         data = await wallet.disconnect_wallet(user["id"])
         return {"ok": True, "wallet": data}
 
     @app.post("/api/wallet/check-proxy")
     async def api_wallet_check_proxy(body: WalletProxyCheckRequest, request: Request) -> dict[str, Any]:
-        _session, user = _require_auth(request)
+        _session, user = _require_owner(request)
         try:
             res = await wallet.check_and_save_proxy(
                 user["id"],
@@ -491,7 +613,7 @@ def create_app(
 
     @app.patch("/api/wallet/limits")
     async def api_wallet_limits(body: WalletLimitsRequest, request: Request) -> dict[str, Any]:
-        _session, user = _require_auth(request)
+        _session, user = _require_owner(request)
         try:
             data = await wallet.update_limits_and_mode(
                 user["id"],
@@ -510,7 +632,7 @@ def create_app(
 
     @app.post("/api/wallet/credentials")
     async def api_wallet_credentials(body: WalletCredentialsRequest, request: Request) -> dict[str, Any]:
-        _session, user = _require_auth(request)
+        _session, user = _require_owner(request)
         try:
             data = await wallet.save_clob_credentials(
                 user["id"],
@@ -524,7 +646,7 @@ def create_app(
 
     @app.delete("/api/wallet/credentials")
     async def api_wallet_credentials_delete(request: Request) -> dict[str, Any]:
-        _session, user = _require_auth(request)
+        _session, user = _require_owner(request)
         data = await wallet.delete_clob_credentials(user["id"])
         return {"ok": True, "wallet": data}
 
@@ -683,7 +805,7 @@ def create_app(
         body: BotSettingsUpdateRequest,
         request: Request,
     ) -> dict[str, Any]:
-        _session, user = _require_auth(request)
+        _session, user = _require_owner(request)
         user_label = f"{user.get('first_name', '')} {user.get('last_name', '')}".strip() or str(
             user.get("email") or "user"
         )
@@ -700,6 +822,8 @@ def create_app(
             return res
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except RuntimeError as exc:
@@ -712,7 +836,7 @@ def create_app(
         body: WhaleToggleRequest,
         request: Request,
     ) -> dict[str, Any]:
-        _session, user = _require_auth(request)
+        _session, user = _require_owner(request)
         user_label = f"{user.get('first_name', '')} {user.get('last_name', '')}".strip() or str(
             user.get("email") or "user"
         )
@@ -732,6 +856,8 @@ def create_app(
             }
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except RuntimeError as exc:
@@ -739,12 +865,14 @@ def create_app(
 
     @app.post("/api/bots/{bot_id}/pause")
     async def api_pause_bot(bot_id: str, request: Request) -> dict[str, Any]:
-        if auth_required_all:
-            _require_auth(request)
+        if auth_required_all or reg.get_bot_env(bot_id) == "live" or _extract_token(request) is not None:
+            _require_owner(request)
         try:
             return await mgr.toggle_bot(bot_id, "pause")
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except RuntimeError as exc:
@@ -752,12 +880,14 @@ def create_app(
 
     @app.post("/api/bots/{bot_id}/resume")
     async def api_resume_bot(bot_id: str, request: Request) -> dict[str, Any]:
-        if auth_required_all:
-            _require_auth(request)
+        if auth_required_all or reg.get_bot_env(bot_id) == "live" or _extract_token(request) is not None:
+            _require_owner(request)
         try:
             return await mgr.toggle_bot(bot_id, "resume")
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except RuntimeError as exc:
@@ -878,6 +1008,8 @@ def create_app(
 
         dist_root = FRONTEND_DIST.resolve()
         clean_path = full_path.lstrip("/")
+        if is_prod and clean_path in ("docs", "docs/oauth2-redirect", "redoc", "openapi.json"):
+            return JSONResponse({"detail": "Not found"}, status_code=404)
         if clean_path:
             candidate = (FRONTEND_DIST / clean_path).resolve()
             is_inside_dist = candidate == dist_root or dist_root in candidate.parents

@@ -14,8 +14,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .auth import DEFAULT_USERS_DB_PATH
-from .registry import BotRegistry
-from .ssh_client import _run_ssh_sync
+from .control_bridge_client import DashboardControlBridgeClient
+from .registry import BotRegistry, normalize_env
+from .ssh_client import _run_local_sync, _run_ssh_sync
 
 logger = logging.getLogger("poly_dashboard.bot_settings")
 
@@ -888,11 +889,18 @@ class BotSettingsManager:
         db_path: Path | str = DEFAULT_USERS_DB_PATH,
         ssh_runner: Callable[..., tuple[int, str, str, int]] = _run_ssh_sync,
         cache_ttl_sec: float = SETTINGS_CACHE_TTL_SEC,
+        control_bridge: DashboardControlBridgeClient | None = None,
     ) -> None:
         self.registry = registry
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._ssh_runner = ssh_runner
+        self._exec_mode = "local" if self._ssh_runner is _run_local_sync else "ssh"
+        self._control_bridge = (
+            control_bridge
+            if control_bridge is not None
+            else (DashboardControlBridgeClient.from_env() if self._exec_mode == "local" else None)
+        )
         self._cache_ttl = cache_ttl_sec
         self._cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._lock = asyncio.Lock()
@@ -941,8 +949,10 @@ class BotSettingsManager:
         container_name = str(bot.get("container_name") or "").strip()
         if container_name and not SAFE_CONTAINER_RE.match(container_name):
             raise ValueError(f"unsafe_container_name:{container_name}")
+        bot_env = normalize_env(bot.get("env"))
         return {
             "bot_id": bot_id,
+            "env": bot_env,
             "module_type": module_type,
             "config_path": config_path,
             "container_name": container_name,
@@ -1073,6 +1083,17 @@ class BotSettingsManager:
         user_label: str = "",
     ) -> dict[str, Any]:
         meta = self._resolve_bot_meta(bot_id)
+        if meta["env"] == "live":
+            if restart_container:
+                raise PermissionError("live_restart_disabled_in_dashboard")
+            if self._exec_mode == "local":
+                raise PermissionError("live_config_readonly")
+
+        effective_restart = bool(restart_container)
+        restart_note_override = ""
+        if effective_restart and self._exec_mode == "local" and not Path("/var/run/docker.sock").exists():
+            effective_restart = False
+            restart_note_override = "Container restart disabled (docker.sock removed from hardened dashboard)"
 
         async with self._lock:
             # Always read live remote config before applying patch so we never overwrite stale data
@@ -1080,7 +1101,7 @@ class BotSettingsManager:
             _, current_ui = extract_ui_settings(meta["module_type"], raw_cfg)
             _, patch_map, changed = validate_settings_patch(meta["module_type"], values, current_ui)
 
-            if not changed and not restart_container:
+            if not changed and not effective_restart:
                 fields, cur_vals = extract_ui_settings(meta["module_type"], raw_cfg)
                 return {
                     "ok": True,
@@ -1094,7 +1115,7 @@ class BotSettingsManager:
                     "changed": {},
                     "backup_path": "",
                     "restarted": False,
-                    "restart_message": "no_changes",
+                    "restart_message": restart_note_override or "no_changes",
                     "audit_log": self.get_recent_audit(bot_id, limit=5),
                     "updated_at": utc_now_iso(),
                 }
@@ -1104,7 +1125,7 @@ class BotSettingsManager:
                 {
                     "config_path": meta["config_path"],
                     "updates": patch_map,
-                    "restart_container": bool(restart_container),
+                    "restart_container": effective_restart,
                     "container_name": meta["container_name"],
                 }
             )
@@ -1128,7 +1149,7 @@ class BotSettingsManager:
             self._cache[bot_id] = (time.time(), new_cfg)
             backup_path = str(res.get("backup_path") or "")
             restarted = bool(res.get("restarted", False))
-            restart_msg = str(res.get("restart_message") or "")
+            restart_msg = restart_note_override or str(res.get("restart_message") or "")
 
             self._record_audit(
                 user_id=user_id,
@@ -1181,33 +1202,38 @@ class BotSettingsManager:
             raise ValueError(f"unsafe_db_path:{db_path}")
 
         async with self._lock:
-            ssh_host = self.registry.get_ssh_host()
-            req_payload = json.dumps(
-                {
-                    "config_path": meta["config_path"],
-                    "db_path": db_path,
-                    "address": addr,
-                    "is_active": bool(is_active),
-                }
-            )
-            rc, stdout, stderr, _ = await asyncio.to_thread(
-                self._ssh_runner,
-                ssh_host,
-                _REMOTE_TOGGLE_WHALE_CMD,
-                req_payload,
-                25.0,
-            )
-            if rc != 0:
-                raise RuntimeError(f"ssh_whale_toggle_failed (rc={rc}): {(stderr or stdout).strip()[:220]}")
-            try:
-                res = json.loads(stdout)
-            except json.JSONDecodeError as exc:
-                raise RuntimeError(f"invalid_remote_whale_json: {stdout[:180]}") from exc
-            if not res.get("ok"):
-                err_code = str(res.get("error") or "whale_toggle_error")
-                if err_code.startswith("whale_not_found:"):
-                    raise LookupError(err_code)
-                raise RuntimeError(err_code)
+            if self._control_bridge is not None and self._control_bridge.is_configured():
+                res = await self._control_bridge.toggle_whale(bot_id, addr, bool(is_active))
+            elif self._exec_mode == "local" and meta["env"] == "live":
+                raise RuntimeError("control_bridge_unavailable_for_live_whale_toggle")
+            else:
+                ssh_host = self.registry.get_ssh_host()
+                req_payload = json.dumps(
+                    {
+                        "config_path": meta["config_path"],
+                        "db_path": db_path,
+                        "address": addr,
+                        "is_active": bool(is_active),
+                    }
+                )
+                rc, stdout, stderr, _ = await asyncio.to_thread(
+                    self._ssh_runner,
+                    ssh_host,
+                    _REMOTE_TOGGLE_WHALE_CMD,
+                    req_payload,
+                    25.0,
+                )
+                if rc != 0:
+                    raise RuntimeError(f"ssh_whale_toggle_failed (rc={rc}): {(stderr or stdout).strip()[:220]}")
+                try:
+                    res = json.loads(stdout)
+                except json.JSONDecodeError as exc:
+                    raise RuntimeError(f"invalid_remote_whale_json: {stdout[:180]}") from exc
+                if not res.get("ok"):
+                    err_code = str(res.get("error") or "whale_toggle_error")
+                    if err_code.startswith("whale_not_found:"):
+                        raise LookupError(err_code)
+                    raise RuntimeError(err_code)
 
             self._cache.pop(bot_id, None)
             self._record_audit(
