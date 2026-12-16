@@ -406,6 +406,7 @@ export interface BotData {
   analytics?: {
     pnl_series: PnlSeriesPoint[];
     daily_activity: DailyActivityPoint[];
+    mtm_history?: MtmHistoryPoint[];
   };
   open_positions: PositionItem[];
   closed_positions: PositionItem[];
@@ -427,6 +428,13 @@ export interface UnifiedEvent {
   pnl_usd: number | null;
   note: string;
   url?: string;
+}
+
+export interface MtmHistoryPoint {
+  ts_utc: string;
+  realized_pnl: number;
+  unrealized_mtm: number;
+  total_mtm_pnl: number;
 }
 
 export interface PnlSeriesPoint {
@@ -536,6 +544,7 @@ export interface DashboardSnapshot {
   analytics: {
     pnl_series: PnlSeriesPoint[];
     daily_activity: DailyActivityPoint[];
+    mtm_history?: MtmHistoryPoint[];
   };
   bots: BotData[];
   archived_bots?: ArchivedBotSummary[];

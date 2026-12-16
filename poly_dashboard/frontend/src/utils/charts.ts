@@ -2,6 +2,7 @@ import type {
   BotData,
   DailyActivityPoint,
   DashboardSnapshot,
+  MtmHistoryPoint,
   PnlSeriesPoint,
   UnifiedEvent,
 } from '../types';
@@ -11,8 +12,11 @@ export type ChartPeriod = 'today' | '24h' | '7d' | '30d' | 'all';
 export interface ProfitCurvePoint {
   label: string;
   tooltipLabel: string;
-  mtmPnl: number;
+  mtmPnl: number | null;
   realizedPnl: number;
+  unrealizedMtm: number | null;
+  hasMtmSnapshot: boolean;
+  timestampUtc?: string;
   eventNote?: string;
   isLive?: boolean;
 }
@@ -409,9 +413,42 @@ function formatEventDelta(pnl: number): string {
   return pnl < 0 ? `-$${abs}` : `+$${abs}`;
 }
 
-function smoothstep(x: number): number {
-  const t = Math.max(0, Math.min(1, x));
-  return t * t * (3 - 2 * t);
+interface ParsedMtmSnapshot {
+  ms: number;
+  tsUtc: string;
+  realizedPnl: number;
+  unrealizedMtm: number;
+  totalMtmPnl: number;
+}
+
+function parseMtmHistory(
+  rawHistory: MtmHistoryPoint[] | undefined,
+  nowMs: number
+): ParsedMtmSnapshot[] {
+  const out: ParsedMtmSnapshot[] = [];
+  for (const row of rawHistory || []) {
+    if (!row || !row.ts_utc) continue;
+    const ms = parseIsoMs(row.ts_utc);
+    if (ms === null || ms > nowMs) continue;
+    const realized = Number(Number(row.realized_pnl ?? 0).toFixed(2));
+    const unrealized = Number(Number(row.unrealized_mtm ?? 0).toFixed(2));
+    const totalRaw =
+      row.total_mtm_pnl !== null && row.total_mtm_pnl !== undefined
+        ? Number(row.total_mtm_pnl)
+        : realized + unrealized;
+    if (!Number.isFinite(realized) || !Number.isFinite(unrealized) || !Number.isFinite(totalRaw)) {
+      continue;
+    }
+    out.push({
+      ms,
+      tsUtc: new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z'),
+      realizedPnl: realized,
+      unrealizedMtm: unrealized,
+      totalMtmPnl: Number(totalRaw.toFixed(2)),
+    });
+  }
+  out.sort((a, b) => a.ms - b.ms);
+  return out;
 }
 
 /**
@@ -570,6 +607,7 @@ interface ProfitWindowCoreInput {
   buyTimestamps: number[];
   realizedCloses: RealizedCloseEvent[];
   dailySeries: PnlSeriesPoint[];
+  mtmHistory?: MtmHistoryPoint[];
 }
 
 function buildProfitWindowCore(
@@ -588,12 +626,23 @@ function buildProfitWindowCore(
     buyTimestamps,
     realizedCloses,
     dailySeries,
+    mtmHistory,
   } = input;
 
   const todayKey = getTzDateKey(nowMs, timezone);
+  const currentUnrealizedPnl = Number((currentMtmPnl - currentRealizedPnl).toFixed(2));
+
+  const mtmSnaps = parseMtmHistory(mtmHistory, nowMs);
+  const firstMtmMs: number | null = mtmSnaps.length > 0 ? mtmSnaps[0].ms : null;
+
+  // Last recorded real MTM snapshot per local calendar day (in user's timezone)
+  const lastMtmByLocalDay = new Map<string, ParsedMtmSnapshot>();
+  for (const snap of mtmSnaps) {
+    lastMtmByLocalDay.set(getTzDateKey(snap.ms, timezone), snap);
+  }
 
   // Only include daily rows with actual trading activity (skip-only days do NOT count as trades!)
-  const dailyByDate = new Map<string, { realized: number; mtm: number }>();
+  const dailyRealizedByDate = new Map<string, number>();
   const sortedDailyDates: string[] = [];
   for (const row of dailySeries) {
     if (!row.date) continue;
@@ -603,19 +652,26 @@ function buildProfitWindowCore(
       Math.abs(Number(row.realized_pnl_usd || 0)) > 0.004 ||
       Math.abs(Number(row.mtm_pnl_usd || 0)) > 0.004;
     if (!hasRowActivity) continue;
-    dailyByDate.set(row.date, {
-      realized: Number(row.realized_pnl_usd.toFixed(2)),
-      mtm: Number(row.mtm_pnl_usd.toFixed(2)),
-    });
+    dailyRealizedByDate.set(row.date, Number(row.realized_pnl_usd.toFixed(2)));
     sortedDailyDates.push(row.date);
   }
   sortedDailyDates.sort();
+
+  const nonZeroMtmTs = mtmSnaps
+    .filter(
+      (s) =>
+        Math.abs(s.realizedPnl) > 0.004 ||
+        Math.abs(s.unrealizedMtm) > 0.004 ||
+        Math.abs(s.totalMtmPnl) > 0.004
+    )
+    .map((s) => s.ms);
 
   const hasActivity =
     openHolds.length > 0 ||
     buyTimestamps.length > 0 ||
     realizedCloses.length > 0 ||
     sortedDailyDates.length > 0 ||
+    nonZeroMtmTs.length > 0 ||
     Math.abs(currentRealizedPnl) > 0.004 ||
     Math.abs(currentMtmPnl) > 0.004;
 
@@ -623,6 +679,7 @@ function buildProfitWindowCore(
     ...buyTimestamps,
     ...realizedCloses.map((r) => r.ms),
     ...openHolds.map((o) => o.openMs),
+    ...nonZeroMtmTs,
   ];
   const earliestEventMs =
     allTradeTs.length > 0 ? Math.min(...allTradeTs) : nowMs - 4 * 3600 * 1000;
@@ -640,40 +697,33 @@ function buildProfitWindowCore(
   const preEventsRealizedBase = Math.abs(realizedDiff) > 0.15 ? realizedDiff : 0;
   const tinyRoundingOffset = Math.abs(realizedDiff) <= 0.15 ? realizedDiff : 0;
 
-  const openSumRaw = openHolds.reduce((acc, o) => acc + o.unreal, 0);
-  const targetUnreal = currentMtmPnl - currentRealizedPnl;
-  const unrealScale = Math.abs(openSumRaw) > 0.01 ? targetUnreal / openSumRaw : 0;
-
-  const evaluateDailyLookup = (
+  const evaluateDailyRealizedLookup = (
     dateKey: string,
     strictPriorDay = false
-  ): { realized: number; mtm: number } | null => {
-    if (!strictPriorDay && dailyByDate.has(dateKey)) return dailyByDate.get(dateKey)!;
+  ): number | null => {
+    if (!strictPriorDay && dailyRealizedByDate.has(dateKey)) {
+      return dailyRealizedByDate.get(dateKey)!;
+    }
     let lastPrior: string | null = null;
     for (const d of sortedDailyDates) {
       if (strictPriorDay ? d < dateKey : d <= dateKey) lastPrior = d;
       else break;
     }
-    if (lastPrior !== null) return dailyByDate.get(lastPrior)!;
+    if (lastPrior !== null) return dailyRealizedByDate.get(lastPrior)!;
     return null;
   };
 
-  const evaluateAtMs = (
-    tsMs: number,
-    strictBefore = false
-  ): { realizedPnl: number; mtmPnl: number } => {
-    if (!hasActivity) return { realizedPnl: 0, mtmPnl: 0 };
+  const evaluateRealizedAtMs = (tsMs: number, strictBefore = false): number => {
+    if (!hasActivity) return 0;
     if (!strictBefore && tsMs >= nowMs) {
-      return { realizedPnl: currentRealizedPnl, mtmPnl: currentMtmPnl };
+      return currentRealizedPnl;
     }
     if (tsMs < earliestOverallMs) {
-      return { realizedPnl: 0, mtmPnl: 0 };
+      return 0;
     }
     if (tsMs < earliestEventMs) {
-      // Never project current-day end-of-day MTM backward onto hours before the first trade
-      const prior = evaluateDailyLookup(getTzDateKey(tsMs, 'UTC'), true);
-      if (prior) return { realizedPnl: prior.realized, mtmPnl: prior.mtm };
-      return { realizedPnl: 0, mtmPnl: 0 };
+      const prior = evaluateDailyRealizedLookup(getTzDateKey(tsMs, 'UTC'), true);
+      return prior !== null ? prior : 0;
     }
 
     let realizedAtTs = preEventsRealizedBase;
@@ -691,43 +741,73 @@ function buildProfitWindowCore(
     ) {
       realizedAtTs += tinyRoundingOffset;
     }
-
-    let unrealAtTs = 0;
-    if (openHolds.length > 0 && Math.abs(openSumRaw) > 0.01) {
-      for (const o of openHolds) {
-        if (tsMs >= o.openMs) {
-          const holdFrac = (tsMs - o.openMs) / Math.max(60_000, nowMs - o.openMs);
-          unrealAtTs += o.unreal * unrealScale * smoothstep(holdFrac);
-        }
-      }
-    } else if (Math.abs(targetUnreal) > 0.01) {
-      const globalFrac = (tsMs - earliestEventMs) / Math.max(1, nowMs - earliestEventMs);
-      unrealAtTs = targetUnreal * smoothstep(globalFrac);
-    }
-
-    return {
-      realizedPnl: Number(realizedAtTs.toFixed(2)),
-      mtmPnl: Number((realizedAtTs + unrealAtTs).toFixed(2)),
-    };
+    return Number(realizedAtTs.toFixed(2));
   };
 
-  const evaluateCalendarDayEnd = (dateKey: string): { realizedPnl: number; mtmPnl: number } => {
-    if (!hasActivity) return { realizedPnl: 0, mtmPnl: 0 };
+  const evaluateCalendarDayEndRealized = (dateKey: string): number => {
+    if (!hasActivity) return 0;
     if (dateKey >= todayKey) {
-      return { realizedPnl: currentRealizedPnl, mtmPnl: currentMtmPnl };
+      return currentRealizedPnl;
     }
     const dayEndMs = getTzDayEndMs(dateKey, timezone);
     if (dayEndMs < earliestOverallMs) {
-      return { realizedPnl: 0, mtmPnl: 0 };
+      return 0;
     }
     if (dayEndMs >= earliestEventMs) {
-      return evaluateAtMs(dayEndMs);
+      return evaluateRealizedAtMs(dayEndMs);
     }
-    const fromDaily = evaluateDailyLookup(dateKey);
-    if (fromDaily) {
-      return { realizedPnl: fromDaily.realized, mtmPnl: fromDaily.mtm };
+    const fromDaily = evaluateDailyRealizedLookup(dateKey);
+    return fromDaily !== null ? fromDaily : 0;
+  };
+
+  const latestMtmAtOrBefore = (tsMs: number): ParsedMtmSnapshot | null => {
+    if (firstMtmMs === null || tsMs < firstMtmMs) return null;
+    let chosen: ParsedMtmSnapshot | null = null;
+    for (const snap of mtmSnaps) {
+      if (snap.ms <= tsMs) chosen = snap;
+      else break;
     }
-    return { realizedPnl: 0, mtmPnl: 0 };
+    return chosen;
+  };
+
+  const evaluateIntradayMtm = (
+    nodeMs: number,
+    nodeKind: string,
+    nodeMtmSnap: ParsedMtmSnapshot | undefined,
+    absRealized: number,
+    isFirst: boolean,
+    isLast: boolean
+  ): { absMtm: number | null; unrealizedMtm: number | null; hasMtmSnapshot: boolean } => {
+    if (!hasActivity) {
+      return { absMtm: 0, unrealizedMtm: 0, hasMtmSnapshot: false };
+    }
+    if (isLast) {
+      return {
+        absMtm: currentMtmPnl,
+        unrealizedMtm: currentUnrealizedPnl,
+        hasMtmSnapshot: true,
+      };
+    }
+    if (nodeMtmSnap) {
+      return {
+        absMtm: nodeMtmSnap.totalMtmPnl,
+        unrealizedMtm: nodeMtmSnap.unrealizedMtm,
+        hasMtmSnapshot: true,
+      };
+    }
+    if (firstMtmMs === null || nodeMs < firstMtmMs) {
+      return { absMtm: null, unrealizedMtm: null, hasMtmSnapshot: false };
+    }
+    const prevSnap = latestMtmAtOrBefore(nodeMs);
+    if (!prevSnap) {
+      return { absMtm: null, unrealizedMtm: null, hasMtmSnapshot: false };
+    }
+    const absMtm = prevSnap.totalMtmPnl;
+    const unreal =
+      isFirst || nodeKind === 'grid'
+        ? prevSnap.unrealizedMtm
+        : Number((absMtm - absRealized).toFixed(2));
+    return { absMtm, unrealizedMtm: unreal, hasMtmSnapshot: true };
   };
 
   const finalizeResult = (
@@ -750,18 +830,23 @@ function buildProfitWindowCore(
     };
   };
 
+  const toUtcIso = (ms: number): string => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
+
   // =========================================================================
   // MODE 0 & 1: 'today' (00:00 local Tomsk → Now) and '24h' (rolling 24h)
   // =========================================================================
   if (period === 'today' || period === '24h') {
     const windowStartMs =
       period === 'today' ? getTzDayStartMs(todayKey, timezone) : nowMs - 24 * 3600 * 1000;
-    const baseAtStart = evaluateAtMs(windowStartMs, true);
+    const baseRealized = evaluateRealizedAtMs(windowStartMs, true);
+    const baseMtmSnap = latestMtmAtOrBefore(windowStartMs);
+    const baseMtm = baseMtmSnap !== null ? baseMtmSnap.totalMtmPnl : baseRealized;
 
     interface IntradayNode {
       ms: number;
-      kind: 'start' | 'grid' | 'hold' | 'close' | 'now';
+      kind: 'start' | 'grid' | 'hold' | 'close' | 'mtm' | 'now';
       eventNotes: string[];
+      mtmSnap?: ParsedMtmSnapshot;
     }
 
     const groupedCloses: Array<{ ms: number; notes: string[] }> = [];
@@ -779,6 +864,8 @@ function buildProfitWindowCore(
       }
     }
 
+    const windowMtmSnaps = mtmSnaps.filter((s) => s.ms >= windowStartMs && s.ms <= nowMs);
+
     const nodes: IntradayNode[] = [{ ms: windowStartMs, kind: 'start', eventNotes: [] }];
 
     const elapsedHours = Math.max(0, (nowMs - windowStartMs) / 3600000);
@@ -794,21 +881,9 @@ function buildProfitWindowCore(
 
     for (let ts = windowStartMs + stepMs; ts < nowMs - minTailGapMs; ts += stepMs) {
       const nearClose = groupedCloses.some((c) => Math.abs(c.ms - ts) < 25 * 60 * 1000);
-      if (!nearClose) {
+      const nearMtm = windowMtmSnaps.some((s) => Math.abs(s.ms - ts) < 25 * 60 * 1000);
+      if (!nearClose && !nearMtm) {
         nodes.push({ ms: ts, kind: 'grid', eventNotes: [] });
-      }
-    }
-
-    // If there are open positions started inside the window and no closes yet, add an entry anchor
-    if (groupedCloses.length === 0 && openHolds.length > 0) {
-      const firstOpenInWin = openHolds.find(
-        (o) => o.openMs > windowStartMs + 10 * 60 * 1000 && o.openMs < nowMs - 10 * 60 * 1000
-      );
-      if (
-        firstOpenInWin &&
-        !nodes.some((n) => Math.abs(n.ms - firstOpenInWin.openMs) < 15 * 60 * 1000)
-      ) {
-        nodes.push({ ms: firstOpenInWin.openMs, kind: 'grid', eventNotes: [] });
       }
     }
 
@@ -819,6 +894,23 @@ function buildProfitWindowCore(
         nodes.push({ ms: gc.ms, kind: 'close', eventNotes: gc.notes });
       }
     }
+
+    for (const snap of windowMtmSnaps) {
+      if (nowMs - snap.ms < 60_000) continue;
+      if (snap.ms - windowStartMs < 60_000) {
+        nodes[0].mtmSnap = snap;
+        continue;
+      }
+      const nearCloseNode = nodes.find(
+        (n) => n.kind === 'close' && Math.abs(n.ms - snap.ms) <= 60_000
+      );
+      if (nearCloseNode) {
+        nearCloseNode.mtmSnap = snap;
+      } else {
+        nodes.push({ ms: snap.ms, kind: 'mtm', eventNotes: [], mtmSnap: snap });
+      }
+    }
+
     nodes.push({ ms: nowMs, kind: 'now', eventNotes: [] });
     nodes.sort((a, b) => a.ms - b.ms);
 
@@ -832,11 +924,12 @@ function buildProfitWindowCore(
       if (
         cur.kind === 'now' &&
         prev &&
-        prev.kind === 'close' &&
-        cur.ms - prev.ms < 2 * 60 * 1000
+        (prev.kind === 'close' || prev.kind === 'mtm') &&
+        cur.ms - prev.ms < 60_000
       ) {
         prev.kind = 'now';
         prev.ms = nowMs;
+        prev.mtmSnap = undefined;
         continue;
       }
       enriched.push(cur);
@@ -845,14 +938,25 @@ function buildProfitWindowCore(
     const points: ProfitCurvePoint[] = enriched.map((node, idx) => {
       const isFirst = idx === 0;
       const isLast = idx === enriched.length - 1;
-      const val =
+      const absRealized =
         isFirst && node.eventNotes.length === 0
-          ? baseAtStart
+          ? baseRealized
           : isLast
-            ? { realizedPnl: currentRealizedPnl, mtmPnl: currentMtmPnl }
-            : evaluateAtMs(node.ms);
-      const relRealized = Number((val.realizedPnl - baseAtStart.realizedPnl).toFixed(2));
-      const relMtm = Number((val.mtmPnl - baseAtStart.mtmPnl).toFixed(2));
+            ? currentRealizedPnl
+            : !hasRealizedEvents && Math.abs(preEventsRealizedBase) <= 0.004 && node.mtmSnap
+              ? node.mtmSnap.realizedPnl
+              : evaluateRealizedAtMs(node.ms);
+      const mtmEval = evaluateIntradayMtm(
+        node.ms,
+        node.kind,
+        node.mtmSnap,
+        absRealized,
+        isFirst,
+        isLast
+      );
+      const relRealized = Number((absRealized - baseRealized).toFixed(2));
+      const relMtm =
+        mtmEval.absMtm !== null ? Number((mtmEval.absMtm - baseMtm).toFixed(2)) : null;
 
       return {
         label: isLast ? labels.now : formatAxisHHMM(node.ms, locale, timezone),
@@ -861,42 +965,73 @@ function buildProfitWindowCore(
           : formatTooltipTime(node.ms, locale, timezone),
         mtmPnl: relMtm,
         realizedPnl: relRealized,
+        unrealizedMtm: mtmEval.unrealizedMtm,
+        hasMtmSnapshot: mtmEval.hasMtmSnapshot,
+        timestampUtc: toUtcIso(node.ms),
         eventNote: node.eventNotes.length > 0 ? node.eventNotes.join(' · ') : undefined,
         isLive: isLast,
       };
     });
 
-    return finalizeResult(points, baseAtStart.realizedPnl, baseAtStart.mtmPnl);
+    return finalizeResult(points, baseRealized, baseMtm);
   }
 
   // =========================================================================
   // MODE 2 & 3: '7d' (7 calendar days) and '30d' (30 calendar days)
-  // All values strictly relative to the baseline at the start of the window
+  // Real MTM snapshots aggregated per local calendar day (last snapshot of day + live Now)
   // =========================================================================
   if (period === '7d' || period === '30d') {
     const dayCount = period === '7d' ? 7 : 30;
     const baselineDayKey = shiftIsoDate(todayKey, -dayCount);
-    const base = evaluateCalendarDayEnd(baselineDayKey);
+    const baseRealized = evaluateCalendarDayEndRealized(baselineDayKey);
+    const baseMtmSnap = latestMtmAtOrBefore(getTzDayEndMs(baselineDayKey, timezone));
+    const baseMtm = baseMtmSnap !== null ? baseMtmSnap.totalMtmPnl : baseRealized;
 
     const points: ProfitCurvePoint[] = [];
     for (let offset = dayCount - 1; offset >= 0; offset--) {
       const dateKey = shiftIsoDate(todayKey, -offset);
       const isLast = offset === 0;
       const shortDay = formatShortDay(dateKey, locale);
-      const val = isLast
-        ? { realizedPnl: currentRealizedPnl, mtmPnl: currentMtmPnl }
-        : evaluateCalendarDayEnd(dateKey);
+      const absRealized = isLast ? currentRealizedPnl : evaluateCalendarDayEndRealized(dateKey);
+      const pointMs = isLast ? nowMs : getTzDayEndMs(dateKey, timezone);
+
+      let absMtm: number | null;
+      let unrealizedMtm: number | null;
+      let hasMtmSnapshot: boolean;
+      if (!hasActivity) {
+        absMtm = 0;
+        unrealizedMtm = 0;
+        hasMtmSnapshot = false;
+      } else if (isLast) {
+        absMtm = currentMtmPnl;
+        unrealizedMtm = currentUnrealizedPnl;
+        hasMtmSnapshot = true;
+      } else {
+        const daySnap = lastMtmByLocalDay.get(dateKey);
+        if (daySnap) {
+          absMtm = daySnap.totalMtmPnl;
+          unrealizedMtm = daySnap.unrealizedMtm;
+          hasMtmSnapshot = true;
+        } else {
+          absMtm = null;
+          unrealizedMtm = null;
+          hasMtmSnapshot = false;
+        }
+      }
 
       points.push({
         label: isLast ? labels.now : shortDay,
         tooltipLabel: isLast ? `${labels.now} · ${shortDay}` : shortDay,
-        mtmPnl: Number((val.mtmPnl - base.mtmPnl).toFixed(2)),
-        realizedPnl: Number((val.realizedPnl - base.realizedPnl).toFixed(2)),
+        mtmPnl: absMtm !== null ? Number((absMtm - baseMtm).toFixed(2)) : null,
+        realizedPnl: Number((absRealized - baseRealized).toFixed(2)),
+        unrealizedMtm,
+        hasMtmSnapshot,
+        timestampUtc: toUtcIso(pointMs),
         isLive: isLast,
       });
     }
 
-    return finalizeResult(points, base.realizedPnl, base.mtmPnl);
+    return finalizeResult(points, baseRealized, baseMtm);
   }
 
   // =========================================================================
@@ -911,12 +1046,18 @@ function buildProfitWindowCore(
           tooltipLabel: `${labels.start} · ${formatTooltipTime(startMs, locale, timezone)}`,
           mtmPnl: 0,
           realizedPnl: 0,
+          unrealizedMtm: 0,
+          hasMtmSnapshot: false,
+          timestampUtc: toUtcIso(startMs),
         },
         {
           label: labels.now,
           tooltipLabel: `${labels.now} · ${formatTooltipTime(nowMs, locale, timezone)}`,
           mtmPnl: 0,
           realizedPnl: 0,
+          unrealizedMtm: 0,
+          hasMtmSnapshot: false,
+          timestampUtc: toUtcIso(nowMs),
           isLive: true,
         },
       ],
@@ -937,40 +1078,68 @@ function buildProfitWindowCore(
     );
     const points: ProfitCurvePoint[] = [];
     const startAnchorDate = shiftIsoDate(firstDateKey, -1);
+    const anchorSnap = lastMtmByLocalDay.get(startAnchorDate);
     points.push({
       label: labels.start,
       tooltipLabel: `${labels.start} · ${formatShortDay(startAnchorDate, locale)}`,
-      mtmPnl: 0,
+      mtmPnl: anchorSnap ? anchorSnap.totalMtmPnl : null,
       realizedPnl: 0,
+      unrealizedMtm: anchorSnap ? anchorSnap.unrealizedMtm : null,
+      hasMtmSnapshot: Boolean(anchorSnap),
+      timestampUtc: toUtcIso(getTzDayEndMs(startAnchorDate, timezone)),
     });
 
     for (let i = 0; i <= dayDiff; i++) {
       const dateKey = shiftIsoDate(firstDateKey, i);
       const isLast = i === dayDiff;
       const shortDay = formatShortDay(dateKey, locale);
-      const val = isLast
-        ? { realizedPnl: currentRealizedPnl, mtmPnl: currentMtmPnl }
-        : evaluateCalendarDayEnd(dateKey);
+      const absRealized = isLast ? currentRealizedPnl : evaluateCalendarDayEndRealized(dateKey);
+      const pointMs = isLast ? nowMs : getTzDayEndMs(dateKey, timezone);
+
+      let absMtm: number | null;
+      let unrealizedMtm: number | null;
+      let hasMtmSnapshot: boolean;
+      if (isLast) {
+        absMtm = currentMtmPnl;
+        unrealizedMtm = currentUnrealizedPnl;
+        hasMtmSnapshot = true;
+      } else {
+        const daySnap = lastMtmByLocalDay.get(dateKey);
+        if (daySnap) {
+          absMtm = daySnap.totalMtmPnl;
+          unrealizedMtm = daySnap.unrealizedMtm;
+          hasMtmSnapshot = true;
+        } else {
+          absMtm = null;
+          unrealizedMtm = null;
+          hasMtmSnapshot = false;
+        }
+      }
+
       points.push({
         label: isLast ? labels.now : shortDay,
         tooltipLabel: isLast ? `${labels.now} · ${shortDay}` : shortDay,
-        mtmPnl: val.mtmPnl,
-        realizedPnl: val.realizedPnl,
+        mtmPnl: absMtm,
+        realizedPnl: absRealized,
+        unrealizedMtm,
+        hasMtmSnapshot,
+        timestampUtc: toUtcIso(pointMs),
         isLive: isLast,
       });
     }
     return finalizeResult(points, 0, 0);
   }
 
-  // Short history (< 48h): detailed event-driven timeline from Start to Now
+  // Short history (< 48h): detailed event + real MTM timeline from Start to Now
   const startMs =
     earliestEventMs -
     Math.min(20 * 60 * 1000, Math.max(5 * 60 * 1000, (nowMs - earliestEventMs) * 0.04));
 
   interface TimelineNode {
     ms: number;
-    kind: 'start' | 'buy' | 'hold' | 'close' | 'now';
+    kind: 'start' | 'buy' | 'hold' | 'close' | 'mtm' | 'now';
     eventNotes: string[];
+    mtmSnap?: ParsedMtmSnapshot;
   }
 
   const nodes: TimelineNode[] = [{ ms: startMs, kind: 'start', eventNotes: [] }];
@@ -988,7 +1157,8 @@ function buildProfitWindowCore(
   }
   for (const ts of clusteredBuys) {
     const nearClose = realizedCloses.some((c) => Math.abs(c.ms - ts) < 15 * 60 * 1000);
-    if (!nearClose) nodes.push({ ms: ts, kind: 'buy', eventNotes: [] });
+    const nearMtm = mtmSnaps.some((s) => Math.abs(s.ms - ts) < 15 * 60 * 1000);
+    if (!nearClose && !nearMtm) nodes.push({ ms: ts, kind: 'buy', eventNotes: [] });
   }
 
   const groupedCloses: Array<{ ms: number; notes: string[] }> = [];
@@ -1008,6 +1178,21 @@ function buildProfitWindowCore(
   for (const gc of groupedCloses) {
     nodes.push({ ms: gc.ms, kind: 'close', eventNotes: gc.notes });
   }
+
+  for (const snap of mtmSnaps) {
+    if (snap.ms < startMs || nowMs - snap.ms < 60_000) continue;
+    const nearNode = nodes.find(
+      (n) =>
+        (n.kind === 'close' || n.kind === 'buy' || n.kind === 'start') &&
+        Math.abs(n.ms - snap.ms) <= 60_000
+    );
+    if (nearNode) {
+      nearNode.mtmSnap = snap;
+    } else {
+      nodes.push({ ms: snap.ms, kind: 'mtm', eventNotes: [], mtmSnap: snap });
+    }
+  }
+
   nodes.push({ ms: nowMs, kind: 'now', eventNotes: [] });
   nodes.sort((a, b) => a.ms - b.ms);
 
@@ -1022,11 +1207,12 @@ function buildProfitWindowCore(
     if (
       cur.kind === 'now' &&
       prev &&
-      prev.kind === 'close' &&
-      cur.ms - prev.ms < 2 * 60 * 1000
+      (prev.kind === 'close' || prev.kind === 'mtm') &&
+      cur.ms - prev.ms < 60_000
     ) {
       prev.kind = 'now';
       prev.ms = nowMs;
+      prev.mtmSnap = undefined;
       continue;
     }
     enrichedNodes.push(cur);
@@ -1035,31 +1221,40 @@ function buildProfitWindowCore(
   const points: ProfitCurvePoint[] = enrichedNodes.map((node, idx) => {
     const isFirst = idx === 0;
     const isLast = idx === enrichedNodes.length - 1;
-    if (isFirst) {
-      return {
-        label: labels.start,
-        tooltipLabel: `${labels.start} · ${formatTooltipTime(node.ms, locale, timezone)}`,
-        mtmPnl: 0,
-        realizedPnl: 0,
-      };
-    }
-    if (isLast) {
-      return {
-        label: labels.now,
-        tooltipLabel: `${labels.now} · ${formatTooltipTime(node.ms, locale, timezone)}`,
-        mtmPnl: currentMtmPnl,
-        realizedPnl: currentRealizedPnl,
-        eventNote: node.eventNotes.length > 0 ? node.eventNotes.join(' · ') : undefined,
-        isLive: true,
-      };
-    }
-    const val = evaluateAtMs(node.ms);
+    const absRealized = isFirst
+      ? 0
+      : isLast
+        ? currentRealizedPnl
+        : !hasRealizedEvents && Math.abs(preEventsRealizedBase) <= 0.004 && node.mtmSnap
+          ? node.mtmSnap.realizedPnl
+          : evaluateRealizedAtMs(node.ms);
+    const mtmEval = evaluateIntradayMtm(
+      node.ms,
+      node.kind,
+      node.mtmSnap,
+      absRealized,
+      isFirst,
+      isLast
+    );
+
     return {
-      label: formatAxisDateTime(node.ms, locale, timezone),
-      tooltipLabel: formatTooltipTime(node.ms, locale, timezone),
-      mtmPnl: val.mtmPnl,
-      realizedPnl: val.realizedPnl,
+      label: isFirst
+        ? labels.start
+        : isLast
+          ? labels.now
+          : formatAxisDateTime(node.ms, locale, timezone),
+      tooltipLabel: isFirst
+        ? `${labels.start} · ${formatTooltipTime(node.ms, locale, timezone)}`
+        : isLast
+          ? `${labels.now} · ${formatTooltipTime(node.ms, locale, timezone)}`
+          : formatTooltipTime(node.ms, locale, timezone),
+      mtmPnl: mtmEval.absMtm,
+      realizedPnl: absRealized,
+      unrealizedMtm: mtmEval.unrealizedMtm,
+      hasMtmSnapshot: mtmEval.hasMtmSnapshot,
+      timestampUtc: toUtcIso(node.ms),
       eventNote: node.eventNotes.length > 0 ? node.eventNotes.join(' · ') : undefined,
+      isLive: isLast || undefined,
     };
   });
 
@@ -1134,6 +1329,7 @@ export function buildPortfolioProfitWindow(
       buyTimestamps,
       realizedCloses,
       dailySeries: snapshot.analytics?.pnl_series || [],
+      mtmHistory: snapshot.analytics?.mtm_history || [],
     },
     labels,
     locale,
@@ -1209,6 +1405,7 @@ export function buildBotProfitWindow(
       buyTimestamps: bd.buys.map((b) => b.ms),
       realizedCloses: bd.realizedCloses,
       dailySeries,
+      mtmHistory: bot.analytics?.mtm_history || [],
     },
     labels,
     locale,
@@ -1534,11 +1731,13 @@ export function buildBotSparklineSeries(
   const bd = extractBotTradeData(bot, nowMs, events);
   const realizedCloses = bd.realizedCloses;
   const openHolds = bd.openHolds;
+  const mtmSnaps = parseMtmHistory(bot.analytics?.mtm_history, nowMs);
 
   const allTs: number[] = [
     ...realizedCloses.map((r) => r.ms),
     ...openHolds.map((o) => o.openMs),
     ...bd.buys.map((b) => b.ms),
+    ...mtmSnaps.map((s) => s.ms),
   ];
 
   if (allTs.length === 0 && (bot.sparkline?.length ?? 0) >= 2) {
@@ -1553,21 +1752,27 @@ export function buildBotSparklineSeries(
   const startMs = earliestMs - Math.min(20 * 60 * 1000, spanMs * 0.06);
 
   const checkpoints: number[] = [startMs, nowMs];
-  const anchorCount = 6;
-  for (let i = 1; i < anchorCount; i++) {
-    const ts = Math.round(startMs + ((nowMs - startMs) * i) / anchorCount);
-    const nearClose = realizedCloses.some((c) => Math.abs(c.ms - ts) < 12 * 60 * 1000);
-    if (!nearClose) checkpoints.push(ts);
-  }
   for (const rc of realizedCloses) {
     checkpoints.push(rc.ms);
   }
+  // Sample up to 24 real MTM snapshots evenly for a crisp sparkline
+  if (mtmSnaps.length > 0) {
+    const step = Math.max(1, Math.floor(mtmSnaps.length / 24));
+    for (let i = 0; i < mtmSnaps.length; i += step) {
+      checkpoints.push(mtmSnaps[i].ms);
+    }
+    checkpoints.push(mtmSnaps[mtmSnaps.length - 1].ms);
+  } else {
+    const anchorCount = 6;
+    for (let i = 1; i < anchorCount; i++) {
+      const ts = Math.round(startMs + ((nowMs - startMs) * i) / anchorCount);
+      const nearClose = realizedCloses.some((c) => Math.abs(c.ms - ts) < 12 * 60 * 1000);
+      if (!nearClose) checkpoints.push(ts);
+    }
+  }
 
   const uniqueTs = Array.from(new Set(checkpoints)).sort((a, b) => a - b);
-
-  const openRaw = openHolds.reduce((a, o) => a + o.unreal, 0);
-  const targetUnreal = m.mtm_equity_usd - m.initial_balance_usd - m.realized_pnl_usd;
-  const unrealScale = Math.abs(openRaw) > 0.01 ? targetUnreal / openRaw : 0;
+  const firstMtmMs = mtmSnaps.length > 0 ? mtmSnaps[0].ms : null;
 
   const points: StrategySparkPoint[] = uniqueTs.map((ts, idx) => {
     if (idx === 0) {
@@ -1577,27 +1782,28 @@ export function buildBotSparklineSeries(
       return { label: labels.now, value: Number(m.mtm_equity_usd.toFixed(2)) };
     }
 
+    if (firstMtmMs !== null && ts >= firstMtmMs) {
+      let chosen: ParsedMtmSnapshot | null = null;
+      for (const s of mtmSnaps) {
+        if (s.ms <= ts) chosen = s;
+        else break;
+      }
+      if (chosen) {
+        return {
+          label: new Date(ts).toISOString().slice(11, 16),
+          value: Number((base + chosen.totalMtmPnl).toFixed(2)),
+        };
+      }
+    }
+
     let rVal = 0;
     for (const r of realizedCloses) {
       if (r.ms <= ts) rVal += r.pnl;
     }
 
-    let uVal = 0;
-    if (openHolds.length > 0 && Math.abs(openRaw) > 0.01) {
-      for (const o of openHolds) {
-        if (ts >= o.openMs) {
-          const hf = (ts - o.openMs) / Math.max(60_000, nowMs - o.openMs);
-          uVal += o.unreal * unrealScale * smoothstep(hf);
-        }
-      }
-    } else if (Math.abs(targetUnreal) > 0.01) {
-      const frac = (ts - startMs) / Math.max(1, nowMs - startMs);
-      uVal = targetUnreal * smoothstep(frac);
-    }
-
     return {
       label: new Date(ts).toISOString().slice(11, 16),
-      value: Number((base + rVal + uVal).toFixed(2)),
+      value: Number((base + rVal).toFixed(2)),
     };
   });
 

@@ -21,9 +21,16 @@ from .assistant import AssistantService
 from .auth import AuthStore, LoginRateLimiter, SESSION_COOKIE_NAME, SESSION_TTL_DAYS, env_flag
 from .bot_history import build_bot_history, build_portfolio_history
 from .bot_settings import BotSettingsManager
+from .mtm_history import (
+    DEFAULT_RECORD_INTERVAL_SECONDS,
+    DEFAULT_RETENTION_DAYS,
+    MtmHistoryStore,
+)
 from .registry import BASE_DIR, BotRegistry, normalize_env
 from .ssh_client import TelemetryManager
 from .wallet import WalletStore, mask_proxy_url, utc_now_iso
+
+logger = logging.getLogger("poly_dashboard.app")
 
 
 class RegisterRequest(BaseModel):
@@ -110,6 +117,8 @@ def create_app(
     wallet_store: WalletStore | None = None,
     bot_settings_mgr: BotSettingsManager | None = None,
     assistant_service: AssistantService | None = None,
+    mtm_history_store: MtmHistoryStore | None = None,
+    mtm_record_interval_seconds: float | None = None,
     enable_background_refresh: bool = True,
     prod_mode: bool | None = None,
     disable_registration: bool | None = None,
@@ -222,13 +231,84 @@ def create_app(
     )
     assistant = assistant_service or AssistantService(db_path=auth.db_path)
 
+    if mtm_history_store is not None:
+        mtm_store = mtm_history_store
+    elif mgr.get_mtm_store() is not None:
+        mtm_store = mgr.get_mtm_store()  # type: ignore[assignment]
+    else:
+        mtm_env_path = os.getenv("POLYHUB_MTM_DB_PATH", "").strip()
+        mtm_db_path = Path(mtm_env_path) if mtm_env_path else (auth.db_path.parent / "mtm_history.db")
+        mtm_store = MtmHistoryStore(db_path=mtm_db_path, retention_days=DEFAULT_RETENTION_DAYS)
+    mgr.set_mtm_store(mtm_store)
+
+    mtm_interval_sec = (
+        max(1.0, float(mtm_record_interval_seconds))
+        if mtm_record_interval_seconds is not None
+        else max(
+            10.0,
+            float(
+                os.getenv("POLYHUB_MTM_INTERVAL_SEC", str(DEFAULT_RECORD_INTERVAL_SECONDS))
+                or DEFAULT_RECORD_INTERVAL_SECONDS
+            ),
+        )
+    )
+
+    mtm_stop_event = asyncio.Event()
+
+    async def _record_mtm_once(env_name: str) -> int:
+        meta = mgr.get_ssh_meta(env_name)
+        age = meta.get("cache_age_seconds")
+        snap = mgr.get_cached_snapshot(env_name)
+        if snap is None or age is None or age > 120:
+            snap = await mgr.refresh(force=False, env=env_name)
+        if not isinstance(snap, dict) or not snap.get("bots"):
+            return 0
+        return await asyncio.to_thread(mtm_store.record_snapshot, snap)
+
+    async def _mtm_recorder_loop() -> None:
+        recorded_initial: set[str] = set()
+        while not mtm_stop_event.is_set():
+            for env_name in ("live", "paper"):
+                if mtm_stop_event.is_set():
+                    break
+                try:
+                    written = await _record_mtm_once(env_name)
+                    if written > 0:
+                        recorded_initial.add(env_name)
+                        logger.info("Recorded %d MTM snapshots for env=%s", written, env_name)
+                except Exception as exc:
+                    logger.warning("MTM snapshot recorder (%s) error: %s", env_name, exc)
+            try:
+                pruned = await asyncio.to_thread(mtm_store.prune_older_than, DEFAULT_RETENTION_DAYS)
+                if pruned > 0:
+                    logger.info("Pruned %d MTM snapshots older than %d days", pruned, DEFAULT_RETENTION_DAYS)
+            except Exception as exc:
+                logger.warning("MTM snapshot retention cleanup error: %s", exc)
+
+            # Retry quickly at startup until both live and paper have recorded their initial snapshot
+            sleep_sec = min(15.0, mtm_interval_sec) if len(recorded_initial) < 2 else mtm_interval_sec
+            try:
+                await asyncio.wait_for(mtm_stop_event.wait(), timeout=sleep_sec)
+            except asyncio.TimeoutError:
+                continue
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        mtm_task: asyncio.Task[None] | None = None
         if enable_background_refresh:
+            mtm_stop_event.clear()
             await mgr.start()
+            mtm_task = asyncio.create_task(_mtm_recorder_loop(), name="poly_dashboard_mtm_recorder")
         try:
             yield
         finally:
+            if mtm_task is not None:
+                mtm_stop_event.set()
+                mtm_task.cancel()
+                try:
+                    await mtm_task
+                except asyncio.CancelledError:
+                    pass
             if enable_background_refresh:
                 await mgr.stop()
             await assistant.aclose()
@@ -358,6 +438,7 @@ def create_app(
     app.state.telemetry = mgr
     app.state.auth = auth
     app.state.wallet = wallet
+    app.state.mtm_history = mtm_store
 
     def _client_ip(request: Request) -> str:
         peer = (request.client.host if request.client else "").strip()
@@ -706,6 +787,7 @@ def create_app(
         if bot is None:
             raise HTTPException(status_code=404, detail=f"Bot '{bot_id}' not found in env '{target_env}'")
         try:
+            bot_mtm_hist = await asyncio.to_thread(mtm_store.get_bot_history, target_env, bot_id)
             history = build_bot_history(
                 bot,
                 snap.get("collected_at"),
@@ -713,6 +795,7 @@ def create_app(
                 tz_name=tz,
                 env=target_env,
                 events=snap.get("events"),
+                mtm_history=bot_mtm_hist,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -740,6 +823,7 @@ def create_app(
         if bot is None:
             raise HTTPException(status_code=404, detail=f"Bot '{bot_id}' not found in env '{target_env}'")
         try:
+            bot_mtm_hist = await asyncio.to_thread(mtm_store.get_bot_history, target_env, bot_id)
             history = build_bot_history(
                 bot,
                 snap.get("collected_at"),
@@ -747,6 +831,7 @@ def create_app(
                 tz_name=tz,
                 env=target_env,
                 events=snap.get("events"),
+                mtm_history=bot_mtm_hist,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -768,11 +853,18 @@ def create_app(
             _require_auth(request)
         target_env = normalize_env(env)
         snap = await mgr.get_snapshot(env=target_env)
+        scope = str((snap.get("summary") or {}).get("scope") or "all")
         try:
+            port_mtm_hist = await asyncio.to_thread(
+                mtm_store.get_portfolio_history,
+                target_env,
+                scope=scope,
+            )
             history = build_portfolio_history(
                 snap,
                 period=period,
                 tz_name=tz,
+                mtm_history=port_mtm_hist,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

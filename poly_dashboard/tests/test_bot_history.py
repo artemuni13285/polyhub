@@ -470,9 +470,13 @@ def test_same_day_launched_live_bot_stays_zero_before_first_trade() -> None:
     )
     for period in ("today", "24h"):
         h = build_bot_history(live_bot, collected_at, period=period, tz_name="Asia/Tomsk")
-        # Every point strictly before 10:21:17Z (17:21 Tomsk) MUST be strictly $0.00
+        # Every point strictly before 10:21:17Z (17:21 Tomsk) MUST have realized=0.0 and mtm=None (no MTM snapshot yet!)
         pre_launch_pts = [pt for pt in h["profit_series"] if pt["timestamp_utc"] < "2026-12-14T10:21:17Z"]
         assert len(pre_launch_pts) >= 3
-        assert all(pt["mtm_pnl_usd"] == 0.0 and pt["realized_pnl_usd"] == 0.0 for pt in pre_launch_pts)
+        assert all(
+            pt["mtm_pnl_usd"] is None and pt["has_mtm_snapshot"] is False and pt["realized_pnl_usd"] == 0.0
+            for pt in pre_launch_pts
+        )
         assert h["profit_series"][-1]["mtm_pnl_usd"] == -1.52
+        assert h["profit_series"][-1]["has_mtm_snapshot"] is True
 

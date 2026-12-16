@@ -133,11 +133,6 @@ def _fmt_axis_dt(dt: datetime, tz) -> str:
     return f"{loc.day} {_RU_SHORT_MONTHS[loc.month]} {loc.strftime('%H:%M')}"
 
 
-def _smoothstep(x: float) -> float:
-    t = max(0.0, min(1.0, x))
-    return t * t * (3.0 - 2.0 * t)
-
-
 def _fmt_delta_note(pnl: float) -> str:
     return f"-${abs(pnl):.2f}" if pnl < 0 else f"+${abs(pnl):.2f}"
 
@@ -314,6 +309,33 @@ def _extract_bot_trade_records(
     return buys, closes, closed_pos_records
 
 
+def _parse_mtm_history(
+    raw_history: list[dict[str, Any]] | None,
+    now_utc: datetime,
+) -> list[dict[str, Any]]:
+    parsed: list[dict[str, Any]] = []
+    for row in raw_history or []:
+        if not isinstance(row, dict):
+            continue
+        dt = parse_iso_utc(row.get("ts_utc"))
+        if dt is None or dt > now_utc:
+            continue
+        realized = round(_safe_float(row.get("realized_pnl")), 2)
+        unrealized = round(_safe_float(row.get("unrealized_mtm")), 2)
+        total_raw = row.get("total_mtm_pnl")
+        total = round(_safe_float(total_raw), 2) if total_raw is not None else round(realized + unrealized, 2)
+        parsed.append(
+            {
+                "dt": dt,
+                "realized_pnl": realized,
+                "unrealized_mtm": unrealized,
+                "total_mtm_pnl": total,
+            }
+        )
+    parsed.sort(key=lambda item: item["dt"])
+    return parsed
+
+
 def _build_history_core(
     *,
     entity_id: str,
@@ -327,6 +349,7 @@ def _build_history_core(
     closed_pos_records: list[dict[str, Any]],
     daily_pnl_series: list[dict[str, Any]],
     daily_activity_rows: list[dict[str, Any]],
+    mtm_history: list[dict[str, Any]] | None = None,
     now_utc: datetime,
     period: str,
     tz_name: str,
@@ -337,9 +360,19 @@ def _build_history_core(
     initial_bal = initial_balance_usd if initial_balance_usd > 0 else 200.0
     curr_realized = round(current_realized_pnl_usd, 2)
     curr_mtm = round(current_mtm_pnl_usd, 2)
+    curr_unrealized = round(curr_mtm - curr_realized, 2)
+
+    mtm_snaps = _parse_mtm_history(mtm_history, now_utc)
+    first_mtm_dt: datetime | None = mtm_snaps[0]["dt"] if mtm_snaps else None
+
+    # Last recorded real MTM snapshot per local calendar day
+    last_mtm_by_local_day: dict[str, dict[str, Any]] = {}
+    for snap in mtm_snaps:
+        dk = snap["dt"].astimezone(tz).strftime("%Y-%m-%d")
+        last_mtm_by_local_day[dk] = snap
 
     # Only count daily rows with actual trading activity (ignore skip-only rows)
-    active_daily_by_date: dict[str, dict[str, float]] = {}
+    active_daily_by_date: dict[str, float] = {}
     sorted_daily_dates: list[str] = []
     for row in daily_pnl_series:
         dkey = str(row.get("date") or "")
@@ -353,12 +386,17 @@ def _build_history_core(
         )
         if not has_row_act:
             continue
-        active_daily_by_date[dkey] = {
-            "realized": round(_safe_float(row.get("realized_pnl_usd")), 2),
-            "mtm": round(_safe_float(row.get("mtm_pnl_usd")), 2),
-        }
+        active_daily_by_date[dkey] = round(_safe_float(row.get("realized_pnl_usd")), 2)
         sorted_daily_dates.append(dkey)
     sorted_daily_dates.sort()
+
+    nonzero_mtm_dts = [
+        s["dt"]
+        for s in mtm_snaps
+        if abs(s["realized_pnl"]) > 0.004
+        or abs(s["unrealized_mtm"]) > 0.004
+        or abs(s["total_mtm_pnl"]) > 0.004
+    ]
 
     has_activity = (
         len(open_holds) > 0
@@ -366,11 +404,17 @@ def _build_history_core(
         or len(closes) > 0
         or len(closed_pos_records) > 0
         or len(sorted_daily_dates) > 0
+        or len(nonzero_mtm_dts) > 0
         or abs(curr_realized) > 0.004
         or abs(curr_mtm) > 0.004
     )
 
-    all_trade_dts = [b["dt"] for b in buys] + [c["dt"] for c in closes] + [dt for dt, _ in open_holds]
+    all_trade_dts = (
+        [b["dt"] for b in buys]
+        + [c["dt"] for c in closes]
+        + [dt for dt, _ in open_holds]
+        + nonzero_mtm_dts
+    )
     earliest_event_dt = min(all_trade_dts) if all_trade_dts else (now_utc - timedelta(hours=4))
     earliest_event_utc_date = earliest_event_dt.astimezone(timezone.utc).strftime("%Y-%m-%d")
     earliest_daily_dt = (
@@ -388,11 +432,7 @@ def _build_history_core(
     pre_events_realized_base = realized_diff if abs(realized_diff) > 0.15 else 0.0
     tiny_rounding_offset = realized_diff if abs(realized_diff) <= 0.15 else 0.0
 
-    open_sum_raw = sum(u for _, u in open_holds)
-    target_unreal = curr_mtm - curr_realized
-    unreal_scale = (target_unreal / open_sum_raw) if abs(open_sum_raw) > 0.01 else 0.0
-
-    def eval_daily_lookup(date_key: str, strict_prior_day: bool = False) -> dict[str, float] | None:
+    def eval_daily_realized_lookup(date_key: str, strict_prior_day: bool = False) -> float | None:
         if not strict_prior_day and date_key in active_daily_by_date:
             return active_daily_by_date[date_key]
         last_prior: str | None = None
@@ -405,19 +445,16 @@ def _build_history_core(
             return active_daily_by_date[last_prior]
         return None
 
-    def eval_at(ts: datetime, strict_before: bool = False) -> tuple[float, float]:
+    def eval_realized_at(ts: datetime, strict_before: bool = False) -> float:
         if not has_activity:
-            return 0.0, 0.0
+            return 0.0
         if not strict_before and ts >= now_utc:
-            return curr_realized, curr_mtm
+            return curr_realized
         if ts < earliest_overall_dt:
-            return 0.0, 0.0
+            return 0.0
         if ts < earliest_event_dt:
-            # Never project end-of-day current-date MTM backward onto hours before the first trade
-            prior = eval_daily_lookup(ts.astimezone(timezone.utc).strftime("%Y-%m-%d"), strict_prior_day=True)
-            if prior:
-                return prior["realized"], prior["mtm"]
-            return 0.0, 0.0
+            prior = eval_daily_realized_lookup(ts.astimezone(timezone.utc).strftime("%Y-%m-%d"), strict_prior_day=True)
+            return prior if prior is not None else 0.0
 
         r_val = pre_events_realized_base
         for c in closes:
@@ -429,55 +466,83 @@ def _build_history_core(
             and (ts > closes[-1]["dt"] if strict_before else ts >= closes[-1]["dt"])
         ):
             r_val += tiny_rounding_offset
+        return round(r_val, 2)
 
-        u_val = 0.0
-        if open_holds and abs(open_sum_raw) > 0.01:
-            for open_dt, unreal in open_holds:
-                if ts >= open_dt:
-                    hold_sec = (ts - open_dt).total_seconds()
-                    total_sec = max(60.0, (now_utc - open_dt).total_seconds())
-                    u_val += unreal * unreal_scale * _smoothstep(hold_sec / total_sec)
-        elif abs(target_unreal) > 0.01:
-            elapsed_sec = (ts - earliest_event_dt).total_seconds()
-            total_sec = max(1.0, (now_utc - earliest_event_dt).total_seconds())
-            u_val = target_unreal * _smoothstep(elapsed_sec / total_sec)
-
-        return round(r_val, 2), round(r_val + u_val, 2)
-
-    def eval_calendar_day_end(date_key: str) -> tuple[float, float]:
+    def eval_calendar_day_end_realized(date_key: str) -> float:
         if not has_activity:
-            return 0.0, 0.0
+            return 0.0
         if date_key >= today_key:
-            return curr_realized, curr_mtm
+            return curr_realized
         day_end = get_local_day_end_utc(date_key, tz)
         if day_end < earliest_overall_dt:
-            return 0.0, 0.0
+            return 0.0
         if day_end >= earliest_event_dt:
-            return eval_at(day_end)
-        prior = eval_daily_lookup(date_key)
-        if prior:
-            return prior["realized"], prior["mtm"]
-        return 0.0, 0.0
+            return eval_realized_at(day_end)
+        prior = eval_daily_realized_lookup(date_key)
+        return prior if prior is not None else 0.0
 
-    # Determine exact window start & baseline for each of the 5 periods
+    def latest_mtm_at_or_before(ts: datetime) -> dict[str, Any] | None:
+        if first_mtm_dt is None or ts < first_mtm_dt:
+            return None
+        chosen: dict[str, Any] | None = None
+        for snap in mtm_snaps:
+            if snap["dt"] <= ts:
+                chosen = snap
+            else:
+                break
+        return chosen
+
+    # Determine exact window start & honest baseline for each of the 5 periods
     window_start_dt: datetime
     if period == "today":
         window_start_dt = get_local_day_start_utc(today_key, tz)
-        base_realized, base_mtm = eval_at(window_start_dt, strict_before=True)
+        base_realized = eval_realized_at(window_start_dt, strict_before=True)
+        base_snap = latest_mtm_at_or_before(window_start_dt)
+        base_mtm = base_snap["total_mtm_pnl"] if base_snap is not None else base_realized
     elif period == "24h":
         window_start_dt = now_utc - timedelta(hours=24)
-        base_realized, base_mtm = eval_at(window_start_dt, strict_before=True)
+        base_realized = eval_realized_at(window_start_dt, strict_before=True)
+        base_snap = latest_mtm_at_or_before(window_start_dt)
+        base_mtm = base_snap["total_mtm_pnl"] if base_snap is not None else base_realized
     elif period == "7d":
         first_day_key = _shift_date_key(today_key, -6)
+        baseline_day_key = _shift_date_key(today_key, -7)
         window_start_dt = get_local_day_start_utc(first_day_key, tz)
-        base_realized, base_mtm = eval_calendar_day_end(_shift_date_key(today_key, -7))
+        base_realized = eval_calendar_day_end_realized(baseline_day_key)
+        base_snap = latest_mtm_at_or_before(get_local_day_end_utc(baseline_day_key, tz))
+        base_mtm = base_snap["total_mtm_pnl"] if base_snap is not None else base_realized
     elif period == "30d":
         first_day_key = _shift_date_key(today_key, -29)
+        baseline_day_key = _shift_date_key(today_key, -30)
         window_start_dt = get_local_day_start_utc(first_day_key, tz)
-        base_realized, base_mtm = eval_calendar_day_end(_shift_date_key(today_key, -30))
+        base_realized = eval_calendar_day_end_realized(baseline_day_key)
+        base_snap = latest_mtm_at_or_before(get_local_day_end_utc(baseline_day_key, tz))
+        base_mtm = base_snap["total_mtm_pnl"] if base_snap is not None else base_realized
     else:  # all
         window_start_dt = earliest_overall_dt
         base_realized, base_mtm = 0.0, 0.0
+
+    def _eval_intraday_mtm(
+        node: dict[str, Any],
+        r_abs: float,
+        is_first: bool,
+        is_last: bool,
+    ) -> tuple[float | None, float | None, bool]:
+        if not has_activity:
+            return 0.0, 0.0, False
+        if is_last:
+            return curr_mtm, curr_unrealized, True
+        snap = node.get("mtm_snap")
+        if snap is not None:
+            return snap["total_mtm_pnl"], snap["unrealized_mtm"], True
+        if first_mtm_dt is None or node["dt"] < first_mtm_dt:
+            return None, None, False
+        prev_snap = latest_mtm_at_or_before(node["dt"])
+        if prev_snap is None:
+            return None, None, False
+        m_val = prev_snap["total_mtm_pnl"]
+        u_val = prev_snap["unrealized_mtm"] if (is_first or node["kind"] == "grid") else round(m_val - r_abs, 2)
+        return m_val, u_val, True
 
     # Build profit_series
     profit_series: list[dict[str, Any]] = []
@@ -493,7 +558,11 @@ def _build_history_core(
             else:
                 grouped_closes.append({"dt": c["dt"], "notes": [note]})
 
-        nodes: list[dict[str, Any]] = [{"dt": window_start_dt, "kind": "start", "notes": []}]
+        window_mtm_snaps = [
+            s for s in mtm_snaps if window_start_dt <= s["dt"] <= now_utc
+        ]
+
+        nodes: list[dict[str, Any]] = [{"dt": window_start_dt, "kind": "start", "notes": [], "mtm_snap": None}]
         elapsed_hours = max(0.0, (now_utc - window_start_dt).total_seconds() / 3600.0)
         if period == "24h":
             step_hours = 3.0
@@ -510,17 +579,33 @@ def _build_history_core(
         cursor = window_start_dt + step_td
         while cursor < now_utc - timedelta(minutes=15):
             near_close = any(abs((gc["dt"] - cursor).total_seconds()) < 1500 for gc in grouped_closes)
-            if not near_close:
-                nodes.append({"dt": cursor, "kind": "grid", "notes": []})
+            near_mtm = any(abs((s["dt"] - cursor).total_seconds()) < 1500 for s in window_mtm_snaps)
+            if not near_close and not near_mtm:
+                nodes.append({"dt": cursor, "kind": "grid", "notes": [], "mtm_snap": None})
             cursor += step_td
 
         for gc in grouped_closes:
             if (gc["dt"] - window_start_dt).total_seconds() < 60:
                 nodes[0]["notes"].extend(gc["notes"])
             else:
-                nodes.append({"dt": gc["dt"], "kind": "close", "notes": gc["notes"]})
+                nodes.append({"dt": gc["dt"], "kind": "close", "notes": gc["notes"], "mtm_snap": None})
 
-        nodes.append({"dt": now_utc, "kind": "now", "notes": []})
+        for snap in window_mtm_snaps:
+            if (now_utc - snap["dt"]).total_seconds() < 60:
+                continue
+            if (snap["dt"] - window_start_dt).total_seconds() < 60:
+                nodes[0]["mtm_snap"] = snap
+                continue
+            merged = False
+            for n in nodes:
+                if n["kind"] == "close" and abs((n["dt"] - snap["dt"]).total_seconds()) <= 60:
+                    n["mtm_snap"] = snap
+                    merged = True
+                    break
+            if not merged:
+                nodes.append({"dt": snap["dt"], "kind": "mtm", "notes": [], "mtm_snap": snap})
+
+        nodes.append({"dt": now_utc, "kind": "now", "notes": [], "mtm_snap": None})
         nodes.sort(key=lambda n: n["dt"])
 
         enriched: list[dict[str, Any]] = []
@@ -529,10 +614,16 @@ def _build_history_core(
             if prev and cur["kind"] == "close" and (cur["dt"] - prev["dt"]).total_seconds() > 7200:
                 gap_sec = (cur["dt"] - prev["dt"]).total_seconds()
                 hold_dt = cur["dt"] - timedelta(seconds=min(1800, int(gap_sec * 0.15)))
-                enriched.append({"dt": hold_dt, "kind": "hold", "notes": []})
-            if cur["kind"] == "now" and prev and prev["kind"] == "close" and (cur["dt"] - prev["dt"]).total_seconds() < 120:
+                enriched.append({"dt": hold_dt, "kind": "hold", "notes": [], "mtm_snap": None})
+            if (
+                cur["kind"] == "now"
+                and prev
+                and prev["kind"] in ("close", "mtm")
+                and (cur["dt"] - prev["dt"]).total_seconds() < 60
+            ):
                 prev["kind"] = "now"
                 prev["dt"] = now_utc
+                prev["mtm_snap"] = None
                 continue
             enriched.append(cur)
 
@@ -540,18 +631,23 @@ def _build_history_core(
             is_first = idx == 0
             is_last = idx == len(enriched) - 1
             if is_first and not node["notes"]:
-                r_abs, m_abs = base_realized, base_mtm
+                r_abs = base_realized
             elif is_last:
-                r_abs, m_abs = curr_realized, curr_mtm
+                r_abs = curr_realized
+            elif not has_realized_events and abs(pre_events_realized_base) <= 0.004 and node.get("mtm_snap") is not None:
+                r_abs = node["mtm_snap"]["realized_pnl"]
             else:
-                r_abs, m_abs = eval_at(node["dt"])
+                r_abs = eval_realized_at(node["dt"])
+            m_abs, u_abs, has_mtm = _eval_intraday_mtm(node, r_abs, is_first, is_last)
             profit_series.append(
                 {
                     "timestamp_utc": _fmt_utc_iso(node["dt"]),
                     "label": "Сейчас" if is_last else _fmt_hhmm(node["dt"], tz),
                     "tooltip_label": f"Сейчас · {_fmt_tooltip_dt(node['dt'], tz)}" if is_last else _fmt_tooltip_dt(node["dt"], tz),
                     "realized_pnl_usd": round(r_abs - base_realized, 2),
-                    "mtm_pnl_usd": round(m_abs - base_mtm, 2),
+                    "mtm_pnl_usd": round(m_abs - base_mtm, 2) if m_abs is not None else None,
+                    "unrealized_mtm_usd": round(u_abs, 2) if u_abs is not None else None,
+                    "has_mtm_snapshot": has_mtm,
                     "event_note": " · ".join(node["notes"]) if node["notes"] else None,
                     "is_live": is_last,
                 }
@@ -562,15 +658,35 @@ def _build_history_core(
             dkey = _shift_date_key(today_key, -offset)
             is_last = offset == 0
             short_day = _fmt_short_day(dkey)
-            r_abs, m_abs = (curr_realized, curr_mtm) if is_last else eval_calendar_day_end(dkey)
+            r_abs = curr_realized if is_last else eval_calendar_day_end_realized(dkey)
             ts = now_utc if is_last else get_local_day_end_utc(dkey, tz)
+            if not has_activity:
+                m_abs: float | None = 0.0
+                u_abs: float | None = 0.0
+                has_mtm = False
+            elif is_last:
+                m_abs = curr_mtm
+                u_abs = curr_unrealized
+                has_mtm = True
+            else:
+                day_snap = last_mtm_by_local_day.get(dkey)
+                if day_snap is not None:
+                    m_abs = day_snap["total_mtm_pnl"]
+                    u_abs = day_snap["unrealized_mtm"]
+                    has_mtm = True
+                else:
+                    m_abs = None
+                    u_abs = None
+                    has_mtm = False
             profit_series.append(
                 {
                     "timestamp_utc": _fmt_utc_iso(ts),
                     "label": "Сейчас" if is_last else short_day,
                     "tooltip_label": f"Сейчас · {short_day}" if is_last else short_day,
                     "realized_pnl_usd": round(r_abs - base_realized, 2),
-                    "mtm_pnl_usd": round(m_abs - base_mtm, 2),
+                    "mtm_pnl_usd": round(m_abs - base_mtm, 2) if m_abs is not None else None,
+                    "unrealized_mtm_usd": round(u_abs, 2) if u_abs is not None else None,
+                    "has_mtm_snapshot": has_mtm,
                     "event_note": None,
                     "is_live": is_last,
                 }
@@ -584,6 +700,8 @@ def _build_history_core(
                     "tooltip_label": f"Старт · {_fmt_short_day(today_key)}",
                     "realized_pnl_usd": 0.0,
                     "mtm_pnl_usd": 0.0,
+                    "unrealized_mtm_usd": 0.0,
+                    "has_mtm_snapshot": False,
                     "event_note": None,
                     "is_live": False,
                 },
@@ -593,6 +711,8 @@ def _build_history_core(
                     "tooltip_label": f"Сейчас · {_fmt_tooltip_dt(now_utc, tz)}",
                     "realized_pnl_usd": 0.0,
                     "mtm_pnl_usd": 0.0,
+                    "unrealized_mtm_usd": 0.0,
+                    "has_mtm_snapshot": False,
                     "event_note": None,
                     "is_live": True,
                 },
@@ -611,13 +731,16 @@ def _build_history_core(
                         ).days
                     ),
                 )
+                anchor_snap = last_mtm_by_local_day.get(start_anchor)
                 profit_series.append(
                     {
                         "timestamp_utc": _fmt_utc_iso(get_local_day_end_utc(start_anchor, tz)),
                         "label": "Старт",
                         "tooltip_label": f"Старт · {_fmt_short_day(start_anchor)}",
                         "realized_pnl_usd": 0.0,
-                        "mtm_pnl_usd": 0.0,
+                        "mtm_pnl_usd": anchor_snap["total_mtm_pnl"] if anchor_snap is not None else None,
+                        "unrealized_mtm_usd": anchor_snap["unrealized_mtm"] if anchor_snap is not None else None,
+                        "has_mtm_snapshot": anchor_snap is not None,
                         "event_note": None,
                         "is_live": False,
                     }
@@ -626,8 +749,22 @@ def _build_history_core(
                     dkey = _shift_date_key(first_date_key, i)
                     is_last = i == day_diff
                     short_day = _fmt_short_day(dkey)
-                    r_abs, m_abs = (curr_realized, curr_mtm) if is_last else eval_calendar_day_end(dkey)
+                    r_abs = curr_realized if is_last else eval_calendar_day_end_realized(dkey)
                     ts = now_utc if is_last else get_local_day_end_utc(dkey, tz)
+                    if is_last:
+                        m_abs = curr_mtm
+                        u_abs = curr_unrealized
+                        has_mtm = True
+                    else:
+                        day_snap = last_mtm_by_local_day.get(dkey)
+                        if day_snap is not None:
+                            m_abs = day_snap["total_mtm_pnl"]
+                            u_abs = day_snap["unrealized_mtm"]
+                            has_mtm = True
+                        else:
+                            m_abs = None
+                            u_abs = None
+                            has_mtm = False
                     profit_series.append(
                         {
                             "timestamp_utc": _fmt_utc_iso(ts),
@@ -635,6 +772,8 @@ def _build_history_core(
                             "tooltip_label": f"Сейчас · {short_day}" if is_last else short_day,
                             "realized_pnl_usd": r_abs,
                             "mtm_pnl_usd": m_abs,
+                            "unrealized_mtm_usd": u_abs,
+                            "has_mtm_snapshot": has_mtm,
                             "event_note": None,
                             "is_live": is_last,
                         }
@@ -642,7 +781,7 @@ def _build_history_core(
             else:
                 span_sec = max(300.0, (now_utc - earliest_event_dt).total_seconds())
                 start_dt = earliest_event_dt - timedelta(seconds=min(1200, max(300, int(span_sec * 0.04))))
-                nodes = [{"dt": start_dt, "kind": "start", "notes": []}]
+                nodes = [{"dt": start_dt, "kind": "start", "notes": [], "mtm_snap": None}]
                 buy_gap_sec = max(2700.0, (now_utc - start_dt).total_seconds() * 0.14)
                 last_buy_dt: datetime | None = None
                 for b in buys:
@@ -650,7 +789,7 @@ def _build_history_core(
                         continue
                     if last_buy_dt is None or (b["dt"] - last_buy_dt).total_seconds() >= buy_gap_sec:
                         if not any(abs((c["dt"] - b["dt"]).total_seconds()) < 900 for c in closes):
-                            nodes.append({"dt": b["dt"], "kind": "buy", "notes": []})
+                            nodes.append({"dt": b["dt"], "kind": "buy", "notes": [], "mtm_snap": None})
                             last_buy_dt = b["dt"]
 
                 grouped_closes = []
@@ -664,19 +803,35 @@ def _build_history_core(
                     else:
                         grouped_closes.append({"dt": c["dt"], "notes": [note]})
                 for gc in grouped_closes:
-                    nodes.append({"dt": gc["dt"], "kind": "close", "notes": gc["notes"]})
-                nodes.append({"dt": now_utc, "kind": "now", "notes": []})
+                    nodes.append({"dt": gc["dt"], "kind": "close", "notes": gc["notes"], "mtm_snap": None})
+
+                for snap in mtm_snaps:
+                    if snap["dt"] < start_dt or (now_utc - snap["dt"]).total_seconds() < 60:
+                        continue
+                    merged = False
+                    for n in nodes:
+                        if n["kind"] in ("close", "buy", "start") and abs((n["dt"] - snap["dt"]).total_seconds()) <= 60:
+                            n["mtm_snap"] = snap
+                            merged = True
+                            break
+                    if not merged:
+                        nodes.append({"dt": snap["dt"], "kind": "mtm", "notes": [], "mtm_snap": snap})
+
+                nodes.append({"dt": now_utc, "kind": "now", "notes": [], "mtm_snap": None})
                 nodes.sort(key=lambda n: n["dt"])
 
                 for idx, node in enumerate(nodes):
                     is_first = idx == 0
                     is_last = idx == len(nodes) - 1
                     if is_first:
-                        r_abs, m_abs = 0.0, 0.0
+                        r_abs = 0.0
                     elif is_last:
-                        r_abs, m_abs = curr_realized, curr_mtm
+                        r_abs = curr_realized
+                    elif not has_realized_events and abs(pre_events_realized_base) <= 0.004 and node.get("mtm_snap") is not None:
+                        r_abs = node["mtm_snap"]["realized_pnl"]
                     else:
-                        r_abs, m_abs = eval_at(node["dt"])
+                        r_abs = eval_realized_at(node["dt"])
+                    m_abs, u_abs, has_mtm = _eval_intraday_mtm(node, r_abs, is_first, is_last)
                     profit_series.append(
                         {
                             "timestamp_utc": _fmt_utc_iso(node["dt"]),
@@ -692,6 +847,8 @@ def _build_history_core(
                             ),
                             "realized_pnl_usd": r_abs,
                             "mtm_pnl_usd": m_abs,
+                            "unrealized_mtm_usd": u_abs,
+                            "has_mtm_snapshot": has_mtm,
                             "event_note": " · ".join(node["notes"]) if node["notes"] else None,
                             "is_live": is_last,
                         }
@@ -897,6 +1054,7 @@ def build_bot_history(
     tz_name: str = DEFAULT_TZ_NAME,
     env: str | None = None,
     events: list[dict[str, Any]] | None = None,
+    mtm_history: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build strictly isolated profit + deals time-series for a single bot."""
     norm_period = normalize_period(period, strict=True)
@@ -933,6 +1091,9 @@ def build_bot_history(
                 }
             )
 
+    effective_mtm_history = (
+        mtm_history if mtm_history is not None else list(bot_analytics.get("mtm_history") or [])
+    )
     bot_env = str(env or bot.get("env") or "paper").strip().lower()
     return _build_history_core(
         entity_id=str(bot.get("id") or "unknown"),
@@ -946,6 +1107,7 @@ def build_bot_history(
         closed_pos_records=closed_pos,
         daily_pnl_series=daily_pnl,
         daily_activity_rows=daily_act,
+        mtm_history=effective_mtm_history,
         now_utc=now_utc,
         period=norm_period,
         tz_name=tz_name,
@@ -957,6 +1119,7 @@ def build_portfolio_history(
     *,
     period: str = "24h",
     tz_name: str = DEFAULT_TZ_NAME,
+    mtm_history: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build portfolio-wide profit + deals time-series for the active contour env."""
     norm_period = normalize_period(period, strict=True)
@@ -971,8 +1134,22 @@ def build_portfolio_history(
     all_closes: list[dict[str, Any]] = []
     all_closed_pos: list[dict[str, Any]] = []
 
-    snap_events = snapshot.get("events") or []
-    for bot in snapshot.get("bots") or []:
+    snap_env = str(snapshot.get("env") or "paper").strip().lower()
+    raw_bots = [b for b in (snapshot.get("bots") or []) if isinstance(b, dict)]
+    if snap_env == "live" and str(summary.get("scope") or "") == "micro_live_only":
+        scoped_bots = [
+            b for b in raw_bots if str(b.get("execution_mode") or "").strip().upper() in ("MICRO_LIVE", "LIVE")
+        ]
+        if not scoped_bots:
+            scoped_bots = raw_bots
+    else:
+        scoped_bots = raw_bots
+
+    scoped_ids = {str(b.get("id") or "") for b in scoped_bots}
+    snap_events = [
+        ev for ev in (snapshot.get("events") or []) if str(ev.get("bot_id") or "") in scoped_ids
+    ]
+    for bot in scoped_bots:
         for p in bot.get("open_positions") or []:
             dt = parse_iso_utc(p.get("opened_at"))
             if dt is not None and dt <= now_utc:
@@ -988,9 +1165,12 @@ def build_portfolio_history(
     all_closed_pos.sort(key=lambda x: x["dt"])
 
     analytics = snapshot.get("analytics") or {}
+    effective_mtm_history = (
+        mtm_history if mtm_history is not None else list(analytics.get("mtm_history") or [])
+    )
     return _build_history_core(
         entity_id="portfolio",
-        env=str(snapshot.get("env") or "paper").strip().lower(),
+        env=snap_env,
         initial_balance_usd=init_bal,
         current_realized_pnl_usd=curr_realized,
         current_mtm_pnl_usd=curr_mtm,
@@ -1000,6 +1180,7 @@ def build_portfolio_history(
         closed_pos_records=all_closed_pos,
         daily_pnl_series=list(analytics.get("pnl_series") or []),
         daily_activity_rows=list(analytics.get("daily_activity") or []),
+        mtm_history=effective_mtm_history,
         now_utc=now_utc,
         period=norm_period,
         tz_name=tz_name,

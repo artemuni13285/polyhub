@@ -38,6 +38,12 @@ export interface MobileStrings {
     dryRunBanner: string;
     dryRunBannerDesc: string;
     includeDryRun: string;
+    chartRealizedLegend: string;
+    chartMtmLegend: string;
+    chartTooltipRealized: string;
+    chartTooltipMtm: string;
+    chartInPlayAtTime: string;
+    chartMtmNotRecorded: string;
   };
   strategy: {
     pause: string;
@@ -189,6 +195,12 @@ const RU_MOBILE: MobileStrings = {
     dryRunBanner: 'DRY-RUN · тестовый баланс',
     dryRunBannerDesc: 'Виртуальный баланс — не входит в сводный капитал MICRO_LIVE.',
     includeDryRun: '+ DRY-RUN',
+    chartRealizedLegend: 'По факту (закрытые)',
+    chartMtmLegend: 'С учётом открытых (MTM)',
+    chartTooltipRealized: 'По факту',
+    chartTooltipMtm: 'С открытыми (MTM)',
+    chartInPlayAtTime: 'в игре на тот момент',
+    chartMtmNotRecorded: 'MTM-снимок не велся',
   },
   strategy: {
     pause: 'Пауза',
@@ -352,6 +364,12 @@ const EN_MOBILE: MobileStrings = {
     dryRunBanner: 'DRY-RUN · test balance',
     dryRunBannerDesc: 'Virtual balance — excluded from total MICRO_LIVE capital.',
     includeDryRun: '+ DRY-RUN',
+    chartRealizedLegend: 'Actual (closed)',
+    chartMtmLegend: 'Incl. open (MTM)',
+    chartTooltipRealized: 'Actual',
+    chartTooltipMtm: 'Incl. open (MTM)',
+    chartInPlayAtTime: 'in play at that time',
+    chartMtmNotRecorded: 'MTM snapshot not recorded',
   },
   strategy: {
     pause: 'Pause',

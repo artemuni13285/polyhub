@@ -160,6 +160,10 @@ export interface TranslationDict {
     forPeriodAll: string;
     totalProfitSeries: string;
     realizedSeries: string;
+    tooltipRealizedShort: string;
+    tooltipMtmShort: string;
+    tooltipInPlayAtTime: string;
+    tooltipMtmNotRecorded: string;
     newDealsSeries: string;
     closedDealsSeries: string;
     syncing: string;

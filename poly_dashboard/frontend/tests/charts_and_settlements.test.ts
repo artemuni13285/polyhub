@@ -33,6 +33,8 @@ import {
   humanizeEventNote,
 } from '../src/utils/humanLabels.ts';
 import { fmtCompactSignedUsd } from '../src/utils/format.ts';
+import { buildScopedChartSnapshot } from '../src/utils/liveScope.ts';
+import { getMobileStrings } from '../src/mobile/mobileI18n.ts';
 import { ru } from '../src/i18n/ru.ts';
 import { en } from '../src/i18n/en.ts';
 import { fr } from '../src/i18n/fr.ts';
@@ -267,10 +269,12 @@ test('Profit chart generates distinct scales and labels for 24h, 7d, 30d, and al
   assert.match(s24h[0].label, /^\d{2}:\d{2}$/);
   assert.ok(s24h.some((p) => p.label === '16:04' && p.realizedPnl < 0));
 
-  // 7d & 30d start with $0 pre-launch calendar dates
+  // 7d & 30d start with $0 realized on pre-launch calendar dates and null MTM (no snapshot yet)
   assert.equal(s7d[0].realizedPnl, 0);
-  assert.equal(s7d[0].mtmPnl, 0);
+  assert.equal(s7d[0].mtmPnl, null);
+  assert.equal(s7d[0].hasMtmSnapshot, false);
   assert.equal(s30d[0].realizedPnl, 0);
+  assert.equal(s30d[0].mtmPnl, null);
   assert.notEqual(s7d[0].label, s30d[0].label);
 
   // 'all' (< 48h history) starts at 'Старт' and preserves the negative realized dip
@@ -278,8 +282,9 @@ test('Profit chart generates distinct scales and labels for 24h, 7d, 30d, and al
   assert.ok(sAll.some((p) => p.realizedPnl < 0));
 
   // Nice Y-scale includes 0 and negative min when series goes below $0
-  const minVal = Math.min(...s24h.map((p) => Math.min(p.realizedPnl, p.mtmPnl)));
-  const maxVal = Math.max(...s24h.map((p) => Math.max(p.realizedPnl, p.mtmPnl)));
+  const allVals = s24h.flatMap((p) => (p.mtmPnl !== null ? [p.realizedPnl, p.mtmPnl] : [p.realizedPnl]));
+  const minVal = Math.min(...allVals);
+  const maxVal = Math.max(...allVals);
   const nice = computeNiceYTicks(minVal, maxVal);
   assert.ok(nice.ticks.includes(0));
   assert.ok(nice.domain[0] < 0);
@@ -1477,15 +1482,246 @@ test('Same-day launched Live bot stays strictly $0 before first trade (never pro
     '24h'
   );
 
-  // Morning ticks before 17:21 Tomsk (00:00, 03:00, 06:00, 09:00, 12:00, 15:00) MUST all be strictly $0
+  // Morning ticks before 17:21 Tomsk (00:00, 03:00, 06:00, 09:00, 12:00, 15:00) MUST have realized=$0 and mtm=null (no fake MTM before recording!)
   const morningPts = wToday.points.filter((p) => /^(00|03|06|09|12|15):00$/.test(p.label));
   assert.ok(morningPts.length >= 5);
-  assert.ok(morningPts.every((p) => p.mtmPnl === 0 && p.realizedPnl === 0));
+  assert.ok(morningPts.every((p) => p.mtmPnl === null && p.hasMtmSnapshot === false && p.realizedPnl === 0));
   assert.equal(wToday.points[wToday.points.length - 1].mtmPnl, -1.52);
+  assert.equal(wToday.points[wToday.points.length - 1].hasMtmSnapshot, true);
 
-  // In 24h, ticks before 17:21 Tomsk (e.g. 08:45, 11:45, 14:45) MUST all be strictly $0
+  // In 24h, ticks before 17:21 Tomsk (e.g. 08:45, 11:45, 14:45) MUST have realized=$0 and mtm=null
   const preLaunch24h = w24h.points.filter((p) => /^(08|11|14):/.test(p.label));
   assert.ok(preLaunch24h.length >= 2);
-  assert.ok(preLaunch24h.every((p) => p.mtmPnl === 0 && p.realizedPnl === 0));
+  assert.ok(preLaunch24h.every((p) => p.mtmPnl === null && p.hasMtmSnapshot === false && p.realizedPnl === 0));
   assert.equal(w24h.points[w24h.points.length - 1].mtmPnl, -1.52);
+});
+
+test('Honest MTM curve: null before first_mtm_ts (no linear smearing), exact sharp divergence after, all 5 periods & hybrid live scoping', () => {
+  const collectedAt = '2026-12-16T07:00:00Z'; // 14:00 Tomsk (UTC+7)
+  const firstMtmTs = '2026-12-16T05:30:00Z'; // 12:30 Tomsk
+
+  const microLiveCopy: BotData = {
+    id: 'live_poly_copy',
+    env: 'live',
+    execution_mode: 'MICRO_LIVE',
+    name: 'Копитрейдер [Live]',
+    subtitle: '',
+    strategy_type: 'Copy Trading',
+    module_type: 'poly_copy',
+    icon: 'users',
+    accent_color: '#0ea5e9',
+    db_path: '',
+    db_size_bytes: 0,
+    container_name: 'live_poly_copy',
+    container: {},
+    state: {
+      initial_balance_usd: 200,
+      cash_usd: 195,
+      peak_equity_usd: 213.5,
+      daily_start_equity_usd: 200,
+      is_active: true,
+      pause_reason: null,
+      updated_at: collectedAt,
+    },
+    metrics: {
+      initial_balance_usd: 200,
+      cash_usd: 195,
+      open_positions_count: 1,
+      open_cost_usd: 15,
+      open_mtm_value_usd: 10.5,
+      realized_equity_usd: 210,
+      mtm_equity_usd: 205.5,
+      realized_pnl_usd: 10,
+      realized_pnl_pct: 5,
+      unrealized_pnl_usd: -4.5,
+      unrealized_pnl_pct: -30,
+      win_potential: { payout_usd: 30, net_profit_usd: 15, roi_pct: 100 },
+    },
+    sparkline: [],
+    action_counts: { BUY: 2, RESOLVE: 1 },
+    daily_stats: [
+      { date: '2026-12-16', buys: 2, closes: 1, wins: 1, losses: 0, skips: 0, realized_pnl_usd: 10, buy_volume_usd: 25 },
+    ],
+    analytics: {
+      pnl_series: [],
+      daily_activity: [],
+      mtm_history: [
+        { ts_utc: '2026-12-16T05:30:00Z', realized_pnl: 10, unrealized_mtm: 3.5, total_mtm_pnl: 13.5 },
+        { ts_utc: '2026-12-16T05:40:00Z', realized_pnl: 10, unrealized_mtm: -7.25, total_mtm_pnl: 2.75 },
+        { ts_utc: '2026-12-16T05:50:00Z', realized_pnl: 10, unrealized_mtm: -2.0, total_mtm_pnl: 8.0 },
+      ],
+    },
+    open_positions: [
+      {
+        id: 10,
+        bot_id: 'live_poly_copy',
+        bot_name: 'Копитрейдер [Live]',
+        bot_color: '#0ea5e9',
+        market_label: 'XRP Up',
+        outcome: 'YES',
+        token_id: 'tok_xrp',
+        shares: 30,
+        entry_vwap: 0.5,
+        cost_usd: 15,
+        unrealized_pnl_usd: -4.5,
+        status: 'OPEN',
+        opened_at: '2026-12-16T04:30:00Z', // 11:30 Tomsk (before first_mtm_ts!)
+        closed_at: null,
+        win_potential: { payout_usd: 30, net_profit_usd: 15, roi_pct: 100 },
+      },
+    ],
+    closed_positions: [
+      {
+        id: 1,
+        bot_id: 'live_poly_copy',
+        bot_name: 'Копитрейдер [Live]',
+        bot_color: '#0ea5e9',
+        market_label: 'BTC Up',
+        outcome: 'YES',
+        token_id: 'tok_btc',
+        shares: 20,
+        entry_vwap: 0.5,
+        cost_usd: 10,
+        entry_cost_usd: 10,
+        payout_usd: 20,
+        realized_pnl_usd: 10,
+        status: 'CLOSED',
+        opened_at: '2026-12-16T03:00:00Z',
+        closed_at: '2026-12-16T04:00:00Z', // 11:00 Tomsk
+        win_potential: { payout_usd: 20, net_profit_usd: 10, roi_pct: 100 },
+      },
+    ],
+    details: {
+      trades_log: [
+        { id: 1, timestamp: '2026-12-16T03:00:00Z', action: 'BUY', market_question: 'BTC Up', size_usd: 10, fee_usd: 0, pnl_usd: 0 },
+        { id: 2, timestamp: '2026-12-16T04:00:00Z', action: 'RESOLVE', market_question: 'BTC Up', size_usd: 20, fee_usd: 0, pnl_usd: 10 },
+        { id: 3, timestamp: '2026-12-16T04:30:00Z', action: 'BUY', market_question: 'XRP Up', size_usd: 15, fee_usd: 0, pnl_usd: 0 },
+      ],
+    },
+  };
+
+  const dryRunWeather: BotData = {
+    ...microLiveCopy,
+    id: 'live_poly_weather',
+    execution_mode: 'LIVE_DRY_RUN',
+    name: 'Погода v2 [Live]',
+    module_type: 'poly_weather',
+    metrics: {
+      ...microLiveCopy.metrics,
+      realized_pnl_usd: 80,
+      unrealized_pnl_usd: 20,
+      realized_equity_usd: 280,
+      mtm_equity_usd: 300,
+    },
+    analytics: {
+      pnl_series: [],
+      daily_activity: [],
+      mtm_history: [
+        { ts_utc: '2026-12-16T05:30:00Z', realized_pnl: 80, unrealized_mtm: 20, total_mtm_pnl: 100 },
+      ],
+    },
+  };
+
+  const labels = { start: 'Старт', now: 'Сейчас' };
+
+  // 1. Intraday ('today', '24h', 'all'): strict null before first_mtm_ts, exact sharp divergence after
+  for (const period of ['today', '24h', 'all'] as const) {
+    const res = buildBotProfitWindow(microLiveCopy, collectedAt, labels, 'ru-RU', 'Asia/Tomsk', period);
+    const prePts = res.points.filter((p) => (p.timestampUtc || '') < firstMtmTs);
+    assert.ok(prePts.length >= 2, `Expected pre-MTM points in ${period}`);
+    assert.ok(
+      prePts.every((p) => p.mtmPnl === null && p.unrealizedMtm === null && p.hasMtmSnapshot === false),
+      `Expected strictly null MTM before first_mtm_ts in ${period}`
+    );
+
+    const byTs = new Map(res.points.map((p) => [p.timestampUtc, p]));
+    // 11:00 Tomsk close has realized=+10 and mtm=null (no fake shift!)
+    assert.equal(byTs.get('2026-12-16T04:00:00Z')?.realizedPnl, 10);
+    assert.equal(byTs.get('2026-12-16T04:00:00Z')?.mtmPnl, null);
+
+    // 12:30, 12:40 (sharp XRP drop!), 12:50 Tomsk match exact recorded snapshots
+    assert.equal(byTs.get('2026-12-16T05:30:00Z')?.mtmPnl, 13.5);
+    assert.equal(byTs.get('2026-12-16T05:30:00Z')?.unrealizedMtm, 3.5);
+    assert.equal(byTs.get('2026-12-16T05:40:00Z')?.mtmPnl, 2.75);
+    assert.equal(byTs.get('2026-12-16T05:40:00Z')?.unrealizedMtm, -7.25);
+    assert.equal(byTs.get('2026-12-16T05:40:00Z')?.realizedPnl, 10);
+    assert.equal(byTs.get('2026-12-16T05:50:00Z')?.mtmPnl, 8.0);
+
+    // Final 'Сейчас' point
+    const last = res.points[res.points.length - 1];
+    assert.equal(last.label, 'Сейчас');
+    assert.equal(last.realizedPnl, 10);
+    assert.equal(last.mtmPnl, 5.5);
+    assert.equal(last.unrealizedMtm, -4.5);
+    assert.equal(last.hasMtmSnapshot, true);
+  }
+
+  // 2. Multi-day ('7d', '30d'): aggregate MTM snapshots per local day (last snapshot of day + live Now)
+  const botWithMultiDayMtm: BotData = {
+    ...microLiveCopy,
+    analytics: {
+      pnl_series: [],
+      daily_activity: [],
+      mtm_history: [
+        { ts_utc: '2026-12-14T10:00:00Z', realized_pnl: 0, unrealized_mtm: 4.0, total_mtm_pnl: 4.0 },
+        { ts_utc: '2026-12-14T15:30:00Z', realized_pnl: 0, unrealized_mtm: -1.5, total_mtm_pnl: -1.5 }, // 22:30 Tomsk Dec 14
+        { ts_utc: '2026-12-15T14:00:00Z', realized_pnl: 0, unrealized_mtm: 2.25, total_mtm_pnl: 2.25 }, // 21:00 Tomsk Dec 15
+      ],
+    },
+  };
+  for (const [period, expectedLen] of [
+    ['7d', 7],
+    ['30d', 30],
+  ] as const) {
+    const res = buildBotProfitWindow(botWithMultiDayMtm, collectedAt, labels, 'ru-RU', 'Asia/Tomsk', period);
+    assert.equal(res.points.length, expectedLen);
+    assert.equal(res.points[0].mtmPnl, null);
+    assert.equal(res.points[0].hasMtmSnapshot, false);
+    assert.equal(res.points[res.points.length - 3].mtmPnl, -1.5);
+    assert.equal(res.points[res.points.length - 3].unrealizedMtm, -1.5);
+    assert.equal(res.points[res.points.length - 2].mtmPnl, 2.25);
+    assert.equal(res.points[res.points.length - 1].label, 'Сейчас');
+    assert.equal(res.points[res.points.length - 1].mtmPnl, 5.5);
+  }
+
+  // 3. Hybrid Live portfolio scoping strictly excludes LIVE_DRY_RUN live_poly_weather while preserving its own card
+  const hybridSnap = makeSnapshot({
+    env: 'live',
+    collected_at: collectedAt,
+    bots: [microLiveCopy, dryRunWeather],
+    analytics: { pnl_series: [], daily_activity: [] },
+    events: [],
+  });
+  const scopedSnap = buildScopedChartSnapshot(hybridSnap, 'live');
+  assert.equal(scopedSnap.bots.length, 1);
+  assert.equal(scopedSnap.bots[0].id, 'live_poly_copy');
+  assert.equal(scopedSnap.analytics.mtm_history?.length, 3);
+  assert.equal(scopedSnap.analytics.mtm_history?.[0].total_mtm_pnl, 13.5);
+
+  const portToday = buildPortfolioProfitWindow(scopedSnap, labels, 'ru-RU', 'Asia/Tomsk', 'today');
+  assert.equal(portToday.points[portToday.points.length - 1].mtmPnl, 5.5);
+
+  // Weather DRY-RUN bot still shows its own MTM history on its own card
+  const weatherWin = buildBotProfitWindow(dryRunWeather, collectedAt, labels, 'ru-RU', 'Asia/Tomsk', 'today');
+  assert.equal(weatherWin.points[weatherWin.points.length - 1].mtmPnl, 100);
+
+  // 4. All 4 languages & mobileI18n carry unambiguous legend & tooltip strings
+  assert.equal(ru.overview.realizedSeries, 'По факту (закрытые)');
+  assert.equal(ru.overview.totalProfitSeries, 'С учётом открытых (MTM)');
+  assert.equal(ru.overview.tooltipInPlayAtTime, 'в игре на тот момент');
+  assert.equal(ru.overview.tooltipMtmNotRecorded, 'MTM-снимок не велся');
+  for (const dict of [ru, en, fr, vi]) {
+    assert.ok(dict.overview.realizedSeries.length > 0);
+    assert.ok(dict.overview.totalProfitSeries.length > 0);
+    assert.ok(dict.overview.tooltipRealizedShort.length > 0);
+    assert.ok(dict.overview.tooltipMtmShort.length > 0);
+    assert.ok(dict.overview.tooltipInPlayAtTime.length > 0);
+    assert.ok(dict.overview.tooltipMtmNotRecorded.length > 0);
+  }
+  const mRu = getMobileStrings('ru');
+  const mEn = getMobileStrings('en');
+  assert.equal(mRu.portfolio.chartRealizedLegend, 'По факту (закрытые)');
+  assert.equal(mRu.portfolio.chartMtmLegend, 'С учётом открытых (MTM)');
+  assert.equal(mRu.portfolio.chartMtmNotRecorded, 'MTM-снимок не велся');
+  assert.ok(mEn.portfolio.chartMtmNotRecorded.length > 0);
 });

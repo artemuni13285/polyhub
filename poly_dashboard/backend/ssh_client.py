@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .control_bridge_client import DashboardControlBridgeClient
+from .mtm_history import MtmHistoryStore, parse_utc_iso
 from .registry import BOT_ID_RE, BotRegistry, normalize_env
 from .settlement import GammaSettlementCache
 from .wallet import DEFAULT_LIVE_ENV_PATH, read_live_bot_modes
@@ -96,6 +97,7 @@ class TelemetryManager:
         settlement_cache: GammaSettlementCache | None = None,
         live_env_path: Path | str | None = None,
         control_bridge: DashboardControlBridgeClient | None = None,
+        mtm_store: MtmHistoryStore | None = None,
     ) -> None:
         self.registry = registry
         self._ssh_runner = ssh_runner or get_default_command_runner()
@@ -107,6 +109,7 @@ class TelemetryManager:
         )
         self._settlement_cache = settlement_cache or GammaSettlementCache()
         self._live_env_path = Path(live_env_path) if live_env_path is not None else DEFAULT_LIVE_ENV_PATH
+        self._mtm_store: MtmHistoryStore | None = mtm_store
         self._lock = asyncio.Lock()
         self._snapshots: dict[str, dict[str, Any]] = {}
         self._last_success_ts_by_env: dict[str, float] = {}
@@ -117,6 +120,18 @@ class TelemetryManager:
         self._status: str = "connecting"
         self._bg_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
+
+    def set_mtm_store(self, mtm_store: MtmHistoryStore | None) -> None:
+        self._mtm_store = mtm_store
+
+    def get_mtm_store(self) -> MtmHistoryStore | None:
+        return self._mtm_store
+
+    def get_cached_snapshot(self, env: str = "paper") -> dict[str, Any] | None:
+        """Return the latest in-memory collector snapshot without triggering a new collector run."""
+        env_key = normalize_env(env)
+        snap = self._snapshots.get(env_key)
+        return dict(snap) if snap is not None else None
 
     async def start(self) -> None:
         self._stop_event.clear()
@@ -395,6 +410,51 @@ class TelemetryManager:
             snapshot["live_bots"] = live_info
         self._recompute_hybrid_live_aggregates(snapshot)
 
+    async def _attach_mtm_history(self, snapshot: dict[str, Any], env_key: str) -> None:
+        """Attach real recorded MTM history to portfolio analytics and each bot's analytics."""
+        bots_raw = snapshot.get("bots")
+        bots_list = [dict(b) for b in bots_raw if isinstance(b, dict)] if isinstance(bots_raw, list) else []
+        bot_ids = [str(b.get("id") or "") for b in bots_list if b.get("id")]
+
+        summary = snapshot.get("summary") if isinstance(snapshot.get("summary"), dict) else {}
+        scope = str(summary.get("scope") or "all")
+        now_dt = parse_utc_iso(snapshot.get("collected_at"))
+
+        if self._mtm_store is not None:
+            try:
+                portfolio_hist, per_bot_hist = await asyncio.to_thread(
+                    self._mtm_store.get_snapshot_histories,
+                    env_key,
+                    bot_ids=bot_ids,
+                    scope=scope,
+                    compact=True,
+                    now_utc=now_dt,
+                )
+            except Exception as exc:
+                logger.warning("Failed to read MTM history (%s): %s", env_key, exc)
+                portfolio_hist, per_bot_hist = [], {}
+        else:
+            portfolio_hist, per_bot_hist = [], {}
+
+        existing_analytics = snapshot.get("analytics")
+        base_analytics = dict(existing_analytics) if isinstance(existing_analytics, dict) else {}
+        base_analytics.setdefault("pnl_series", [])
+        base_analytics.setdefault("daily_activity", [])
+        base_analytics["mtm_history"] = portfolio_hist
+        snapshot["analytics"] = base_analytics
+
+        updated_bots: list[dict[str, Any]] = []
+        for bot in bots_list:
+            bid = str(bot.get("id") or "")
+            existing_b_an = bot.get("analytics")
+            b_an = dict(existing_b_an) if isinstance(existing_b_an, dict) else {}
+            b_an.setdefault("pnl_series", [])
+            b_an.setdefault("daily_activity", list(bot.get("daily_stats") or []))
+            b_an["mtm_history"] = per_bot_hist.get(bid, [])
+            bot["analytics"] = b_an
+            updated_bots.append(bot)
+        snapshot["bots"] = updated_bots
+
     async def get_snapshot(self, env: str = "paper") -> dict[str, Any]:
         env_key = normalize_env(env)
         if env_key not in self._snapshots:
@@ -426,7 +486,7 @@ class TelemetryManager:
                     "allocation": [],
                     "vertex_ai": None,
                 },
-                "analytics": {"pnl_series": [], "daily_activity": []},
+                "analytics": {"pnl_series": [], "daily_activity": [], "mtm_history": []},
                 "bots": [],
                 "archived_bots": [],
                 "open_positions": [],
@@ -435,11 +495,13 @@ class TelemetryManager:
                 "ssh": self.get_ssh_meta(env_key),
             }
             self._apply_live_bot_modes(fallback, env_key)
+            await self._attach_mtm_history(fallback, env_key)
             return fallback
 
         result = dict(snap)
         await self._settlement_cache.enrich_snapshot(result)
         self._apply_live_bot_modes(result, env_key)
+        await self._attach_mtm_history(result, env_key)
         result["env"] = env_key
         result["ssh"] = self.get_ssh_meta(env_key)
         return result
@@ -453,6 +515,7 @@ class TelemetryManager:
             last_ts = self._last_success_ts_by_env.get(env_key, 0.0)
             if not force and existing is not None and (now - last_ts) < max(5, interval - 2):
                 res = dict(existing)
+                await self._attach_mtm_history(res, env_key)
                 res["env"] = env_key
                 res["ssh"] = self.get_ssh_meta(env_key)
                 return res
@@ -498,6 +561,7 @@ class TelemetryManager:
 
             if env_key in self._snapshots:
                 res = dict(self._snapshots[env_key])
+                await self._attach_mtm_history(res, env_key)
                 res["env"] = env_key
                 res["ssh"] = self.get_ssh_meta(env_key)
                 return res

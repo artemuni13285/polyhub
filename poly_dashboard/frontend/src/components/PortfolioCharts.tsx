@@ -43,6 +43,8 @@ interface PortfolioProfitChartProps {
   theme: 'dark' | 'light';
   totalProfitLabel: string;
   realizedLabel: string;
+  inPlayAtTimeLabel?: string;
+  mtmNotRecordedLabel?: string;
   showForecast?: boolean;
   showActual?: boolean;
   isEmpty?: boolean;
@@ -54,72 +56,105 @@ const ProfitGlassTooltip: React.FC<{
   payload?: Array<{ payload: ProfitCurvePoint; dataKey?: string; type?: string }>;
   totalProfitLabel: string;
   realizedLabel: string;
+  inPlayAtTimeLabel: string;
+  mtmNotRecordedLabel: string;
   showForecast: boolean;
   showActual: boolean;
-}> = ({ active, payload, totalProfitLabel, realizedLabel, showForecast, showActual }) => {
+}> = ({
+  active,
+  payload,
+  totalProfitLabel,
+  realizedLabel,
+  inPlayAtTimeLabel,
+  mtmNotRecordedLabel,
+  showForecast,
+  showActual,
+}) => {
   if (!active || !payload || payload.length === 0) return null;
   const visibleEntry = payload.find((entry) => entry.type !== 'none') ?? payload[0];
   const pt = visibleEntry?.payload;
   if (!pt) return null;
 
-  const rows = [
-    ...(showActual
-      ? [
-          {
-            key: 'actual',
-            tieOrder: 0,
-            label: realizedLabel,
-            value: pt.realizedPnl,
-            dotClass: 'bg-[#34d399]',
-            valueClass:
-              pt.realizedPnl >= 0
-                ? 'text-emerald-600 dark:text-emerald-400'
-                : 'text-rose-600 dark:text-rose-400',
-          },
-        ]
-      : []),
-    ...(showForecast
-      ? [
-          {
-            key: 'forecast',
-            tieOrder: 1,
-            label: totalProfitLabel,
-            value: pt.mtmPnl,
-            dotClass: 'bg-[#38bdf8]',
-            valueClass:
-              pt.mtmPnl >= 0
-                ? 'text-blue-600 dark:text-sky-300'
-                : 'text-rose-600 dark:text-rose-400',
-          },
-        ]
-      : []),
-  ].sort((a, b) => (b.value !== a.value ? b.value - a.value : a.tieOrder - b.tieOrder));
+  const hasRealMtm = pt.hasMtmSnapshot && pt.mtmPnl !== null && Number.isFinite(pt.mtmPnl);
 
   return (
     <div
       data-testid="profit-tooltip"
-      className="glass-dropdown px-3.5 py-2.5 text-xs tabular-nums min-w-[214px] max-w-[284px]"
+      className="glass-dropdown px-3.5 py-2.5 text-xs tabular-nums min-w-[228px] max-w-[300px]"
     >
       <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-2">
         {pt.tooltipLabel}
       </div>
       <div className="space-y-1.5">
-        {rows.map((row) => (
+        {showActual && (
           <div
-            key={row.key}
             data-testid="profit-tooltip-row"
-            data-series={row.key}
+            data-series="actual"
             className="flex items-center justify-between gap-4"
           >
             <span className="text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
-              <span className={`h-2 w-2 rounded-full ${row.dotClass}`} />
-              <span>{row.label}</span>
+              <span className="h-2 w-2 rounded-full bg-[#34d399] shrink-0" />
+              <span>{realizedLabel}:</span>
             </span>
-            <span className={`font-semibold ${row.valueClass}`}>
-              {fmtSignedUsd(row.value)}
+            <span
+              className={`font-semibold ${
+                pt.realizedPnl >= 0
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              {fmtSignedUsd(pt.realizedPnl)}
             </span>
           </div>
-        ))}
+        )}
+
+        {showForecast &&
+          (hasRealMtm ? (
+            <div data-testid="profit-tooltip-row" data-series="forecast" className="space-y-0.5">
+              <div className="flex items-center justify-between gap-4">
+                <span className="text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+                  <span className="h-2 w-2 rounded-full bg-[#38bdf8] shrink-0" />
+                  <span>{totalProfitLabel}:</span>
+                </span>
+                <span
+                  className={`font-semibold ${
+                    pt.mtmPnl! >= 0
+                      ? 'text-blue-600 dark:text-sky-300'
+                      : 'text-rose-600 dark:text-rose-400'
+                  }`}
+                >
+                  {fmtSignedUsd(pt.mtmPnl!)}
+                </span>
+              </div>
+              {pt.unrealizedMtm !== null && Number.isFinite(pt.unrealizedMtm) && (
+                <div
+                  data-testid="profit-tooltip-unrealized"
+                  className="pl-3.5 flex items-center justify-between gap-3 text-[10.5px] text-slate-500 dark:text-slate-400"
+                >
+                  <span>{inPlayAtTimeLabel}:</span>
+                  <span
+                    className={`font-medium ${
+                      pt.unrealizedMtm > 0.004
+                        ? 'text-sky-600 dark:text-sky-300/90'
+                        : pt.unrealizedMtm < -0.004
+                          ? 'text-rose-600 dark:text-rose-400/90'
+                          : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    {fmtSignedUsd(pt.unrealizedMtm)}
+                  </span>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div
+              data-testid="profit-tooltip-mtm-missing"
+              className="flex items-center gap-1.5 text-[11px] text-slate-400 dark:text-slate-400/80 italic"
+            >
+              <span className="h-2 w-2 rounded-full border border-sky-400/60 shrink-0" />
+              <span>{mtmNotRecordedLabel}</span>
+            </div>
+          ))}
       </div>
       {pt.eventNote && (
         <div className="mt-2 pt-1.5 border-t border-slate-200/70 dark:border-white/10 text-[10.5px] font-medium text-slate-600 dark:text-slate-300 leading-snug">
@@ -159,9 +194,9 @@ const RightEndValueBadges: React.FC<RightEndBadgesProps> = ({
   const last = data[data.length - 1];
   const endX = offset.left + offset.width;
 
-  const rawBlueY = yScale(last.mtmPnl);
-  const rawGreenY = yScale(last.realizedPnl);
-  if (!Number.isFinite(rawBlueY) || !Number.isFinite(rawGreenY)) return null;
+  const hasBlueVal = showForecast && last.mtmPnl !== null && Number.isFinite(last.mtmPnl);
+  const rawBlueY = hasBlueVal ? yScale(last.mtmPnl!) : null;
+  const rawGreenY = showActual ? yScale(last.realizedPnl) : null;
 
   const pillX = endX + 12;
   const pillH = 22;
@@ -206,14 +241,18 @@ const RightEndValueBadges: React.FC<RightEndBadgesProps> = ({
     );
   }
 
+  const validBlue = rawBlueY !== null && Number.isFinite(rawBlueY);
+  const validGreen = rawGreenY !== null && Number.isFinite(rawGreenY);
+  if (!validBlue && !validGreen) return null;
+
   const minGap = 26;
   const minY = offset.top + 11;
   const maxY = offset.top + offset.height - 11;
 
-  let blueY = Math.max(minY, Math.min(maxY, rawBlueY));
-  let greenY = Math.max(minY, Math.min(maxY, rawGreenY));
+  let blueY = validBlue ? Math.max(minY, Math.min(maxY, rawBlueY!)) : null;
+  let greenY = validGreen ? Math.max(minY, Math.min(maxY, rawGreenY!)) : null;
 
-  if (showForecast && showActual && Math.abs(blueY - greenY) < minGap) {
+  if (blueY !== null && greenY !== null && Math.abs(blueY - greenY) < minGap) {
     const mid = (blueY + greenY) / 2;
     if (blueY <= greenY) {
       blueY = mid - minGap / 2;
@@ -236,13 +275,13 @@ const RightEndValueBadges: React.FC<RightEndBadgesProps> = ({
   }
 
   const pills = [
-    ...(showForecast
+    ...(validBlue && blueY !== null
       ? [
           {
             key: 'blue',
-            dotY: rawBlueY,
+            dotY: rawBlueY!,
             pillY: blueY,
-            label: formatChartBadgeUsd(last.mtmPnl, chartSpan),
+            label: formatChartBadgeUsd(last.mtmPnl!, chartSpan),
             dotColor: isDark ? '#38bdf8' : '#2563eb',
             haloColor: '#38bdf8',
             fill: isDark ? 'rgba(14, 24, 48, 0.86)' : 'rgba(239, 246, 255, 0.94)',
@@ -251,11 +290,11 @@ const RightEndValueBadges: React.FC<RightEndBadgesProps> = ({
           },
         ]
       : []),
-    ...(showActual
+    ...(validGreen && greenY !== null
       ? [
           {
             key: 'green',
-            dotY: rawGreenY,
+            dotY: rawGreenY!,
             pillY: greenY,
             label: formatChartBadgeUsd(last.realizedPnl, chartSpan),
             dotColor: isDark ? '#34d399' : '#059669',
@@ -331,6 +370,8 @@ export const PortfolioProfitChart: React.FC<PortfolioProfitChartProps> = ({
   theme,
   totalProfitLabel,
   realizedLabel,
+  inPlayAtTimeLabel = 'в игре на тот момент',
+  mtmNotRecordedLabel = 'MTM-снимок не велся',
   showForecast = true,
   showActual = true,
   isEmpty = false,
@@ -350,15 +391,16 @@ export const PortfolioProfitChart: React.FC<PortfolioProfitChartProps> = ({
     let min = Infinity;
     let max = -Infinity;
     for (const d of data) {
-      if (showForecast) {
+      if (showForecast && d.mtmPnl !== null && Number.isFinite(d.mtmPnl)) {
         if (d.mtmPnl < min) min = d.mtmPnl;
         if (d.mtmPnl > max) max = d.mtmPnl;
       }
-      if (showActual) {
+      if (showActual && Number.isFinite(d.realizedPnl)) {
         if (d.realizedPnl < min) min = d.realizedPnl;
         if (d.realizedPnl > max) max = d.realizedPnl;
       }
     }
+    if (!Number.isFinite(min) || !Number.isFinite(max)) return computeNiceYTicks(0, 0);
     return computeNiceYTicks(min, max);
   }, [data, showForecast, showActual, isEmpty]);
 
@@ -367,20 +409,24 @@ export const PortfolioProfitChart: React.FC<PortfolioProfitChartProps> = ({
   const rightMargin = useMemo(() => {
     if (isEmpty || !data.length) return 74;
     const last = data[data.length - 1];
-    const bLen = showForecast ? formatChartBadgeUsd(last.mtmPnl, chartSpan).length : 0;
+    const bLen =
+      showForecast && last.mtmPnl !== null
+        ? formatChartBadgeUsd(last.mtmPnl, chartSpan).length
+        : 0;
     const gLen = showActual ? formatChartBadgeUsd(last.realizedPnl, chartSpan).length : 0;
     const maxLen = Math.max(bLen, gLen, 4);
     return Math.max(78, Math.ceil(maxLen * 7.4 + 30));
   }, [data, showForecast, showActual, chartSpan, isEmpty]);
 
-  // For dense 30d series, pick clean evenly-spaced date ticks (every ~5 days + last "Now")
+  // For dense 10-min intraday or 30d series, pick ~6-7 evenly spaced unique labels + last "Now"
   const explicitXTicks = useMemo(() => {
     if (data.length < 18) return undefined;
-    const step = data.length >= 25 ? 5 : 4;
+    const step = Math.max(2, Math.floor((data.length - 1) / 6));
     const picked: string[] = [];
     for (let i = 0; i < data.length - 1; i += step) {
-      if (data.length - 1 - i >= 2) {
-        picked.push(data[i].label);
+      if (data.length - 1 - i >= Math.max(2, Math.floor(step * 0.5))) {
+        const lbl = data[i].label;
+        if (!picked.includes(lbl)) picked.push(lbl);
       }
     }
     const lastLabel = data[data.length - 1]?.label;
@@ -527,6 +573,8 @@ export const PortfolioProfitChart: React.FC<PortfolioProfitChartProps> = ({
               <ProfitGlassTooltip
                 totalProfitLabel={totalProfitLabel}
                 realizedLabel={realizedLabel}
+                inPlayAtTimeLabel={inPlayAtTimeLabel}
+                mtmNotRecordedLabel={mtmNotRecordedLabel}
                 showForecast={showForecast}
                 showActual={showActual}
               />
@@ -538,6 +586,7 @@ export const PortfolioProfitChart: React.FC<PortfolioProfitChartProps> = ({
             <Area
               type="monotone"
               dataKey="mtmPnl"
+              connectNulls={false}
               stroke={`url(#forecastCoreStroke-${uid})`}
               strokeWidth={isDark ? 7 : 5}
               strokeOpacity={isDark ? 0.45 : 0.18}
@@ -575,6 +624,7 @@ export const PortfolioProfitChart: React.FC<PortfolioProfitChartProps> = ({
             <Area
               type="monotone"
               dataKey="mtmPnl"
+              connectNulls={false}
               stroke={`url(#forecastCoreStroke-${uid})`}
               strokeWidth={3}
               strokeLinecap="round"
@@ -615,7 +665,7 @@ export const PortfolioProfitChart: React.FC<PortfolioProfitChartProps> = ({
           {isEmpty && (
             <Area
               type="monotone"
-              dataKey="mtmPnl"
+              dataKey="realizedPnl"
               stroke="transparent"
               fill="none"
               dot={false}
@@ -970,12 +1020,8 @@ export const DynamicsChartCard: React.FC<DynamicsChartCardProps> = ({
     all: t.overview.forPeriodAll,
   };
   const activePeriodCaption = periodCaptionMap[period];
-  const periodLower = activePeriodCaption.toLowerCase();
-  const chartRealizedLegendLabel = `${t.overview.chartClosedPrefix} ${periodLower}`;
-  const chartTotalLegendLabel =
-    period === 'all'
-      ? `${t.overview.chartTotalPrefix} ${periodLower}`
-      : `${t.overview.chartTotalPrefix} ${periodLower} ${t.overview.chartInclOpenSuffix}`;
+  const chartRealizedLegendLabel = t.overview.realizedSeries;
+  const chartTotalLegendLabel = t.overview.totalProfitSeries;
 
   const periodOptions: Array<{ key: ChartPeriod; label: string }> = [
     { key: 'today', label: t.overview.periodToday },
@@ -1236,8 +1282,10 @@ export const DynamicsChartCard: React.FC<DynamicsChartCardProps> = ({
           <PortfolioProfitChart
             data={profitWindow.points}
             theme={theme}
-            totalProfitLabel={chartTotalLegendLabel}
-            realizedLabel={chartRealizedLegendLabel}
+            totalProfitLabel={t.overview.tooltipMtmShort}
+            realizedLabel={t.overview.tooltipRealizedShort}
+            inPlayAtTimeLabel={t.overview.tooltipInPlayAtTime}
+            mtmNotRecordedLabel={t.overview.tooltipMtmNotRecorded}
             showActual={showActualLine}
             showForecast={showForecastLine}
             isEmpty={isEmpty}
