@@ -459,3 +459,412 @@ def test_kill_switch_alert_includes_peak_to_current_drawdown_and_mtm_vs_fact() -
     assert "$2,491.73 → $1,848.93" in legacy_text
     assert "-25.8%" in legacy_text
     assert "-25.0%" in legacy_text
+
+
+def _make_live_copy_db(path: Path, *, exec_label: str = "live", initial_bal: float = 396.06) -> None:
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        f"""
+        CREATE TABLE bots_state (
+            bot_id TEXT PRIMARY KEY, initial_balance_usd REAL, cash_usd REAL,
+            peak_equity_usd REAL, daily_start_equity_usd REAL, is_active INTEGER,
+            pause_reason TEXT, updated_at TEXT, daily_reset_date TEXT
+        );
+        CREATE TABLE tracked_wallets (address TEXT PRIMARY KEY, label TEXT, is_active INTEGER, last_processed_ts INTEGER);
+        CREATE TABLE positions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id TEXT, condition_id TEXT,
+            market_question TEXT, token_id TEXT, outcome TEXT, shares REAL,
+            avg_entry_price REAL, cost_usd REAL, source_wallet TEXT, status TEXT,
+            opened_at TEXT, closed_at TEXT
+        );
+        CREATE TABLE trades_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id TEXT, timestamp TEXT,
+            action TEXT, source_wallet TEXT, tx_hash TEXT, market_question TEXT,
+            token_id TEXT, outcome TEXT, wallet_price REAL, sim_price REAL,
+            slippage_pct REAL, size_usd REAL, shares REAL, fee_usd REAL, pnl_usd REAL,
+            note TEXT, execution_status TEXT
+        );
+        CREATE TABLE pending_orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id TEXT, tx_hash TEXT, source_wallet TEXT,
+            condition_id TEXT, token_id TEXT, outcome TEXT, market_question TEXT, side TEXT,
+            requested_usd REAL, requested_shares REAL, limit_price REAL, order_type TEXT,
+            order_id TEXT, status TEXT, filled_shares REAL, filled_usd REAL, fee_usd REAL,
+            note TEXT, created_at TEXT, updated_at TEXT
+        );
+        INSERT INTO bots_state VALUES ('live_poly_copy', {initial_bal}, 350.0, {initial_bal}, {initial_bal}, 1, NULL, '2026-12-16T10:00:00Z', '2026-12-16');
+        INSERT INTO tracked_wallets VALUES ('0xw1', 'Limousin · Спорт', 1, 1797057238);
+        INSERT INTO positions (id, bot_id, condition_id, market_question, token_id, outcome, shares, avg_entry_price, cost_usd, source_wallet, status, opened_at, closed_at)
+        VALUES (1, 'live_poly_copy', '0xc1', 'Suns vs. Pistons', 'tok1', 'Over', 20.0, 0.50, 10.0, '0xw1', 'OPEN', '2026-12-16T09:00:00Z', NULL);
+        INSERT INTO trades_log (bot_id, timestamp, action, source_wallet, tx_hash, market_question, token_id, outcome, wallet_price, sim_price, slippage_pct, size_usd, shares, fee_usd, pnl_usd, note, execution_status)
+        VALUES ('live_poly_copy', '2026-12-16T09:00:00Z', 'BUY', '0xw1', 'tx1', 'Suns vs. Pistons', 'tok1', 'Over', 0.50, 0.50, 0.0, 10.0, 20.0, 0.25, 0.0, 'exec={exec_label};oid=0xabc;signed=1', '{exec_label}');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_hub_enabled_bots_filters_weather_and_supports_future_crypto(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    repo_root = str(Path(__file__).resolve().parent.parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+
+    from ai_analyst import PortfolioAnalyst, build_facts_from_sqlite
+    from ai_analyst.analyst import build_daily_brief_prompt, build_system_prompt
+    from ai_analyst.vertex_client import VertexReply
+    from bot_poly_tg_hub import build_ai_quick_prompt
+    from src.config import load_config
+    from src.formatter import (
+        format_ai_menu,
+        format_control_panel,
+        format_daily_summary,
+        format_notifications_panel,
+        format_strategies_menu,
+    )
+
+    live_copy_db = tmp_path / "live_copy.db"
+    live_weather_db = tmp_path / "live_weather.db"
+    live_crypto_db = tmp_path / "live_crypto.db"
+    _make_live_copy_db(live_copy_db, exec_label="live", initial_bal=396.06)
+    _make_simple_bot_db(live_weather_db, "live_poly_weather", cash=200.0)
+    _make_simple_bot_db(live_crypto_db, "live_poly_crypto", cash=300.0)
+
+    cfg_file = tmp_path / "live_hub_config.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "hub_title": "PolyHub Control [Live]",
+                "env_badge": "AUTO",
+                "state_db_path": str(tmp_path / "live_state.db"),
+                "bots": [
+                    {
+                        "id": "live_poly_copy",
+                        "name": "Копитрейдер [Live]",
+                        "short_name": "Копи Live",
+                        "emoji": "⚡",
+                        "module_type": "poly_copy",
+                        "db_path": str(live_copy_db),
+                    },
+                    {
+                        "id": "live_poly_weather",
+                        "name": "Погода v2 [Live]",
+                        "short_name": "Погода Live",
+                        "emoji": "🌦️",
+                        "module_type": "poly_weather",
+                        "db_path": str(live_weather_db),
+                    },
+                    {
+                        "id": "live_poly_crypto",
+                        "name": "Крипто-опционы [Live]",
+                        "short_name": "Крипто Live",
+                        "emoji": "🟣",
+                        "module_type": "poly_crypto",
+                        "db_path": str(live_crypto_db),
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("POLY_TG_HUB_TOKEN", "dummy-tok")
+    monkeypatch.setenv("ALLOWED_CHAT_IDS", "735744300")
+    monkeypatch.setenv("HUB_ENABLED_BOTS", "poly_copy")
+    monkeypatch.delenv("COPY_EXECUTION_MODE", raising=False)
+    monkeypatch.delenv("COPY_LIVE_DRY_RUN", raising=False)
+
+    cfg = load_config(cfg_file)
+    assert [b.id for b in cfg.bots] == ["live_poly_copy"]
+
+    # Adding poly_crypto to HUB_ENABLED_BOTS enables it with zero code edits!
+    monkeypatch.setenv("HUB_ENABLED_BOTS", "poly_copy,poly_crypto")
+    cfg_two = load_config(cfg_file)
+    assert [b.id for b in cfg_two.bots] == ["live_poly_copy", "live_poly_crypto"]
+
+    # Paper config without HUB_ENABLED_BOTS stays 100% compatible with all 4 bots
+    monkeypatch.delenv("HUB_ENABLED_BOTS", raising=False)
+    monkeypatch.delenv("HUB_ENV_BADGE", raising=False)
+    paper_cfg_file = tmp_path / "paper_hub_config.json"
+    paper_cfg_file.write_text(
+        json.dumps(
+            {
+                "bots": [
+                    {"id": "poly_copy", "name": "Копитрейдер", "short_name": "Копи", "emoji": "🔵", "module_type": "poly_copy", "db_path": str(tmp_path / "c.db")},
+                    {"id": "poly_weather", "name": "Погода v2", "short_name": "Погода", "emoji": "🟢", "module_type": "poly_weather", "db_path": str(tmp_path / "w.db")},
+                    {"id": "poly_crypto", "name": "Крипто-опционы", "short_name": "Крипто", "emoji": "🟣", "module_type": "poly_crypto", "db_path": str(tmp_path / "cr.db")},
+                    {"id": "poly_sport", "name": "Спорт-Value", "short_name": "Спорт", "emoji": "🟠", "module_type": "poly_sport", "db_path": str(tmp_path / "sp.db")},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    paper_cfg = load_config(paper_cfg_file)
+    assert [b.id for b in paper_cfg.bots] == ["poly_copy", "poly_weather", "poly_crypto", "poly_sport"]
+    assert paper_cfg.is_live_hub is False
+
+    # Now inspect live hub (poly_copy only): ZERO mentions of poly_weather / Погода anywhere!
+    toggled_calls: list[tuple[str, str]] = []
+    hub = PolyTgHub(
+        cfg,
+        control_client=ControlBridgeClient("", "", executor_override=lambda b, a: (toggled_calls.append((b, a)) or {"ok": True})),
+        analyst=PortfolioAnalyst(
+            llm_transport=lambda _sys, _msgs: _async_val(VertexReply(text="Разбор **Копитрейдер [Live]**.", model="gemini-test"))
+        ),
+        enable_network=False,
+    )
+    try:
+        portfolio = await hub._collect_portfolio()
+        assert len(portfolio.bots) == 1
+        # Capital MUST strictly be $396.06 (NOT $596.06 with frozen Weather's $200!)
+        assert portfolio.initial_deposit_usd == pytest.approx(396.06)
+
+        ov_txt, _ = format_overview(portfolio)
+        st_txt, st_kb = format_strategies_menu(portfolio)
+        ctl_txt, ctl_kb = format_control_panel(portfolio)
+        nf_txt, nf_kb = format_notifications_panel(hub.state_db.get_prefs(), cfg.bots)
+        daily_txt = format_daily_summary(portfolio)
+        ai_txt, _ = format_ai_menu(hub.analyst.status_info, active_mode=True, bots=cfg.bots)
+        q7d = build_ai_quick_prompt("7d", cfg.bots) or ""
+
+        # Verify toggling bot_live_poly_copy pref works cleanly
+        prefs_after = hub.state_db.toggle_pref("bot_live_poly_copy")
+        assert prefs_after["bot_live_poly_copy"] is False
+        prefs_restored = hub.state_db.toggle_pref("bot_live_poly_copy")
+        assert prefs_restored["bot_live_poly_copy"] is True
+
+        facts = build_facts_from_sqlite(portfolio, hub._bot_db_map())
+        facts_json = json.dumps(facts, ensure_ascii=False)
+        sys_prompt = build_system_prompt(facts)
+        brief_prompt = build_daily_brief_prompt(facts)
+
+        assert facts["portfolio"]["initial_deposit_usd"] == pytest.approx(396.06)
+        assert facts["portfolio"]["mode"] == "MICRO_LIVE"
+        assert "weather_analytics" not in facts
+        assert [s["id"] for s in facts["strategies"]] == ["live_poly_copy"]
+
+        combined_ui = "\n".join(
+            [
+                ov_txt,
+                st_txt,
+                json.dumps(st_kb, ensure_ascii=False),
+                ctl_txt,
+                json.dumps(ctl_kb, ensure_ascii=False),
+                nf_txt,
+                json.dumps(nf_kb, ensure_ascii=False),
+                daily_txt,
+                ai_txt,
+                q7d,
+                facts_json,
+                sys_prompt,
+                brief_prompt,
+            ]
+        ).lower()
+        assert "poly_weather" not in combined_ui
+        assert "погода" not in combined_ui
+        assert "weather_analytics" not in combined_ui
+
+        # Old inline callback for live_poly_weather MUST be ignored safely
+        sent_cb: list[tuple[str, dict[str, Any]]] = []
+
+        async def _fake_api(method: str, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+            sent_cb.append((method, payload))
+            return {"ok": True, "result": {}}
+
+        hub.api_call = _fake_api  # type: ignore[method-assign]
+        await hub.handle_update(
+            {
+                "callback_query": {
+                    "id": "cb_old_weather",
+                    "from": {"id": 735744300},
+                    "message": {"chat": {"id": 735744300}, "message_id": 99},
+                    "data": "ctl:one:live_poly_weather:resume",
+                }
+            }
+        )
+        assert toggled_calls == []
+    finally:
+        await hub.close()
+
+
+async def _async_val(val: Any) -> Any:
+    return val
+
+
+@pytest.mark.asyncio
+async def test_dynamic_env_badge_micro_live_vs_dry_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    repo_root = str(Path(__file__).resolve().parent.parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+
+    from ai_analyst import PortfolioAnalyst
+    from ai_analyst.vertex_client import VertexReply
+    from src.reader import resolve_dynamic_env_badge
+
+    monkeypatch.delenv("COPY_EXECUTION_MODE", raising=False)
+    monkeypatch.delenv("COPY_LIVE_DRY_RUN", raising=False)
+
+    # 1) MICRO_LIVE active bot -> [LIVE · MICRO-LIVE] in pushes, notifications, daily summary, AI brief
+    live_db = tmp_path / "copy_micro.db"
+    _make_live_copy_db(live_db, exec_label="live")
+    cfg_micro = HubConfig(
+        bot_token="dummy",
+        allowed_chat_ids=frozenset({735744300}),
+        hub_title="PolyHub Control [Live]",
+        env_badge="AUTO",
+        state_db_path=str(tmp_path / "st_micro.db"),
+        bots=(
+            BotTarget("live_poly_copy", "Копитрейдер [Live]", "Копи Live", "⚡", "poly_copy", str(live_db)),
+        ),
+    )
+    assert resolve_dynamic_env_badge(cfg_micro) == "[LIVE · MICRO-LIVE]"
+
+    hub = PolyTgHub(
+        cfg_micro,
+        analyst=PortfolioAnalyst(
+            llm_transport=lambda _s, _m: _async_val(VertexReply(text="Итоги MICRO_LIVE.", model="gemini-test"))
+        ),
+        enable_network=False,
+    )
+    sent_msgs: list[str] = []
+
+    async def _cap_api(method: str, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        if method == "sendMessage":
+            sent_msgs.append(str(payload.get("text") or ""))
+        return {"ok": True, "result": {}}
+
+    hub.api_call = _cap_api  # type: ignore[method-assign]
+    try:
+        # Notifications panel -> prefixed with [LIVE · MICRO-LIVE]
+        await hub.handle_update({"message": {"chat": {"id": 735744300}, "text": BTN_NOTIFS}})
+        assert "[LIVE · MICRO-LIVE]" in sent_msgs[-1]
+        assert "[LIVE · DRY-RUN]" not in sent_msgs[-1]
+
+        # Daily summary + AI brief -> BOTH carry [LIVE · MICRO-LIVE]
+        sent_msgs.clear()
+        ran = await hub.watcher.check_daily_summary(now_utc=datetime(2026, 12, 16, 15, 5, tzinfo=timezone.utc))
+        assert ran is True
+        assert len(sent_msgs) == 2
+        assert all("[LIVE · MICRO-LIVE]" in m for m in sent_msgs)
+        assert all("[LIVE · DRY-RUN]" not in m for m in sent_msgs)
+    finally:
+        await hub.close()
+
+    # 2) All bots in DRY-RUN -> [LIVE · DRY-RUN]
+    dry_db = tmp_path / "copy_dry.db"
+    _make_live_copy_db(dry_db, exec_label="dry_run")
+    cfg_dry = HubConfig(
+        bot_token="dummy",
+        allowed_chat_ids=frozenset({735744300}),
+        hub_title="PolyHub Control [Live]",
+        env_badge="AUTO",
+        state_db_path=str(tmp_path / "st_dry.db"),
+        bots=(
+            BotTarget("live_poly_copy", "Копитрейдер [Live]", "Копи Live", "⚡", "poly_copy", str(dry_db)),
+        ),
+    )
+    assert resolve_dynamic_env_badge(cfg_dry) == "[LIVE · DRY-RUN]"
+
+
+@pytest.mark.asyncio
+async def test_critical_alert_retry_backoff_and_permanent_failure_logging(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import httpx
+
+    live_db = tmp_path / "copy_crit.db"
+    _make_live_copy_db(live_db, exec_label="live")
+
+    cfg = HubConfig(
+        bot_token="SECRET_TG_TOKEN_123456",
+        allowed_chat_ids=frozenset({735744300}),
+        hub_title="PolyHub Control [Live]",
+        env_badge="AUTO",
+        state_db_path=str(tmp_path / "st_crit.db"),
+        critical_alert_max_retries=4,
+        critical_alert_base_delay_seconds=0.001,
+        bots=(
+            BotTarget("live_poly_copy", "Копитрейдер [Live]", "Копи Live", "⚡", "poly_copy", str(live_db)),
+        ),
+    )
+    hub = PolyTgHub(cfg, enable_network=False)
+
+    # Seed watcher first (0 spam)
+    assert await hub.watcher.poll_once() == []
+
+    # 1) Simulate transient failures (Timeout -> HTTP 503 -> HTTP 429 Retry-After -> 200 OK)
+    attempts: list[int] = []
+    delivered_texts: list[str] = []
+
+    def handler_eventual_ok(request: httpx.Request) -> httpx.Response:
+        attempts.append(len(attempts) + 1)
+        n = len(attempts)
+        if n == 1:
+            raise httpx.ReadTimeout("simulated timeout", request=request)
+        if n == 2:
+            return httpx.Response(503, text="Bad Gateway")
+        if n == 3:
+            return httpx.Response(429, json={"ok": False, "parameters": {"retry_after": 0.001}})
+        body = json.loads(request.content.decode("utf-8"))
+        delivered_texts.append(body.get("text", ""))
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 42}})
+
+    await hub._tg.aclose()
+    hub._tg = httpx.AsyncClient(transport=httpx.MockTransport(handler_eventual_ok))
+    try:
+        # Trigger Kill-Switch (reconcile_drift), CLOB_INSUFFICIENT_BALANCE, and COMMIT_FAILED
+        conn = sqlite3.connect(live_db)
+        conn.execute(
+            "UPDATE bots_state SET is_active = 0, pause_reason = 'kill_switch: reconcile_drift (diff=+5.00$)' WHERE bot_id = 'live_poly_copy'"
+        )
+        conn.execute(
+            """
+            INSERT INTO trades_log (bot_id, timestamp, action, source_wallet, tx_hash, market_question, token_id, outcome, wallet_price, sim_price, slippage_pct, size_usd, shares, fee_usd, pnl_usd, note, execution_status)
+            VALUES ('live_poly_copy', '2026-12-16T10:05:00Z', 'CLOB_INSUFFICIENT_BALANCE', '0xw1', 'tx_bal', 'Lakers vs. Heat', 'tok_x', 'Lakers', 0.50, 0.50, 0.0, 12.0, 0.0, 0.0, 0.0, 'clob_CLOB_INSUFFICIENT_BALANCE: not enough balance', 'live')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO pending_orders (bot_id, tx_hash, source_wallet, condition_id, token_id, outcome, market_question, side, requested_usd, requested_shares, limit_price, order_type, order_id, status, filled_shares, filled_usd, fee_usd, note, created_at, updated_at)
+            VALUES ('live_poly_copy', 'tx_cf', '0xw1', '0xc_cf', 'tok_cf', 'Yes', 'Arsenal vs. Chelsea', 'BUY', 10.0, 20.0, 0.50, 'FOK', '0xoid_cf_123', 'COMMIT_FAILED', 20.0, 10.0, 0.25, 'sqlite_locked', '2026-12-16T10:06:00Z', '2026-12-16T10:06:01Z')
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        evs = await hub.watcher.poll_once()
+        assert len(evs) == 3
+        assert all(e.critical for e in evs)
+        # First alert took 4 attempts (3 transient failures + 1 success), next two succeeded on attempt 1 -> 6 total HTTP tries
+        assert len(attempts) == 6
+        assert len(delivered_texts) == 3
+        assert any("KILL-SWITCH" in t and "расхождение сверки" in t and "[LIVE · MICRO-LIVE]" in t for t in delivered_texts)
+        assert any("COMMIT_FAILED" in t and "0xoid_cf_123" in t for t in delivered_texts)
+        assert any("CLOB_INSUFFICIENT_BALANCE" in t for t in delivered_texts)
+
+        # 2) Permanent failure across all retries MUST log ERROR and NEVER leak bot_token
+        fail_attempts = 0
+
+        def handler_always_fail(request: httpx.Request) -> httpx.Response:
+            nonlocal fail_attempts
+            fail_attempts += 1
+            raise httpx.ConnectTimeout("network unreachable", request=request)
+
+        await hub._tg.aclose()
+        hub._tg = httpx.AsyncClient(transport=httpx.MockTransport(handler_always_fail))
+        with caplog.at_level("ERROR", logger="poly_tg_hub"):
+            ok = await hub.broadcast_alert("🚨 Critical test alert", critical=True)
+        assert ok is False
+        assert fail_attempts == 4
+        err_logs = "\n".join(r.getMessage() for r in caplog.records if r.levelname == "ERROR")
+        assert "CRITICAL ALERT DELIVERY FAILED" in err_logs
+        assert "SECRET_TG_TOKEN_123456" not in err_logs
+    finally:
+        await hub.close()

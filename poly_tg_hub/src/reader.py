@@ -19,12 +19,12 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 from zoneinfo import ZoneInfo
 
 import httpx
 
-from .config import BotTarget
+from .config import BotTarget, HubConfig
 
 for _cand in (Path("/app"), Path(__file__).resolve().parents[2], Path(__file__).resolve().parents[1]):
     _s = str(_cand)
@@ -227,6 +227,7 @@ class BotSnapshot:
     buys_24h: int = 0
     closes_24h: int = 0
     realized_pnl_24h: float = 0.0
+    execution_mode: str = "PAPER"  # PAPER | LIVE_DRY_RUN | MICRO_LIVE
     error: str = ""
 
 
@@ -487,6 +488,161 @@ def compute_financials(
     )
 
 
+def _normalize_exec_mode(raw: str | None) -> str:
+    val = (raw or "").strip().upper()
+    if val in ("MICRO_LIVE", "LIVE"):
+        return "MICRO_LIVE"
+    if val in ("LIVE_DRY_RUN", "DRY_RUN", "DRY-RUN"):
+        return "LIVE_DRY_RUN"
+    if val == "PAPER":
+        return "PAPER"
+    return ""
+
+
+def _env_exec_mode_for_target(target: BotTarget) -> str:
+    """Resolve optional per-bot execution mode from live compose env vars (e.g. COPY_EXECUTION_MODE)."""
+    mtype = target.module_type.strip().lower()
+    prefix_map = {
+        "poly_copy": "COPY",
+        "poly_weather": "WEATHER",
+        "poly_crypto": "CRYPTO",
+        "poly_sport": "SPORT",
+    }
+    pref = prefix_map.get(mtype)
+    if not pref:
+        return ""
+    explicit = _normalize_exec_mode(os.getenv(f"{pref}_EXECUTION_MODE"))
+    if explicit:
+        return explicit
+    dry_raw = os.getenv(f"{pref}_LIVE_DRY_RUN")
+    if dry_raw is not None and dry_raw.strip():
+        return "MICRO_LIVE" if dry_raw.strip().lower() in ("0", "false", "no") else "LIVE_DRY_RUN"
+    return ""
+
+
+def detect_bot_execution_mode(
+    target: BotTarget,
+    conn: sqlite3.Connection | None,
+    tbls: set[str],
+    bot_meta: dict[str, str],
+) -> str:
+    """Detect actual execution mode (`PAPER` | `LIVE_DRY_RUN` | `MICRO_LIVE`) strictly read-only."""
+    is_live_bot = target.id.strip().lower().startswith("live_") or _normalize_exec_mode(target.execution_mode) in (
+        "MICRO_LIVE",
+        "LIVE_DRY_RUN",
+    )
+    if not is_live_bot:
+        return "PAPER"
+
+    cfg_mode = _normalize_exec_mode(target.execution_mode)
+    if cfg_mode in ("MICRO_LIVE", "LIVE_DRY_RUN"):
+        return cfg_mode
+
+    env_mode = _env_exec_mode_for_target(target)
+    if env_mode in ("MICRO_LIVE", "LIVE_DRY_RUN"):
+        return env_mode
+
+    meta_mode = _normalize_exec_mode(bot_meta.get("execution_mode"))
+    if meta_mode in ("MICRO_LIVE", "LIVE_DRY_RUN"):
+        return meta_mode
+
+    if conn is not None:
+        try:
+            if "trades_log" in tbls:
+                cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(trades_log)").fetchall()}
+                if "execution_status" in cols:
+                    row = conn.execute(
+                        "SELECT execution_status, note FROM trades_log "
+                        "WHERE bot_id = ? AND action IN ('BUY', 'SELL') ORDER BY id DESC LIMIT 1",
+                        (target.id,),
+                    ).fetchone()
+                    if row is not None:
+                        es = str(row["execution_status"] or "").strip().lower()
+                        note = str(row["note"] or "").lower()
+                        if es == "live" or "exec=live" in note:
+                            return "MICRO_LIVE"
+                        if es == "dry_run" or "exec=dry_run" in note:
+                            return "LIVE_DRY_RUN"
+                else:
+                    row = conn.execute(
+                        "SELECT note FROM trades_log "
+                        "WHERE bot_id = ? AND action IN ('BUY', 'SELL') ORDER BY id DESC LIMIT 1",
+                        (target.id,),
+                    ).fetchone()
+                    if row is not None:
+                        note = str(row["note"] or "").lower()
+                        if "exec=live" in note:
+                            return "MICRO_LIVE"
+                        if "exec=dry_run" in note:
+                            return "LIVE_DRY_RUN"
+            if "pending_orders" in tbls:
+                cnt_row = conn.execute("SELECT COUNT(*) AS c FROM pending_orders").fetchone()
+                if cnt_row and safe_int(cnt_row["c"]) > 0:
+                    return "MICRO_LIVE"
+        except Exception:
+            pass
+
+    return "LIVE_DRY_RUN"
+
+
+def _probe_bot_mode_and_active_sync(target: BotTarget) -> tuple[bool, str]:
+    """Lightweight read-only probe of (is_active, execution_mode) without full portfolio aggregation."""
+    if not os.path.exists(target.db_path):
+        return False, detect_bot_execution_mode(target, None, set(), {})
+    conn = open_sqlite_ro(target.db_path)
+    try:
+        tbls = get_table_names(conn)
+        is_active = False
+        if "bots_state" in tbls:
+            st_row = conn.execute("SELECT is_active FROM bots_state WHERE bot_id = ? LIMIT 1", (target.id,)).fetchone()
+            if st_row is None:
+                st_row = conn.execute("SELECT is_active FROM bots_state LIMIT 1").fetchone()
+            if st_row is not None:
+                is_active = bool(st_row["is_active"])
+        bot_meta: dict[str, str] = {}
+        if "bot_meta" in tbls:
+            bot_meta = {
+                str(r["meta_key"]): str(r["meta_value"])
+                for r in conn.execute("SELECT meta_key, meta_value FROM bot_meta WHERE bot_id = ?", (target.id,)).fetchall()
+            }
+        mode = detect_bot_execution_mode(target, conn, tbls, bot_meta)
+        return is_active, mode
+    except Exception:
+        return False, detect_bot_execution_mode(target, None, set(), {})
+    finally:
+        conn.close()
+
+
+def resolve_dynamic_env_badge(
+    cfg: HubConfig,
+    bots: Sequence[BotSnapshot] | None = None,
+) -> str:
+    """Dynamically determine Live hub badge (`[LIVE · MICRO-LIVE]` vs `[LIVE · DRY-RUN]`, or `""` for Paper).
+
+    - Paper hub (`not cfg.is_live_hub`): always returns `""`.
+    - Live hub: inspects active bots' actual `execution_mode` (falls back to all configured bots if all are paused).
+      If any bot is in `MICRO_LIVE` / `LIVE` -> `[LIVE · MICRO-LIVE]`; if all are in `DRY-RUN` -> `[LIVE · DRY-RUN]`.
+    """
+    if not cfg.is_live_hub:
+        return ""
+
+    raw_badge = (cfg.env_badge or "").strip()
+    dynamic_tokens = {"", "AUTO", "[LIVE]", "[LIVE · DRY-RUN]", "[LIVE · MICRO-LIVE]"}
+    if raw_badge and raw_badge.upper() not in {t.upper() for t in dynamic_tokens}:
+        return raw_badge
+
+    if bots is not None:
+        states = [(b.is_active, b.execution_mode) for b in bots]
+    else:
+        states = [_probe_bot_mode_and_active_sync(t) for t in cfg.bots]
+
+    active_states = [st for st in states if st[0]]
+    pool = active_states or states
+    if any(str(mode or "").upper() in ("MICRO_LIVE", "LIVE") for _, mode in pool):
+        return "[LIVE · MICRO-LIVE]"
+    return "[LIVE · DRY-RUN]"
+
+
 class TelemetryReader:
     def __init__(
         self,
@@ -572,6 +728,7 @@ class TelemetryReader:
                     for r in conn.execute("SELECT meta_key, meta_value FROM bot_meta WHERE bot_id = ?", (target.id,)).fetchall()
                 }
             snap.accounting_ok = bot_meta.get("accounting_ok") != "0"
+            snap.execution_mode = detect_bot_execution_mode(target, conn, tbls, bot_meta)
 
             last_scan: dict[str, Any] = {}
             if bot_meta.get("last_scan_summary_json"):

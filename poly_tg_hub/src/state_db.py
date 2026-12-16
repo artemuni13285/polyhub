@@ -71,9 +71,10 @@ CREATE INDEX IF NOT EXISTS idx_ai_chat_history_chat ON ai_chat_history (chat_id,
 
 
 class HubStateDB:
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(self, db_path: str | Path, known_bot_ids: tuple[str, ...] = ()) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._known_bot_pref_keys: frozenset[str] = frozenset(f"bot_{bid}" for bid in known_bot_ids if bid)
         self._conn = sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(SCHEMA_SQL)
@@ -82,9 +83,15 @@ class HubStateDB:
     def close(self) -> None:
         self._conn.close()
 
+    def _is_valid_pref_key(self, pref_key: str) -> bool:
+        return pref_key in DEFAULT_PREFS or pref_key in self._known_bot_pref_keys or pref_key.startswith("bot_")
+
     def _seed_default_prefs(self) -> None:
         now = utc_now_iso()
-        for key, default_val in DEFAULT_PREFS.items():
+        seed_map = dict(DEFAULT_PREFS)
+        for bk in self._known_bot_pref_keys:
+            seed_map.setdefault(bk, True)
+        for key, default_val in seed_map.items():
             self._conn.execute(
                 """
                 INSERT OR IGNORE INTO notification_prefs (pref_key, enabled, updated_at)
@@ -97,6 +104,8 @@ class HubStateDB:
     def get_prefs(self) -> dict[str, bool]:
         rows = self._conn.execute("SELECT pref_key, enabled FROM notification_prefs").fetchall()
         prefs = dict(DEFAULT_PREFS)
+        for bk in self._known_bot_pref_keys:
+            prefs.setdefault(bk, True)
         for r in rows:
             k = str(r["pref_key"])
             prefs[k] = True if k in LOCKED_ON_PREFS else bool(r["enabled"])
@@ -106,9 +115,9 @@ class HubStateDB:
         if pref_key in LOCKED_ON_PREFS:
             return self.get_prefs()
         prefs = self.get_prefs()
-        if pref_key not in DEFAULT_PREFS:
+        if not self._is_valid_pref_key(pref_key):
             return prefs
-        new_val = not prefs[pref_key]
+        new_val = not prefs.get(pref_key, True)
         self._conn.execute(
             """
             INSERT INTO notification_prefs (pref_key, enabled, updated_at)
@@ -123,7 +132,7 @@ class HubStateDB:
     def set_pref(self, pref_key: str, enabled: bool) -> dict[str, bool]:
         if pref_key in LOCKED_ON_PREFS:
             enabled = True
-        if pref_key not in DEFAULT_PREFS:
+        if not self._is_valid_pref_key(pref_key):
             return self.get_prefs()
         self._conn.execute(
             """

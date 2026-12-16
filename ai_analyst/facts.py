@@ -240,12 +240,13 @@ def _enrich_db_extras(db_paths: dict[str, str]) -> dict[str, Any]:
         finally:
             w_conn.close()
 
-    # 3. poly_crypto & poly_sport: skip funnels & feed status
-    for bot_key, skip_key, feed_key in (
-        ("poly_crypto", "crypto_skips", "crypto_feed"),
-        ("poly_sport", "sport_skips", "sport_feed"),
+    # 3. poly_crypto / live_poly_crypto & poly_sport / live_poly_sport: skip funnels & feed status
+    for bot_keys, skip_key, feed_key in (
+        (("poly_crypto", "live_poly_crypto"), "crypto_skips", "crypto_feed"),
+        (("poly_sport", "live_poly_sport"), "sport_skips", "sport_feed"),
     ):
-        conn = _open_sqlite_ro(db_paths.get(bot_key, ""))
+        db_p = next((db_paths.get(k, "") for k in bot_keys if db_paths.get(k)), "")
+        conn = _open_sqlite_ro(db_p)
         if conn is None:
             continue
         try:
@@ -341,6 +342,7 @@ def build_facts_from_snapshot(
     crypto_detail: dict[str, Any] = {}
     sport_detail: dict[str, Any] = {}
     weather_detail: dict[str, Any] = {}
+    present_types: set[str] = set()
 
     for b in bots:
         bid = str(b.get("id") or "")
@@ -435,6 +437,7 @@ def build_facts_from_snapshot(
 
         mtype = str(b.get("module_type") or "")
         if bid in ("poly_copy", "live_poly_copy") or mtype == "poly_copy":
+            present_types.add("poly_copy")
             slip_map = extras["copy_whale_slippage"]
             for w in det.get("wallets") or []:
                 addr = str(w.get("address") or w.get("wallet") or "").lower()
@@ -515,13 +518,15 @@ def build_facts_from_snapshot(
             )
 
         elif bid in ("poly_weather", "live_poly_weather") or mtype == "poly_weather":
+            present_types.add("poly_weather")
             weather_detail = {
                 "calibration": extras["weather_calibration"],
                 "by_horizon": extras["weather_horizon_stats"],
                 "by_city": extras["weather_city_stats"],
             }
 
-        elif bid == "poly_crypto":
+        elif bid in ("poly_crypto", "live_poly_crypto") or mtype == "poly_crypto":
+            present_types.add("poly_crypto")
             skips = extras["crypto_skips"] or {
                 str(s.get("action")): _si(s.get("count"))
                 for s in (det.get("skip_summary") or [])
@@ -534,7 +539,8 @@ def build_facts_from_snapshot(
                 "skip_funnel": skips,
             }
 
-        elif bid == "poly_sport":
+        elif bid in ("poly_sport", "live_poly_sport") or mtype == "poly_sport":
+            present_types.add("poly_sport")
             skips = extras["sport_skips"] or {
                 str(s.get("action")): _si(s.get("count"))
                 for s in (det.get("skip_summary") or [])
@@ -585,7 +591,7 @@ def build_facts_from_snapshot(
     else:
         portfolio_mode = "PAPER_SIMULATION"
 
-    return {
+    facts_out: dict[str, Any] = {
         "generated_at_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "env": snap_env,
         "live_execution_mode": live_exec_mode or None,
@@ -620,18 +626,23 @@ def build_facts_from_snapshot(
             "via_proxy": geo.get("via_proxy"),
         },
         "strategies": strategies_summary,
-        "weather_analytics": weather_detail,
-        "copy_whales": {
+    }
+    if "poly_weather" in present_types:
+        facts_out["weather_analytics"] = weather_detail
+    if "poly_copy" in present_types:
+        facts_out["copy_whales"] = {
             "top_5": copy_whales[:5],
             "bottom_5": list(reversed(copy_whales[-5:])) if len(copy_whales) > 5 else [],
             "all_ranked": copy_whales,
             "total_tracked": len(copy_whales),
-        },
-        "crypto_analytics": crypto_detail,
-        "sport_analytics": sport_detail,
-        "recent_25_closed": all_closed_sorted[:25],
-        "top_10_open_movers": top_10_open[:10],
-    }
+        }
+    if "poly_crypto" in present_types:
+        facts_out["crypto_analytics"] = crypto_detail
+    if "poly_sport" in present_types:
+        facts_out["sport_analytics"] = sport_detail
+    facts_out["recent_25_closed"] = all_closed_sorted[:25]
+    facts_out["top_10_open_movers"] = top_10_open[:10]
+    return facts_out
 
 
 def build_facts_from_sqlite(
@@ -679,7 +690,7 @@ def build_facts_from_sqlite(
         mtype = str(getattr(b.target, "module_type", "") or "")
         if bid in ("poly_copy", "live_poly_copy") or mtype == "poly_copy":
             details["wallets"] = b.top_whales
-        elif bid == "poly_sport":
+        elif bid in ("poly_sport", "live_poly_sport") or mtype == "poly_sport":
             details["last_scan_summary"] = b.sport_summary
         bots_list.append(
             {
@@ -687,6 +698,7 @@ def build_facts_from_sqlite(
                 "module_type": mtype,
                 "name": b.target.name,
                 "db_path": db_paths.get(bid, b.target.db_path),
+                "execution_mode": str(getattr(b, "execution_mode", "") or ""),
                 "state": {"is_active": b.is_active, "pause_reason": b.pause_reason},
                 "metrics": {
                     "initial_balance_usd": b.initial_balance_usd,
@@ -705,8 +717,17 @@ def build_facts_from_sqlite(
         )
 
     inferred_env = "live" if any(str(b.get("id", "")).startswith("live_") for b in bots_list) else "paper"
+    live_exec_mode = ""
+    if inferred_env == "live":
+        active_live = [b for b in bots_list if (b.get("state") or {}).get("is_active")]
+        check_pool = active_live or bots_list
+        if any(str(b.get("execution_mode") or "").upper() in ("MICRO_LIVE", "LIVE") for b in check_pool):
+            live_exec_mode = "MICRO_LIVE"
+        else:
+            live_exec_mode = "LIVE_DRY_RUN"
     pseudo_snapshot = {
         "env": inferred_env,
+        "live_execution_mode": live_exec_mode,
         "summary": {
             "initial_balance_usd": portfolio.initial_deposit_usd,
             "cash_usd": portfolio.cash_usd,
@@ -718,7 +739,8 @@ def build_facts_from_sqlite(
         "bots": bots_list,
         "system": {},
     }
-    return build_facts_from_snapshot(pseudo_snapshot, db_paths=db_paths, now_utc=now_utc)
+    filtered_db_paths = {b["id"]: b["db_path"] for b in bots_list if b.get("db_path")}
+    return build_facts_from_snapshot(pseudo_snapshot, db_paths=filtered_db_paths, now_utc=now_utc)
 
 
 def render_facts_json(facts: dict[str, Any]) -> str:

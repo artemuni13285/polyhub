@@ -331,7 +331,9 @@ def format_open_positions_page(
                 f"   При победе: <b>{fmt_signed_usd(p.win_profit_usd)}</b> · Расчёт: {settle_str} Томск"
             )
 
-    kb_rows: list[list[dict[str, str]]] = [_filter_bar("op", bot_filter, bots)]
+    kb_rows: list[list[dict[str, str]]] = []
+    if len(bots) > 1:
+        kb_rows.append(_filter_bar("op", bot_filter, bots))
     if total_pages > 1:
         nav: list[dict[str, str]] = []
         if page > 1:
@@ -401,7 +403,9 @@ def format_closed_positions_page(
                 f"   {cost_s} → {pay_s} · PnL: <b>{pnl_s}</b>{roi_s} · {closed_t}"
             )
 
-    kb_rows: list[list[dict[str, str]]] = [_filter_bar("cl", bot_filter, bots)]
+    kb_rows: list[list[dict[str, str]]] = []
+    if len(bots) > 1:
+        kb_rows.append(_filter_bar("cl", bot_filter, bots))
     if total_pages > 1:
         nav: list[dict[str, str]] = []
         if page > 1:
@@ -435,22 +439,28 @@ def format_control_panel(
         act = "pause" if b.is_active else "resume"
         kb_rows.append([{"text": btn_txt, "callback_data": f"ctl:one:{b.target.id}:{act}"}])
 
-    if confirm_all in ("pause", "resume"):
-        action_ru = "поставить на ПАУЗУ все 4 стратегии" if confirm_all == "pause" else "ЗАПУСТИТЬ все 4 стратегии"
-        lines.append(f"\n⚠️ <b>Подтвердите действие:</b> {action_ru}?")
-        kb_rows.append(
-            [
-                {"text": "✅ Подтвердить", "callback_data": f"ctl:all_exec:{confirm_all}"},
-                {"text": "✖️ Отмена", "callback_data": "ctl:refresh"},
-            ]
-        )
-    else:
-        kb_rows.append(
-            [
-                {"text": "🛑 Пауза ВСЕМ", "callback_data": "ctl:all_ask:pause"},
-                {"text": "▶️ Запустить ВСЕ", "callback_data": "ctl:all_ask:resume"},
-            ]
-        )
+    if len(portfolio.bots) > 1:
+        if confirm_all in ("pause", "resume"):
+            n_bots = len(portfolio.bots)
+            action_ru = (
+                f"поставить на ПАУЗУ все {n_bots} стратегии"
+                if confirm_all == "pause"
+                else f"ЗАПУСТИТЬ все {n_bots} стратегии"
+            )
+            lines.append(f"\n⚠️ <b>Подтвердите действие:</b> {action_ru}?")
+            kb_rows.append(
+                [
+                    {"text": "✅ Подтвердить", "callback_data": f"ctl:all_exec:{confirm_all}"},
+                    {"text": "✖️ Отмена", "callback_data": "ctl:refresh"},
+                ]
+            )
+        else:
+            kb_rows.append(
+                [
+                    {"text": "🛑 Пауза ВСЕМ", "callback_data": "ctl:all_ask:pause"},
+                    {"text": "▶️ Запустить ВСЕ", "callback_data": "ctl:all_ask:resume"},
+                ]
+            )
     return "\n".join(lines), {"inline_keyboard": kb_rows}
 
 
@@ -521,7 +531,11 @@ def format_notifications_panel(
 # ---------------------------------------------------------------------------
 
 
-def format_ai_menu(ai_status: dict[str, Any], active_mode: bool = True) -> tuple[str, dict[str, Any]]:
+def format_ai_menu(
+    ai_status: dict[str, Any],
+    active_mode: bool = True,
+    bots: tuple[BotTarget, ...] = (),
+) -> tuple[str, dict[str, Any]]:
     configured = bool(ai_status.get("configured"))
     badge = "🟢 Онлайн · Google Vertex AI" if configured else "🟡 Ожидает /root/sim_bots/secrets/vertex_sa.json"
     mode_hint = (
@@ -530,11 +544,42 @@ def format_ai_menu(ai_status: dict[str, Any], active_mode: bool = True) -> tuple
         if active_mode
         else "Напишите <code>/ask ваш вопрос</code> или выберите быстрый разбор ниже:"
     )
+    if bots:
+        mtypes = {b.module_type for b in bots}
+        if len(bots) == 1:
+            b0 = bots[0]
+            detail_parts = ["баланс", "сделки", "фильтры входа"]
+            if b0.module_type == "poly_copy":
+                detail_parts = ["баланс", "сделки", "рейтинг и проскальзывание китов", "фильтры входа"]
+            elif b0.module_type == "poly_crypto":
+                detail_parts = ["баланс", "IV/RV Deribit", "направленность и воронку SKIP"]
+            scope_line = (
+                f"Анализирую живые данные стратегии <b>{esc(b0.name)}</b> "
+                f"({', '.join(detail_parts)}) без изменения настроек и сделок."
+            )
+        else:
+            names = ", ".join(esc(b.name) for b in bots)
+            extras: list[str] = ["балансы"]
+            if "poly_copy" in mtypes:
+                extras.append("китов")
+            if "poly_weather" in mtypes:
+                extras.append("города Погоды v2")
+            if "poly_crypto" in mtypes or "poly_sport" in mtypes:
+                extras.append("фильтры Крипто/Спорта")
+            scope_line = (
+                f"Анализирую живые данные {len(bots)} стратегий ({names}: {', '.join(extras)}) "
+                "без изменения настроек и сделок."
+            )
+    else:
+        scope_line = (
+            "Анализирую живые данные подключённых стратегий "
+            "без изменения настроек и сделок."
+        )
+
     text = (
         "🧠 <b>AI-Ассистент PolyHub</b> (<i>строго Read-Only</i>)\n"
         f"Статус: {badge}\n\n"
-        "Анализирую живые данные всех 4 стратегий (балансы, города Погоды v2, китов, фильтры Крипто/Спорта) "
-        "без изменения настроек и сделок.\n\n"
+        f"{scope_line}\n\n"
         f"{mode_hint}"
     )
     kb = {
@@ -690,11 +735,55 @@ def humanize_pause_reason(reason: str | None, bot: BotSnapshot | None = None) ->
             return f"{base} (-{info['drop_pct']:.1f}%{lim_s})"
         return base
 
+    if "reconcile_drift" in r.lower():
+        return f"расхождение сверки БД с on-chain / CLOB ({r})"
+    if "commit_failed" in r.lower():
+        return f"сбой записи исполненного live-ордера в БД ({r})"
+    if "clob_insufficient_balance" in r.lower() or "insufficient_balance" in r.lower():
+        return f"недостаточно баланса/allowance на CLOB ({r})"
+    if "accounting_mismatch" in r.lower():
+        return f"расхождение бухгалтерии БД ({r})"
     if kind == "api_error":
         return "серия ошибок API биржи"
     if kind == "manual":
         return "остановлено вручную"
     return r
+
+
+def format_critical_event_alert(
+    bot: BotTarget,
+    event_kind: str,
+    detail: str,
+    *,
+    market: str = "",
+    outcome: str = "",
+    size_usd: float | None = None,
+    order_id: str = "",
+) -> str:
+    """Format high-priority operational alerts (CLOB_INSUFFICIENT_BALANCE, COMMIT_FAILED, reconcile_drift)."""
+    kind_u = (event_kind or "CRITICAL_EVENT").strip().upper()
+    if kind_u == "CLOB_INSUFFICIENT_BALANCE":
+        title = f"🚨 <b>CLOB_INSUFFICIENT_BALANCE · {bot.emoji} {esc(bot.name)}</b>"
+        summary = "⚠️ Биржа отклонила ордер из-за нехватки баланса или allowance."
+    elif kind_u == "COMMIT_FAILED":
+        title = f"🚨 <b>COMMIT_FAILED · {bot.emoji} {esc(bot.name)}</b>"
+        summary = "⚠️ Ордер исполнен на CLOB, но не записан в SQLite — требуется сверка."
+    else:
+        title = f"🚨 <b>КРИТИЧЕСКИЙ АЛЕРТ ({esc(kind_u)}) · {bot.emoji} {esc(bot.name)}</b>"
+        summary = "⚠️ Зафиксировано критическое событие исполнения."
+
+    lines = [title, "", summary]
+    if market:
+        lines.append(f"📌 {esc(market[:100])}")
+    if outcome:
+        lines.append(f"🎯 Исход: <b>{esc(outcome)}</b>")
+    if size_usd is not None and size_usd > 0:
+        lines.append(f"💵 Размер: <b>{fmt_usd(size_usd)}</b>")
+    if order_id:
+        lines.append(f"🆔 Order ID: <code>{esc(order_id[:24])}</code>")
+    if detail:
+        lines.append(f"• Детали: <code>{esc(detail[:260])}</code>")
+    return "\n".join(lines)
 
 
 def format_buy_alert(

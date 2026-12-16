@@ -81,14 +81,19 @@ services:
     restart: unless-stopped
     env_file:
       - ./poly_tg_hub/.env
+    environment:
+      - HUB_ENABLED_BOTS=${HUB_ENABLED_BOTS:-poly_copy}
+      - HUB_ENV_BADGE=AUTO
+      - COPY_EXECUTION_MODE=${COPY_EXECUTION_MODE:-LIVE_DRY_RUN}
+      - COPY_LIVE_DRY_RUN=${COPY_LIVE_DRY_RUN:-true}
+      - CRYPTO_EXECUTION_MODE=${CRYPTO_EXECUTION_MODE:-LIVE_DRY_RUN}
+      - CRYPTO_LIVE_DRY_RUN=${CRYPTO_LIVE_DRY_RUN:-true}
     volumes:
       - ./poly_tg_hub/data:/app/data
       - ./poly_tg_hub/config.json:/app/config.json:ro
       - ./src_repo/ai_analyst:/app/ai_analyst:ro
       - /root/sim_bots/secrets/vertex_sa.json:/app/secrets/vertex_sa.json:ro
       - ./poly_copy/data:/ro_dbs/live_copy:ro
-      - ./poly_weather/data:/ro_dbs/live_weather:ro
-      - ./src_repo/poly_weather/stations.json:/ro_meta/stations.json:ro
       - /run/poly_control:/run/poly_control
     logging:
       driver: "json-file"

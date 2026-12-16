@@ -26,7 +26,7 @@ for _cand in (_HERE, _HERE.parent):
 
 from ai_analyst import PortfolioAnalyst, build_facts_from_sqlite  # noqa: E402
 
-from src.config import HubConfig, load_config
+from src.config import BotTarget, HubConfig, load_config
 from src.control_client import ControlBridgeClient
 from src.formatter import (
     BTN_AI,
@@ -50,17 +50,32 @@ from src.formatter import (
     format_welcome_message,
     with_env_badge,
 )
-from src.reader import PortfolioSnapshot, TelemetryReader
+from src.reader import PortfolioSnapshot, TelemetryReader, resolve_dynamic_env_badge
 from src.state_db import HubStateDB
 from src.watcher import EventWatcher
 
 logger = logging.getLogger("poly_tg_hub")
 
-AI_QUICK_PROMPTS: dict[str, str] = {
-    "24h": "Сделай разбор итогов портфеля за последние 24 часа: капитал, закрытый и плавающий PnL, лучшие и худшие сделки.",
-    "7d": "Сделай аудит портфеля за последние 7 дней по всем 4 стратегиям, городам Погоды v2 и китам Копитрейдера (учитывая правило <15 сделок).",
-    "losses": "Где сейчас основные убытки (закрытые и в открытых позициях) и почему? Что стоит только наблюдать из-за малой выборки?",
-}
+
+def build_ai_quick_prompt(q_key: str, bots: tuple[BotTarget, ...]) -> str | None:
+    if q_key == "24h":
+        return "Сделай разбор итогов портфеля за последние 24 часа: капитал, закрытый и плавающий PnL, лучшие и худшие сделки."
+    if q_key == "losses":
+        return "Где сейчас основные убытки (закрытые и в открытых позициях) и почему? Что стоит только наблюдать из-за малой выборки?"
+    if q_key == "7d":
+        mtypes = {b.module_type for b in bots}
+        if len(bots) == 1:
+            b0 = bots[0]
+            if b0.module_type == "poly_copy":
+                return f"Сделай аудит портфеля за последние 7 дней по стратегии {b0.name} и отслеживаемым китам (учитывая правило <15 сделок)."
+            return f"Сделай аудит портфеля за последние 7 дней по стратегии {b0.name} (учитывая правило <15 сделок)."
+        parts: list[str] = [f"всем {len(bots)} стратегиям"] if bots else ["подключённым стратегиям"]
+        if "poly_weather" in mtypes:
+            parts.append("городам Погоды v2")
+        if "poly_copy" in mtypes:
+            parts.append("китам Копитрейдера")
+        return f"Сделай аудит портфеля за последние 7 дней по {', '.join(parts)} (учитывая правило <15 сделок)."
+    return None
 
 
 class PolyTgHub:
@@ -72,7 +87,7 @@ class PolyTgHub:
         enable_network: bool = True,
     ) -> None:
         self.cfg = cfg
-        self.state_db = HubStateDB(cfg.state_db_path)
+        self.state_db = HubStateDB(cfg.state_db_path, known_bot_ids=tuple(b.id for b in cfg.bots))
         self.reader = TelemetryReader(
             cfg.bots,
             clob_cache_ttl_seconds=cfg.clob_cache_ttl_seconds,
@@ -91,6 +106,7 @@ class PolyTgHub:
         self._send_lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
         self._offset = int(self.state_db.get_meta("telegram_offset", "0") or "0")
+        self._cached_env_badge: str | None = None
         self.watcher = EventWatcher(
             cfg=cfg,
             state_db=self.state_db,
@@ -102,6 +118,24 @@ class PolyTgHub:
     def _bot_db_map(self) -> dict[str, str]:
         return {b.id: b.db_path for b in self.cfg.bots}
 
+    def get_active_env_badge(self, portfolio: PortfolioSnapshot | None = None) -> str:
+        """Resolve dynamic env badge (`[LIVE · MICRO-LIVE]` / `[LIVE · DRY-RUN]` / `""` for Paper)."""
+        if not self.cfg.is_live_hub:
+            return ""
+        if portfolio is not None:
+            badge = resolve_dynamic_env_badge(self.cfg, portfolio.bots)
+            self._cached_env_badge = badge
+            return badge
+        badge = resolve_dynamic_env_badge(self.cfg, None)
+        self._cached_env_badge = badge
+        return badge
+
+    async def _collect_portfolio(self) -> PortfolioSnapshot:
+        portfolio = await self.reader.collect_portfolio()
+        if self.cfg.is_live_hub:
+            self._cached_env_badge = resolve_dynamic_env_badge(self.cfg, portfolio.bots)
+        return portfolio
+
     async def _generate_daily_ai_brief(self, portfolio: PortfolioSnapshot) -> str | None:
         if not self.analyst.is_configured:
             return None
@@ -109,21 +143,24 @@ class PolyTgHub:
         reply = await self.analyst.generate_daily_brief(facts, channel="telegram")
         if not reply.ok or not reply.answer:
             return None
+        badge = self.get_active_env_badge(portfolio)
         hdr = "🧠 <b>Ежедневный AI-разбор (22:00 Томск)</b>"
-        if self.cfg.env_badge:
-            hdr = f"🧠 <b>Ежедневный AI-разбор {self.cfg.env_badge} (22:00 Томск)</b>"
+        if badge:
+            hdr = f"🧠 <b>Ежедневный AI-разбор {badge} (22:00 Томск)</b>"
         return format_ai_reply_html(reply.answer, header=hdr)
 
     async def _answer_ai_question(self, chat_id: int, question: str) -> None:
         await self.api_call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
-        portfolio = await self.reader.collect_portfolio()
+        portfolio = await self._collect_portfolio()
         facts = build_facts_from_sqlite(portfolio, self._bot_db_map())
         history = self.state_db.get_ai_history(chat_id, limit=10)
         reply = await self.analyst.ask(question, facts, history=history, channel="telegram")
         if reply.ok:
             self.state_db.append_ai_message(chat_id, "user", question)
             self.state_db.append_ai_message(chat_id, "assistant", reply.answer)
-        html_msg = format_ai_reply_html(reply.answer)
+        badge = self.get_active_env_badge(portfolio)
+        hdr = f"🧠 <b>AI-Ассистент PolyHub {badge}</b>" if badge else "🧠 <b>AI-Ассистент PolyHub</b>"
+        html_msg = format_ai_reply_html(reply.answer, header=hdr)
         kb = {
             "inline_keyboard": [
                 [
@@ -158,16 +195,98 @@ class PolyTgHub:
             pass
 
     # ------------------------------------------------------------------
-    # Telegram Bot API helpers
+    # Telegram Bot API helpers (with P1-10 critical alert retry/backoff)
     # ------------------------------------------------------------------
 
-    async def api_call(self, method: str, payload: dict[str, Any]) -> dict[str, Any]:
-        async with self._send_lock:
-            resp = await self._tg.post(f"{self._base_url}/{method}", json=payload)
-            if resp.status_code != 200:
-                logger.warning("Telegram %s HTTP %s: %s", method, resp.status_code, resp.text[:300])
-                return {"ok": False, "status_code": resp.status_code, "description": resp.text[:300]}
-            return resp.json()
+    async def api_call(
+        self,
+        method: str,
+        payload: dict[str, Any],
+        *,
+        critical: bool = False,
+    ) -> dict[str, Any]:
+        max_attempts = max(1, int(self.cfg.critical_alert_max_retries)) if critical else 1
+        base_delay = max(0.0, float(self.cfg.critical_alert_base_delay_seconds))
+        last_err = ""
+        last_status = 0
+
+        for attempt in range(1, max_attempts + 1):
+            retry_delay: float | None = None
+            try:
+                async with self._send_lock:
+                    resp = await self._tg.post(f"{self._base_url}/{method}", json=payload)
+                last_status = resp.status_code
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if isinstance(data, dict) and data.get("ok", True):
+                        if critical and attempt > 1:
+                            logger.info(
+                                "Critical Telegram %s delivered on attempt %d/%d",
+                                method, attempt, max_attempts,
+                            )
+                        return data
+                    last_err = str((data or {}).get("description") or "telegram_ok_false")[:240]
+                    if not critical:
+                        return data if isinstance(data, dict) else {"ok": False, "description": last_err}
+                    retry_delay = base_delay * (2 ** (attempt - 1))
+                else:
+                    body_snippet = resp.text[:240]
+                    last_err = f"HTTP {resp.status_code}: {body_snippet}"
+                    if not critical:
+                        logger.warning("Telegram %s HTTP %s: %s", method, resp.status_code, body_snippet)
+                        return {"ok": False, "status_code": resp.status_code, "description": body_snippet}
+
+                    if resp.status_code == 429:
+                        ra_sec: float | None = None
+                        try:
+                            j = resp.json()
+                            if isinstance(j, dict):
+                                ra_raw = (j.get("parameters") or {}).get("retry_after")
+                                if ra_raw is not None:
+                                    ra_sec = float(ra_raw)
+                        except Exception:
+                            pass
+                        if ra_sec is None:
+                            hdr_ra = resp.headers.get("Retry-After")
+                            if hdr_ra:
+                                try:
+                                    ra_sec = float(hdr_ra)
+                                except ValueError:
+                                    pass
+                        retry_delay = min(ra_sec if ra_sec is not None else base_delay * (2 ** (attempt - 1)), 60.0)
+                    elif resp.status_code in (408, 500, 502, 503, 504):
+                        retry_delay = min(base_delay * (2 ** (attempt - 1)), 30.0)
+                    else:
+                        # Non-retryable 4xx (e.g. 400/401/403)
+                        logger.error(
+                            "CRITICAL ALERT DELIVERY FAILED (non-retryable HTTP %d on %s): %s",
+                            resp.status_code, method, body_snippet,
+                        )
+                        return {"ok": False, "status_code": resp.status_code, "description": body_snippet}
+            except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPError) as exc:
+                # Never log request URL (which embeds bot_token)
+                last_err = f"{type(exc).__name__}"
+                if not critical:
+                    logger.warning("Telegram %s network error: %s", method, last_err)
+                    return {"ok": False, "description": last_err}
+                retry_delay = min(base_delay * (2 ** (attempt - 1)), 30.0)
+
+            if attempt < max_attempts:
+                wait_s = retry_delay if retry_delay is not None else min(base_delay * (2 ** (attempt - 1)), 30.0)
+                logger.warning(
+                    "Critical Telegram %s failed (attempt %d/%d: %s) — retrying in %.2fs",
+                    method, attempt, max_attempts, last_err, wait_s,
+                )
+                if wait_s > 0.0:
+                    await self._sleep_cancelable(wait_s)
+                    if self._stop_event.is_set():
+                        break
+
+        logger.error(
+            "CRITICAL ALERT DELIVERY FAILED after %d/%d attempts (%s): %s",
+            max_attempts, max_attempts, method, last_err,
+        )
+        return {"ok": False, "status_code": last_status, "description": last_err}
 
     async def get_me(self) -> dict[str, Any]:
         resp = await self._tg.get(f"{self._base_url}/getMe")
@@ -179,10 +298,14 @@ class PolyTgHub:
         chat_id: int,
         text: str,
         reply_markup: dict[str, Any] | None = None,
-    ) -> None:
+        *,
+        critical: bool = False,
+        env_badge: str | None = None,
+    ) -> bool:
         if not self.cfg.is_chat_allowed(chat_id):
-            return
-        final_text = with_env_badge(text, self.cfg.env_badge) if self.cfg.env_badge else text
+            return False
+        badge = self.get_active_env_badge() if env_badge is None else env_badge
+        final_text = with_env_badge(text, badge) if badge else text
         payload: dict[str, Any] = {
             "chat_id": chat_id,
             "text": final_text[:4090],
@@ -191,7 +314,11 @@ class PolyTgHub:
         }
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
-        await self.api_call("sendMessage", payload)
+        if critical:
+            res = await self.api_call("sendMessage", payload, critical=True)
+        else:
+            res = await self.api_call("sendMessage", payload)
+        return bool(res.get("ok"))
 
     async def edit_message(
         self,
@@ -199,10 +326,13 @@ class PolyTgHub:
         message_id: int,
         text: str,
         reply_markup: dict[str, Any] | None = None,
+        *,
+        env_badge: str | None = None,
     ) -> None:
         if not self.cfg.is_chat_allowed(chat_id):
             return
-        final_text = with_env_badge(text, self.cfg.env_badge) if self.cfg.env_badge else text
+        badge = self.get_active_env_badge() if env_badge is None else env_badge
+        final_text = with_env_badge(text, badge) if badge else text
         payload: dict[str, Any] = {
             "chat_id": chat_id,
             "message_id": message_id,
@@ -223,9 +353,26 @@ class PolyTgHub:
             payload["text"] = text[:180]
         await self.api_call("answerCallbackQuery", payload)
 
-    async def broadcast_alert(self, text: str, reply_markup: dict[str, Any] | None = None) -> None:
+    async def broadcast_alert(
+        self,
+        text: str,
+        reply_markup: dict[str, Any] | None = None,
+        *,
+        critical: bool = False,
+    ) -> bool:
+        badge = self.get_active_env_badge()
+        all_ok = True
         for chat_id in sorted(self.cfg.allowed_chat_ids):
-            await self.send_message(chat_id, text, reply_markup=reply_markup)
+            ok = await self.send_message(
+                chat_id,
+                text,
+                reply_markup=reply_markup,
+                critical=critical,
+                env_badge=badge,
+            )
+            if not ok:
+                all_ok = False
+        return all_ok
 
     # ------------------------------------------------------------------
     # Update dispatcher (strict ALLOWED_CHAT_IDS enforcement)
@@ -264,21 +411,23 @@ class PolyTgHub:
 
         if cmd in ("/start", "/menu"):
             self._set_ai_mode(chat_id, False)
-            portfolio = await self.reader.collect_portfolio()
+            portfolio = await self._collect_portfolio()
+            badge = self.get_active_env_badge(portfolio)
             await self.send_message(
                 chat_id,
                 format_welcome_message(
                     portfolio,
                     hub_title=self.cfg.hub_title,
-                    env_badge=self.cfg.env_badge,
+                    env_badge=badge,
                 ),
                 reply_markup=build_main_reply_keyboard(),
+                env_badge=badge,
             )
             return
 
         if text == BTN_AI or cmd == "/ai":
             self._set_ai_mode(chat_id, True)
-            body, kb = format_ai_menu(self.analyst.status_info, active_mode=True)
+            body, kb = format_ai_menu(self.analyst.status_info, active_mode=True, bots=self.cfg.bots)
             await self.send_message(chat_id, body, reply_markup=kb)
             return
 
@@ -287,7 +436,7 @@ class PolyTgHub:
             q_text = parts_q[1].strip() if len(parts_q) > 1 else ""
             if not q_text:
                 self._set_ai_mode(chat_id, True)
-                body, kb = format_ai_menu(self.analyst.status_info, active_mode=True)
+                body, kb = format_ai_menu(self.analyst.status_info, active_mode=True, bots=self.cfg.bots)
                 await self.send_message(chat_id, body, reply_markup=kb)
                 return
             await self._answer_ai_question(chat_id, q_text)
@@ -295,35 +444,35 @@ class PolyTgHub:
 
         if text == BTN_OVERVIEW or cmd in ("/overview", "/status"):
             self._set_ai_mode(chat_id, False)
-            portfolio = await self.reader.collect_portfolio()
+            portfolio = await self._collect_portfolio()
             body, kb = format_overview(portfolio)
             await self.send_message(chat_id, body, reply_markup=kb)
             return
 
         if text == BTN_STRATEGIES or cmd == "/strategies":
             self._set_ai_mode(chat_id, False)
-            portfolio = await self.reader.collect_portfolio()
+            portfolio = await self._collect_portfolio()
             body, kb = format_strategies_menu(portfolio)
             await self.send_message(chat_id, body, reply_markup=kb)
             return
 
         if text == BTN_OPEN or cmd == "/positions":
             self._set_ai_mode(chat_id, False)
-            portfolio = await self.reader.collect_portfolio()
+            portfolio = await self._collect_portfolio()
             body, kb = format_open_positions_page(portfolio, self.cfg.bots, bot_filter="all", page=1)
             await self.send_message(chat_id, body, reply_markup=kb)
             return
 
         if text == BTN_CLOSED or cmd == "/closed":
             self._set_ai_mode(chat_id, False)
-            portfolio = await self.reader.collect_portfolio()
+            portfolio = await self._collect_portfolio()
             body, kb = format_closed_positions_page(portfolio, self.cfg.bots, bot_filter="all", page=1)
             await self.send_message(chat_id, body, reply_markup=kb)
             return
 
         if text == BTN_CONTROL or cmd == "/control":
             self._set_ai_mode(chat_id, False)
-            portfolio = await self.reader.collect_portfolio()
+            portfolio = await self._collect_portfolio()
             body, kb = format_control_panel(portfolio)
             await self.send_message(chat_id, body, reply_markup=kb)
             return
@@ -383,8 +532,11 @@ class PolyTgHub:
                 return
             if sub == "toggle" and len(parts) >= 4:
                 bid, act = parts[2], parts[3]
+                if self.cfg.get_bot(bid) is None:
+                    await self.answer_callback(callback_id, "Стратегия отключена в этом хабе")
+                    return
                 res = await self.control.toggle_bot(bid, act)
-                portfolio = await self.reader.collect_portfolio()
+                portfolio = await self._collect_portfolio()
                 bsnap = next((b for b in portfolio.bots if b.target.id == bid), None)
                 if bsnap is not None:
                     body, kb = format_strategy_card(bsnap)
@@ -415,8 +567,11 @@ class PolyTgHub:
             sub = parts[1] if len(parts) > 1 else "refresh"
             if sub == "one" and len(parts) >= 4:
                 bid, act = parts[2], parts[3]
+                if self.cfg.get_bot(bid) is None:
+                    await self.answer_callback(callback_id, "Стратегия отключена в этом хабе")
+                    return
                 res = await self.control.toggle_bot(bid, act)
-                portfolio = await self.reader.collect_portfolio()
+                portfolio = await self._collect_portfolio()
                 bname = next((b.name for b in self.cfg.bots if b.id == bid), bid)
                 fb = (
                     f"{bname}: {'поставлен на паузу' if act == 'pause' else 'запущен'}."
@@ -466,13 +621,14 @@ class PolyTgHub:
                 await self.answer_callback(callback_id, "Сохранено")
                 return
             if sub == "send_daily":
-                portfolio = await self.reader.collect_portfolio()
-                await self.send_message(chat_id, format_daily_summary(portfolio))
+                portfolio = await self._collect_portfolio()
+                badge = self.get_active_env_badge(portfolio)
+                await self.send_message(chat_id, format_daily_summary(portfolio), env_badge=badge)
                 prefs = self.state_db.get_prefs()
                 if prefs.get("ai_daily_brief", True):
                     ai_msg = await self._generate_daily_ai_brief(portfolio)
                     if ai_msg:
-                        await self.send_message(chat_id, ai_msg)
+                        await self.send_message(chat_id, ai_msg, env_badge=badge)
                 await self.answer_callback(callback_id, "Сводка отправлена")
                 return
             if sub == "noop":
@@ -483,7 +639,7 @@ class PolyTgHub:
             sub = parts[1] if len(parts) > 1 else ""
             if sub == "quick" and len(parts) >= 3:
                 q_key = parts[2]
-                prompt = AI_QUICK_PROMPTS.get(q_key)
+                prompt = build_ai_quick_prompt(q_key, self.cfg.bots)
                 if prompt:
                     await self.answer_callback(callback_id, "Анализирую…")
                     await self._answer_ai_question(chat_id, prompt)
@@ -504,6 +660,9 @@ class PolyTgHub:
 
         if prefix == "ks" and len(parts) >= 3 and parts[1] == "resume":
             bid = parts[2]
+            if self.cfg.get_bot(bid) is None:
+                await self.answer_callback(callback_id, "Стратегия отключена в этом хабе")
+                return
             res = await self.control.toggle_bot(bid, "resume")
             bname = next((b.name for b in self.cfg.bots if b.id == bid), bid)
             if res.get("ok"):
@@ -524,8 +683,8 @@ class PolyTgHub:
 
     async def _polling_loop(self) -> None:
         logger.info(
-            "Starting Telegram getUpdates polling (allowed_chat_ids=%s)",
-            sorted(self.cfg.allowed_chat_ids),
+            "Starting Telegram getUpdates polling (allowed_chats_count=%d)",
+            len(self.cfg.allowed_chat_ids),
         )
         backoff = 2.0
         while not self._stop_event.is_set():
@@ -592,12 +751,16 @@ class PolyTgHub:
 
         me = await self.get_me()
         res = me.get("result") or {}
+        active_badge = self.get_active_env_badge()
         logger.info(
-            "Connected to Telegram as @%s (%s, id=%s) | monitoring %d :ro databases",
+            "Connected to Telegram as @%s (%s, id=%s) | monitoring %d :ro databases: %s | env_badge=%s | critical_retries=%d",
             res.get("username"),
             res.get("first_name"),
             res.get("id"),
             len(self.cfg.bots),
+            [b.id for b in self.cfg.bots],
+            active_badge or "PAPER",
+            self.cfg.critical_alert_max_retries,
         )
 
         # Register clean slash commands
@@ -621,14 +784,20 @@ class PolyTgHub:
 
         # Send a single neat welcome message with the 2-column persistent keyboard on first launch
         if not self.state_db.get_meta("welcome_sent_v1"):
-            portfolio = await self.reader.collect_portfolio()
+            portfolio = await self._collect_portfolio()
+            badge = self.get_active_env_badge(portfolio)
             welcome_txt = format_welcome_message(
                 portfolio,
                 hub_title=self.cfg.hub_title,
-                env_badge=self.cfg.env_badge,
+                env_badge=badge,
             )
             for cid in sorted(self.cfg.allowed_chat_ids):
-                await self.send_message(cid, welcome_txt, reply_markup=build_main_reply_keyboard())
+                await self.send_message(
+                    cid,
+                    welcome_txt,
+                    reply_markup=build_main_reply_keyboard(),
+                    env_badge=badge,
+                )
             self.state_db.set_meta("welcome_sent_v1", "1")
             logger.info("Sent initial welcome message with 2-column menu to allowed chat(s).")
 
