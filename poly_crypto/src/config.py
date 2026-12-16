@@ -40,8 +40,9 @@ class CryptoBotConfig:
     resolve_interval_seconds: int = 180
     kill_switch_interval_seconds: int = 60
     deribit_cache_ttl_seconds: int = 75
+    rv_cache_ttl_seconds: int = 900
 
-    max_feed_divergence_pct: float = 0.006
+    max_feed_divergence_pct: float = 0.005
     min_hours_to_expiry: float = 6.0
     max_days_to_expiry: float = 3.0
     already_touched_buffer_pct: float = 0.0025
@@ -49,9 +50,12 @@ class CryptoBotConfig:
     min_iv: float = 0.15
     max_iv: float = 2.50
     max_front_expiry_fallback_days: float = 7.0
+    rv_cap_multiplier: float = 1.15
     one_touch_atm_iv_weight: float = 0.50
 
-    taker_fee_rate: float = 0.0125
+    fee_schedule_rate: float = 0.01  # Polymarket CLOB V2 crypto: 0.01 * p * (1 - p) * shares
+    fee_schedule_exponent: float = 1.0
+    taker_fee_rate: float = 0.0125  # legacy flat fallback only if fee_schedule_rate is disabled
     max_spread: float = 0.05
     max_ask_slippage_abs: float = 0.03
     min_book_liquidity_usd: float = 100.0
@@ -79,9 +83,11 @@ class CryptoBotConfig:
     max_total_exposure_pct: float = 0.50
     max_open_positions_per_asset_expiry: int = 1
     max_directional_exposure_share: float = 0.65
+    directional_cap_min_positions: int = 3
     max_new_trades_per_cycle: int = 5
-    take_profit_multiplier: float = 2.2
-    take_profit_min_bid: float = 0.85
+    take_profit_edge_buffer: float = 0.02  # Model TP: net_bid >= p_model_now + 0.02
+    take_profit_multiplier: float = 2.2  # legacy (unused by model TP)
+    take_profit_min_bid: float | None = None  # removed fixed 0.85 floor (audit #5)
     take_profit_one_touch_min_hours: float = 24.0
     mtm_drawdown_stop_pct: float = 0.18
 
@@ -182,14 +188,20 @@ def load_config(
         resolve_interval_seconds=int(raw.get("resolve_interval_seconds", 180)),
         kill_switch_interval_seconds=int(raw.get("kill_switch_interval_seconds", 60)),
         deribit_cache_ttl_seconds=int(raw.get("deribit_cache_ttl_seconds", 75)),
-        max_feed_divergence_pct=float(raw.get("max_feed_divergence_pct", 0.006)),
+        rv_cache_ttl_seconds=int(raw.get("rv_cache_ttl_seconds", 900)),
+        max_feed_divergence_pct=float(
+            raw.get("max_feed_divergence_pct", raw.get("max_feed_divergence", 0.005))
+        ),
         min_hours_to_expiry=float(raw.get("min_hours_to_expiry", 6.0)),
         max_days_to_expiry=float(raw.get("max_days_to_expiry", 3.0)),
         already_touched_buffer_pct=float(raw.get("already_touched_buffer_pct", 0.0025)),
         min_iv=float(raw.get("min_iv", 0.15)),
         max_iv=float(raw.get("max_iv", 2.50)),
         max_front_expiry_fallback_days=float(raw.get("max_front_expiry_fallback_days", 7.0)),
+        rv_cap_multiplier=float(raw.get("rv_cap_multiplier", 1.15)),
         one_touch_atm_iv_weight=float(raw.get("one_touch_atm_iv_weight", 0.50)),
+        fee_schedule_rate=float(raw.get("fee_schedule_rate", 0.01)),
+        fee_schedule_exponent=float(raw.get("fee_schedule_exponent", 1.0)),
         taker_fee_rate=float(raw.get("taker_fee_rate", 0.0125)),
         max_spread=float(raw.get("max_spread", 0.05)),
         max_ask_slippage_abs=float(raw.get("max_ask_slippage_abs", 0.03)),
@@ -212,9 +224,13 @@ def load_config(
         max_total_exposure_pct=float(raw.get("max_total_exposure_pct", 0.50)),
         max_open_positions_per_asset_expiry=int(raw.get("max_open_positions_per_asset_expiry", 1)),
         max_directional_exposure_share=float(raw.get("max_directional_exposure_share", 0.65)),
+        directional_cap_min_positions=int(raw.get("directional_cap_min_positions", 3)),
         max_new_trades_per_cycle=int(raw.get("max_new_trades_per_cycle", 5)),
+        take_profit_edge_buffer=float(raw.get("take_profit_edge_buffer", 0.02)),
         take_profit_multiplier=float(raw.get("take_profit_multiplier", 2.2)),
-        take_profit_min_bid=float(raw.get("take_profit_min_bid", 0.85)),
+        take_profit_min_bid=(
+            float(raw["take_profit_min_bid"]) if raw.get("take_profit_min_bid") is not None else None
+        ),
         take_profit_one_touch_min_hours=float(raw.get("take_profit_one_touch_min_hours", 24.0)),
         mtm_drawdown_stop_pct=float(raw.get("mtm_drawdown_stop_pct", 0.18)),
         skip_edge_log_threshold=float(raw.get("skip_edge_log_threshold", 0.02)),

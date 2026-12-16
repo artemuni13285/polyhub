@@ -583,7 +583,9 @@ async def test_db_buy_resolve_and_accounting_invariant(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_put_skew_smile_slope_and_one_touch_iv_blend() -> None:
+def test_put_skew_smile_slope_and_sigma_rv_cap() -> None:
+    from src.pricing_engine import calc_effective_sigma
+
     # Realistic Deribit Put-Skew: lower strikes have higher IV (d_sigma/dK < 0)
     exp = NOW + timedelta(days=2)
     fwd = 70000.0
@@ -597,7 +599,7 @@ def test_put_skew_smile_slope_and_one_touch_iv_blend() -> None:
     surface = IVSurface.from_quotes(asset="BTC", spot_price=fwd, quotes=quotes, now_utc=NOW)
     t_years = 2.0 / 365.0
 
-    # 1) Direct Breeden-Litzenberger formula check: negative d_sigma/dK reduces P(S_T <= K) and raises P(S_T >= K)
+    # 1) Direct Breeden-Litzenberger formula check still works when called directly with negative slope
     slope = surface.interpolate_slope(strike=65000.0, t_years=t_years)
     assert slope < 0.0
     raw_below = prob_expiry_below(fwd, 65000.0, t_years, 0.80, d_sigma_dk=0.0)
@@ -606,32 +608,69 @@ def test_put_skew_smile_slope_and_one_touch_iv_blend() -> None:
     assert skew_below < raw_below
     assert skew_above + skew_below == pytest.approx(1.0, abs=1e-9)
 
-    # 2) price_parsed_market applies -Vega * d_sigma/dK automatically on EXPIRY_BELOW
-    parsed_exp = parse_crypto_market(
-        question="Will BTC close below $65,000 on Dec 15?",
-        end_date_raw=_iso_after(48),
-        now_utc=NOW,
-    ).parsed
-    assert parsed_exp is not None
-    res_exp = price_parsed_market(parsed_exp, surface, now_utc=NOW)
-    assert res_exp.ok and res_exp.prob_yes is not None and res_exp.d_sigma_dk is not None
-    assert res_exp.d_sigma_dk < 0.0
-    assert res_exp.prob_yes < raw_below
+    # 2) Effective sigma formula: sigma = min(IV_ATM, 1.15 * RV_7d); fallback to IV_ATM when RV_7d is None
+    assert calc_effective_sigma(0.65, rv_7d=0.45, rv_cap_multiplier=1.15) == pytest.approx(1.15 * 0.45, abs=1e-6)
+    assert calc_effective_sigma(0.65, rv_7d=0.62, rv_cap_multiplier=1.15) == pytest.approx(0.65, abs=1e-6)
+    assert calc_effective_sigma(0.65, rv_7d=None, rv_cap_multiplier=1.15) == pytest.approx(0.65, abs=1e-6)
 
-    # 3) ONE_TOUCH_DOWN blends 0.5 * ATM_IV (0.65) + 0.5 * Barrier_IV (0.95) = 0.80 instead of raw 0.95
+    # 3) price_parsed_market on ONE_TOUCH_DOWN & EXPIRY_BELOW uses flat sigma = min(IV_ATM, 1.15 * RV_7d)
+    #    (eliminating put-skew wing IV=0.95 inflation!)
     parsed_ot = parse_crypto_market(
         question="Will BTC dip to $60,000 before Dec 15?",
         end_date_raw=_iso_after(48),
         now_utc=NOW,
     ).parsed
     assert parsed_ot is not None
-    res_ot = price_parsed_market(parsed_ot, surface, now_utc=NOW, one_touch_atm_iv_weight=0.50)
-    assert res_ot.ok and res_ot.iv_used is not None and res_ot.prob_yes is not None
-    assert res_ot.atm_iv_used == pytest.approx(0.65, abs=1e-4)
-    assert res_ot.barrier_iv_raw == pytest.approx(0.95, abs=1e-4)
-    assert res_ot.iv_used == pytest.approx(0.80, abs=1e-4)
-    raw_ot_prob = prob_one_touch_down(fwd, 60000.0, t_years, 0.95)
-    assert res_ot.prob_yes < raw_ot_prob
+    res_ot_rv = price_parsed_market(parsed_ot, surface, now_utc=NOW, rv_7d=0.45, rv_cap_multiplier=1.15)
+    assert res_ot_rv.ok and res_ot_rv.iv_used is not None and res_ot_rv.prob_yes is not None
+    assert res_ot_rv.atm_iv_used == pytest.approx(0.65, abs=1e-4)
+    assert res_ot_rv.barrier_iv_raw == pytest.approx(0.95, abs=1e-4)
+    assert res_ot_rv.rv_7d_used == pytest.approx(0.45, abs=1e-4)
+    assert res_ot_rv.iv_used == pytest.approx(0.5175, abs=1e-4)
+    assert res_ot_rv.prob_yes == pytest.approx(prob_one_touch_down(fwd, 60000.0, t_years, 0.5175), abs=1e-6)
+    assert res_ot_rv.prob_yes < prob_one_touch_down(fwd, 60000.0, t_years, 0.65)
+
+    # Fallback to IV_ATM (0.65) when RV_7d feed is unavailable (still NOT wing IV 0.95)
+    res_ot_fallback = price_parsed_market(parsed_ot, surface, now_utc=NOW, rv_7d=None)
+    assert res_ot_fallback.ok and res_ot_fallback.iv_used == pytest.approx(0.65, abs=1e-4)
+    assert res_ot_fallback.rv_7d_used is None
+
+    # 4) Forward basis adjustment (P2-6): F *= binance_spot / deribit_spot + max_feed_divergence = 0.005 guard
+    parsed_exp = parse_crypto_market(
+        question="Will BTC close below $65,000 on Dec 15?",
+        end_date_raw=_iso_after(48),
+        now_utc=NOW,
+    ).parsed
+    assert parsed_exp is not None
+    res_basis = price_parsed_market(
+        parsed_exp,
+        surface,
+        now_utc=NOW,
+        rv_7d=0.60,
+        binance_spot=70210.0,  # +0.30% basis (within 0.50% guard)
+        deribit_spot=70000.0,
+        max_feed_divergence_pct=0.005,
+    )
+    assert res_basis.ok and res_basis.forward_used is not None and res_basis.forward_raw is not None
+    assert res_basis.basis_ratio == pytest.approx(70210.0 / 70000.0, abs=1e-6)
+    assert res_basis.forward_used == pytest.approx(res_basis.forward_raw * (70210.0 / 70000.0), abs=1e-3)
+    # Higher forward lowers P(S_T <= 65000)
+    res_no_basis = price_parsed_market(parsed_exp, surface, now_utc=NOW, rv_7d=0.60)
+    assert res_no_basis.ok and res_no_basis.prob_yes is not None and res_basis.prob_yes is not None
+    assert res_basis.prob_yes < res_no_basis.prob_yes
+
+    # Divergence > 0.50% -> hard SKIP_FEED_DIVERGENCE
+    res_div = price_parsed_market(
+        parsed_exp,
+        surface,
+        now_utc=NOW,
+        rv_7d=0.60,
+        binance_spot=70500.0,  # +0.71% > 0.50%
+        deribit_spot=70000.0,
+        max_feed_divergence_pct=0.005,
+    )
+    assert not res_div.ok
+    assert res_div.skip_action == "SKIP_FEED_DIVERGENCE"
 
 
 def test_crypto_percent_sizing_directional_cap_and_horizon_3d() -> None:
@@ -743,8 +782,10 @@ def test_crypto_percent_sizing_directional_cap_and_horizon_3d() -> None:
 
 
 @pytest.mark.asyncio
-async def test_crypto_strike_cap_and_early_take_profit_accounting_ok(tmp_path: Path) -> None:
+async def test_crypto_strike_cap_and_model_take_profit_accounting_ok(tmp_path: Path) -> None:
     from bot_poly_crypto import PolyCryptoBot
+    from src.deribit_client import AssetMarketData
+    from src.market_parser import ParsedCryptoMarket
 
     cfg = CryptoBotConfig(
         bot_id="poly_crypto",
@@ -752,58 +793,115 @@ async def test_crypto_strike_cap_and_early_take_profit_accounting_ok(tmp_path: P
         db_path=tmp_path / "sim_crypto.db",
         sizing_mode="percent",
         max_open_positions_per_asset_expiry=1,
-        take_profit_multiplier=2.2,
-        take_profit_min_bid=0.85,
+        take_profit_edge_buffer=0.02,
         take_profit_one_touch_min_hours=24.0,
+        fee_schedule_rate=0.01,
+        fee_schedule_exponent=1.0,
     )
     bot = PolyCryptoBot(cfg)
     await bot.db.connect()
     try:
         await bot.db.init_bot_state("poly_crypto", 2000.0)
 
-        # Open 3 positions:
-        # 1) EXPIRY_ABOVE BTC entry=0.30 (bid 0.68 >= 2.2*0.30=0.66 -> MUST trigger Take-Profit)
-        # 2) ONE_TOUCH_DOWN ETH with 36h left, entry=0.70 (bid 0.86 >= 0.85 -> MUST trigger Take-Profit)
-        # 3) ONE_TOUCH_DOWN SOL with 12h left, entry=0.30 (bid 0.88, but <= 24h left -> MUST NOT trigger TP)
         now = datetime.now(timezone.utc)
         end_36h = (now + timedelta(hours=36)).strftime("%Y-%m-%dT%H:%M:%SZ")
         end_12h = (now + timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        exp_dt = now + timedelta(hours=36)
 
+        def _make_ad(asset: str, spot: float, iv: float) -> AssetMarketData:
+            quotes = [
+                OptionQuote(expiry_utc=exp_dt, strike=spot * 0.85, mark_iv=iv, underlying_price=spot),
+                OptionQuote(expiry_utc=exp_dt, strike=spot, mark_iv=iv, underlying_price=spot),
+                OptionQuote(expiry_utc=exp_dt, strike=spot * 1.15, mark_iv=iv, underlying_price=spot),
+            ]
+            surf = IVSurface.from_quotes(asset=asset, spot_price=spot, quotes=quotes, now_utc=now)
+            return AssetMarketData(
+                asset=asset,
+                deribit_spot=spot,
+                binance_spot=spot,
+                divergence_pct=0.0,
+                feed_ok=True,
+                feed_note="ok",
+                surface=surf,
+                options_count=3,
+                expiries_count=1,
+                atm_iv_7d=iv,
+                rv_7d=iv,
+                rv_source="binance_1h",
+            )
+
+        # Open 4 positions to test model-based TP exhaustively:
+        # 1) BTC EXPIRY_ABOVE >$70k with spot=$70k -> p_model_now ~ 0.49; entry=0.30; bid=0.68 ->
+        #    net_bid ~ 0.6778 >= 0.51 AND profitable -> MUST trigger Model TP!
+        # 2) ETH EXPIRY_ABOVE >$1,950 with spot=$2,200, iv=0.40 -> p_model_now ~ 0.93+; entry=0.85; bid=0.88 ->
+        #    net_bid ~ 0.8789 < p_model_now + 0.02 (~0.95) -> MUST NOT close (fixes old 0.85 hard-floor bug!)
+        # 3) SOL ONE_TOUCH_DOWN <= 24h left (12h) -> MUST NOT trigger early TP
+        # 4) BTC EXPIRY_ABOVE >$75k with spot=$70k -> p_model_now ~ 0.08; entry=0.60; bid=0.40 ->
+        #    net_bid >= p_now+0.02, BUT net_payout < cost_usd (at a loss) -> MUST NOT trigger TP!
         p1, _ = await bot.db.open_position_and_log_buy(
             bot_id="poly_crypto", event_slug="btc-1", condition_id="cid_btc_1",
-            question="Will BTC be above $72k?", asset="BTC", market_type="EXPIRY_ABOVE",
-            strike_low=72000.0, strike_high=None, strike_label=">$72k", end_date=end_36h,
-            spot_at_entry=70000.0, forward_at_entry=70100.0, iv_at_entry=0.65,
+            question="Will BTC be above $70k?", asset="BTC", market_type="EXPIRY_ABOVE",
+            strike_low=70000.0, strike_high=None, strike_label=">$70k", end_date=end_36h,
+            spot_at_entry=68000.0, forward_at_entry=68000.0, iv_at_entry=0.55,
             side="YES", token_id="tok_btc_tp", shares=100.0, entry_vwap=0.30,
-            effective_price=0.30375, model_prob=0.42, edge_at_entry=0.116,
-            cost_usd=30.38, fee_usd=0.38,
+            effective_price=0.3021, model_prob=0.42, edge_at_entry=0.118,
+            cost_usd=30.21, fee_usd=0.21,
         )
         p2, _ = await bot.db.open_position_and_log_buy(
             bot_id="poly_crypto", event_slug="eth-1", condition_id="cid_eth_1",
-            question="Will ETH dip to $2,000?", asset="ETH", market_type="ONE_TOUCH_DOWN",
-            strike_low=2000.0, strike_high=None, strike_label="↓$2,000", end_date=end_36h,
-            spot_at_entry=2200.0, forward_at_entry=2205.0, iv_at_entry=0.70,
-            side="YES", token_id="tok_eth_tp", shares=50.0, entry_vwap=0.70,
-            effective_price=0.70875, model_prob=0.82, edge_at_entry=0.111,
-            cost_usd=35.44, fee_usd=0.44,
+            question="Will ETH be above $2,000?", asset="ETH", market_type="EXPIRY_ABOVE",
+            strike_low=2000.0, strike_high=None, strike_label=">$2,000", end_date=end_36h,
+            spot_at_entry=2200.0, forward_at_entry=2200.0, iv_at_entry=0.55,
+            side="YES", token_id="tok_eth_hold_high_prob", shares=50.0, entry_vwap=0.85,
+            effective_price=0.8513, model_prob=0.93, edge_at_entry=0.078,
+            cost_usd=42.56, fee_usd=0.06,
         )
         p3, _ = await bot.db.open_position_and_log_buy(
             bot_id="poly_crypto", event_slug="sol-1", condition_id="cid_sol_1",
             question="Will SOL dip to $100?", asset="SOL", market_type="ONE_TOUCH_DOWN",
             strike_low=100.0, strike_high=None, strike_label="↓$100", end_date=end_12h,
             spot_at_entry=110.0, forward_at_entry=110.2, iv_at_entry=0.80,
-            side="YES", token_id="tok_sol_hold", shares=60.0, entry_vwap=0.30,
-            effective_price=0.30375, model_prob=0.42, edge_at_entry=0.116,
-            cost_usd=18.23, fee_usd=0.23,
+            side="YES", token_id="tok_sol_hold_12h", shares=60.0, entry_vwap=0.30,
+            effective_price=0.3021, model_prob=0.42, edge_at_entry=0.118,
+            cost_usd=18.13, fee_usd=0.13,
+        )
+        p4, _ = await bot.db.open_position_and_log_buy(
+            bot_id="poly_crypto", event_slug="btc-2", condition_id="cid_btc_2",
+            question="Will BTC be above $75k?", asset="BTC", market_type="EXPIRY_ABOVE",
+            strike_low=75000.0, strike_high=None, strike_label=">$75k", end_date=end_36h,
+            spot_at_entry=74000.0, forward_at_entry=74000.0, iv_at_entry=0.55,
+            side="YES", token_id="tok_btc_loss_hold", shares=50.0, entry_vwap=0.60,
+            effective_price=0.6024, model_prob=0.68, edge_at_entry=0.078,
+            cost_usd=30.12, fee_usd=0.12,
         )
 
-        # Verify max 1 strike per (asset, expiry_date) risk map detects BTC on end_36h[:10]
+        # Verify risk maps detect BTC, ETH, SOL
         open_pos = await bot.db.get_open_positions("poly_crypto")
         _, ae_counts, dir_exp = bot._build_open_risk_maps(open_pos)
-        assert ae_counts[("BTC", end_36h[:10])] == 1
+        assert ae_counts[("BTC", end_36h[:10])] == 2
         assert ae_counts[("ETH", end_36h[:10])] == 1
-        assert dir_exp["BULLISH"] == pytest.approx(30.38)
-        assert dir_exp["BEARISH"] == pytest.approx(35.44 + 18.23)
+        assert dir_exp["BULLISH"] == pytest.approx(30.21 + 42.56 + 30.12)
+        assert dir_exp["BEARISH"] == pytest.approx(18.13)
+
+        # Verify ETH p_model_now is ~0.93+ so bid=0.88 MUST NOT close it
+        eth_ad = _make_ad("ETH", 2200.0, 0.90)  # strike 2000, spot 2200, T=36h, sigma=0.90 -> p_model_now ~ 0.945
+        btc_ad = _make_ad("BTC", 70000.0, 0.55)
+        sol_ad = _make_ad("SOL", 115.0, 0.65)
+        parsed_eth_check = ParsedCryptoMarket(
+            asset="ETH",
+            market_type=MarketType.EXPIRY_ABOVE,
+            strike_low=2000.0,
+            strike_high=None,
+            strike_label=">$2,000",
+            end_date_utc=exp_dt,
+            hours_to_expiry=36.0,
+        )
+        eth_pr = price_parsed_market(parsed_eth_check, eth_ad.surface, now_utc=now, rv_7d=0.90)
+        assert eth_pr.ok and eth_pr.prob_yes is not None and 0.90 <= eth_pr.prob_yes <= 0.96
+
+        class _FakeMarketDataTP:
+            async def fetch_asset_market_data(self, asset: str, **_kwargs):
+                return {"BTC": btc_ad, "ETH": eth_ad, "SOL": sol_ad}[asset]
 
         class _FakePolyTP:
             async def get_clob_market(self, _cid: str):
@@ -815,26 +913,153 @@ async def test_crypto_strike_cap_and_early_take_profit_accounting_ok(tmp_path: P
             async def get_orderbook(self, tid: str):
                 if tid == "tok_btc_tp":
                     return _make_book(0.68, 0.70, size_shares=500.0)
-                if tid == "tok_eth_tp":
-                    return _make_book(0.86, 0.88, size_shares=500.0)
-                if tid == "tok_sol_hold":
+                if tid == "tok_eth_hold_high_prob":
                     return _make_book(0.88, 0.90, size_shares=500.0)
+                if tid == "tok_sol_hold_12h":
+                    return _make_book(0.95, 0.97, size_shares=500.0)
+                if tid == "tok_btc_loss_hold":
+                    return _make_book(0.40, 0.42, size_shares=500.0)
                 return _make_book(0.50, 0.52, size_shares=500.0)
 
+        bot.market_data = _FakeMarketDataTP()  # type: ignore[assignment]
         bot.poly = _FakePolyTP()  # type: ignore[assignment]
         closed_cnt = await bot.run_resolve_check_once()
-        assert closed_cnt == 2
+        # ONLY p1 (BTC >$70k where net_bid=0.678 >= p_now+0.02 and profitable) should close!
+        assert closed_cnt == 1
 
         remaining_open = await bot.db.get_open_positions("poly_crypto")
-        assert [p["id"] for p in remaining_open] == [p3]
+        assert sorted(p["id"] for p in remaining_open) == sorted([p2, p3, p4])
 
-        # Strict double-entry accounting MUST stay accounting_ok == True after early Take-Profit!
+        # Strict double-entry accounting MUST stay accounting_ok == True after Model Take-Profit!
         acc = await bot.db.check_accounting("poly_crypto")
         assert acc["accounting_ok"] is True
         assert acc["realized_pnl_usd"] > 0.0
         assert await bot.db.get_meta("poly_crypto", "accounting_ok") == "1"
     finally:
         await bot.db.close()
+
+
+def test_crypto_dynamic_direction_cap_and_clob_v2_fee_math() -> None:
+    from src.deribit_client import compute_realized_volatility
+    from src.orderbook import calc_crypto_fee_per_share, simulate_buy_vwap, simulate_sell_vwap
+
+    # 1) Real CLOB V2 crypto fee: 0.01 * p * (1 - p) per share on BUY and SELL
+    assert calc_crypto_fee_per_share(0.50, rate=0.01, exponent=1.0) == pytest.approx(0.0025, abs=1e-9)
+    assert calc_crypto_fee_per_share(0.80, rate=0.01, exponent=1.0) == pytest.approx(0.0016, abs=1e-9)
+    book_50 = _make_book(0.48, 0.50, size_shares=1000.0)
+    buy_v2 = simulate_buy_vwap(book_50, size_usd=100.0, fee_schedule_rate=0.01, fee_schedule_exponent=1.0)
+    assert buy_v2.ok and buy_v2.effective_price is not None and buy_v2.vwap is not None
+    # At p=0.50: cost per share = 0.50 + 0.0025 = 0.5025 (4-5x lower fee than old flat 1.25%!)
+    assert buy_v2.effective_price == pytest.approx(0.5025, abs=1e-6)
+    assert buy_v2.trade_usd + buy_v2.fee_usd == pytest.approx(100.0, abs=1e-6)
+    assert buy_v2.fee_usd == pytest.approx(buy_v2.shares * 0.0025, abs=1e-6)
+
+    sell_v2 = simulate_sell_vwap(book_50, shares=100.0, fee_schedule_rate=0.01, fee_schedule_exponent=1.0)
+    assert sell_v2.ok
+    # Best bid 0.48 -> fee = 0.01 * 0.48 * 0.52 * 100 = $0.2496
+    assert sell_v2.fee_usd == pytest.approx(0.01 * 0.48 * 0.52 * 100.0, abs=1e-6)
+    assert sell_v2.net_payout_usd == pytest.approx(48.0 - sell_v2.fee_usd, abs=1e-6)
+
+    # 2) Dynamic directional cap from CURRENT exposure once >= 3 open positions exist
+    cfg = CryptoBotConfig(
+        sizing_mode="percent",
+        min_position_pct=0.01,
+        max_position_pct=0.03,
+        min_order_usd=5.0,
+        max_total_exposure_pct=0.50,
+        max_directional_exposure_share=0.65,
+        directional_cap_min_positions=3,
+        kelly_fraction=0.50,
+        min_book_liquidity_usd=50.0,
+        fee_schedule_rate=0.01,
+        fee_schedule_exponent=1.0,
+    )
+    deep_book = _make_book(0.48, 0.50, size_shares=20000.0)
+
+    # Only 2 open BEARISH positions ($60/$60) -> dynamic cap NOT active yet -> 3rd BEARISH allowed
+    ev_2open = evaluate_side_entry(
+        side="YES",
+        asset="ETH",
+        book=deep_book,
+        p_side=0.70,
+        current_equity_usd=2000.0,
+        cash_usd=1940.0,
+        current_asset_exposure_usd=0.0,
+        current_total_exposure_usd=60.0,
+        cfg=cfg,
+        market_type="ONE_TOUCH_DOWN",
+        current_direction_exposure_usd=60.0,
+        current_open_positions_count=2,
+    )
+    assert ev_2open.eligible, ev_2open.reason
+
+    # 3 open BEARISH positions ($90/$90 = 100% BEARISH, way below old $650 abs cap!) ->
+    # 4th BEARISH MUST be rejected with SKIP_DIRECTION_CAP!
+    ev_3open_bear = evaluate_side_entry(
+        side="YES",
+        asset="SOL",
+        book=deep_book,
+        p_side=0.70,
+        current_equity_usd=2000.0,
+        cash_usd=1910.0,
+        current_asset_exposure_usd=0.0,
+        current_total_exposure_usd=90.0,
+        cfg=cfg,
+        market_type="ONE_TOUCH_DOWN",
+        current_direction_exposure_usd=90.0,
+        current_open_positions_count=3,
+    )
+    assert not ev_3open_bear.eligible
+    assert ev_3open_bear.action == "SKIP_DIRECTION_CAP"
+    assert "BEARISH_share" in ev_3open_bear.reason
+
+    # Opposite BULLISH trade is ALLOWED even when 3 open BEARISH positions exist!
+    ev_3open_bull = evaluate_side_entry(
+        side="YES",
+        asset="SOL",
+        book=deep_book,
+        p_side=0.70,
+        current_equity_usd=2000.0,
+        cash_usd=1910.0,
+        current_asset_exposure_usd=0.0,
+        current_total_exposure_usd=90.0,
+        cfg=cfg,
+        market_type="EXPIRY_ABOVE",
+        current_direction_exposure_usd=0.0,
+        current_open_positions_count=3,
+    )
+    assert ev_3open_bull.eligible, ev_3open_bull.reason
+
+    # Balanced 3 open positions: $60 BEARISH + $60 BULLISH (total $120) ->
+    # max new BEARISH = (0.65 * 120 - 60) / 0.35 = $51.42 (clamped below $60 max_trade_usd)
+    ev_3open_clamped = evaluate_side_entry(
+        side="YES",
+        asset="SOL",
+        book=deep_book,
+        p_side=0.70,
+        current_equity_usd=2000.0,
+        cash_usd=1880.0,
+        current_asset_exposure_usd=0.0,
+        current_total_exposure_usd=120.0,
+        cfg=cfg,
+        market_type="ONE_TOUCH_DOWN",
+        current_direction_exposure_usd=60.0,
+        current_open_positions_count=3,
+    )
+    assert ev_3open_clamped.eligible
+    assert ev_3open_clamped.size_usd == pytest.approx(51.42, abs=0.02)
+    assert (60.0 + ev_3open_clamped.size_usd) / (120.0 + ev_3open_clamped.size_usd) <= 0.65 + 1e-6
+
+    # 3) RV_7d calculation from synthetic hourly closes with exact +-1% alternating log returns
+    closes = [100.0]
+    for i in range(168):
+        step = math.exp(0.01 if i % 2 == 0 else -0.01)
+        closes.append(closes[-1] * step)
+    rv = compute_realized_volatility(closes, bar_seconds=3600.0, min_returns=72)
+    assert rv is not None
+    # Sample std of +-0.01 is ~0.01003; annualized * sqrt(8760) ~ 0.939
+    assert 0.90 < rv < 0.98
+    assert compute_realized_volatility(closes[:10], bar_seconds=3600.0, min_returns=72) is None
 
 
 @pytest.mark.asyncio
@@ -895,3 +1120,64 @@ async def test_deribit_maintenance_skips_without_kill_switch_and_resume_resets_c
         assert resumed is not None and bool(resumed["is_active"]) is True
     finally:
         await bot.db.close()
+
+
+@pytest.mark.asyncio
+async def test_deribit_binance_rv_7d_cache_and_fallback() -> None:
+    import httpx
+    from src.deribit_client import DeribitBinanceClient
+
+    # Build 170 1h klines with alternating +-0.6% hourly returns
+    closes: list[float] = [70000.0]
+    for i in range(169):
+        closes.append(closes[-1] * math.exp(0.006 if i % 2 == 0 else -0.006))
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    klines_payload = [
+        [now_ms - (170 - i) * 3600 * 1000, "0", "0", "0", f"{c:.2f}", "10", now_ms - (169 - i) * 3600 * 1000]
+        for i, c in enumerate(closes)
+    ]
+
+    mode = {"binance": "ok", "deribit": "ok"}
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        calls.append(url)
+        if "api.binance.com/api/v3/klines" in url:
+            if mode["binance"] == "ok":
+                return httpx.Response(200, json=klines_payload)
+            return httpx.Response(503, text="binance_down")
+        if "get_tradingview_chart_data" in url:
+            if mode["deribit"] == "ok":
+                return httpx.Response(200, json={"result": {"close": closes}})
+            return httpx.Response(503, text="deribit_down")
+        return httpx.Response(404)
+
+    client = DeribitBinanceClient(rv_cache_ttl_seconds=900.0, max_retries=0)
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        # 1) Primary Binance 1h klines succeeds and caches result
+        rv1, src1 = await client.get_realized_volatility_7d("BTC")
+        assert rv1 is not None and 0.50 < rv1 < 0.65
+        assert src1 == "binance_1h"
+        n_calls_1 = len(calls)
+
+        # Second call hits TTL cache without additional network request
+        rv2, src2 = await client.get_realized_volatility_7d("BTC")
+        assert rv2 == pytest.approx(rv1)
+        assert src2 == "binance_1h"
+        assert len(calls) == n_calls_1
+
+        # 2) Binance fails -> Deribit 1h perpetual fallback works
+        mode["binance"] = "fail"
+        rv3, src3 = await client.get_realized_volatility_7d("ETH", force_refresh=True)
+        assert rv3 is not None and 0.50 < rv3 < 0.65
+        assert src3 == "deribit_1h"
+
+        # 3) Both feeds fail -> clean fallback_iv_atm (rv_7d=None)
+        mode["deribit"] = "fail"
+        rv4, src4 = await client.get_realized_volatility_7d("SOL", force_refresh=True)
+        assert rv4 is None
+        assert src4 == "fallback_iv_atm"
+    finally:
+        await client.close()

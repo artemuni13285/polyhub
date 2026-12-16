@@ -128,21 +128,44 @@ def inspect_book_depth(
     )
 
 
+def calc_crypto_fee_per_share(
+    price: float,
+    rate: float = 0.01,
+    exponent: float = 1.0,
+) -> float:
+    """Polymarket CLOB V2 crypto taker fee per share: `rate * (p * (1 - p)) ** exponent`."""
+    p = max(0.0, min(1.0, float(price)))
+    return max(0.0, float(rate)) * (p * (1.0 - p)) ** max(0.0, float(exponent))
+
+
+def calc_crypto_net_bid_price(
+    bid_price: float,
+    rate: float = 0.01,
+    exponent: float = 1.0,
+) -> float:
+    """Per-share net proceeds after CLOB V2 crypto taker fee: `bid - rate * (bid*(1-bid))^exp`."""
+    p = max(0.0, min(1.0, float(bid_price)))
+    return max(0.0, p - calc_crypto_fee_per_share(p, rate=rate, exponent=exponent))
+
+
 def simulate_buy_vwap(
     book: Mapping[str, Any] | None,
     size_usd: float,
     fee_rate: float = 0.0125,
     max_ask_slippage_abs: float | None = None,
+    *,
+    fee_schedule_rate: float | None = 0.01,
+    fee_schedule_exponent: float = 1.0,
 ) -> BuyWalkResult:
     """Walk sorted asks from lowest price upwards.
 
-    Accounting model:
+    Accounting model (real Polymarket CLOB V2 when `fee_schedule_rate` is set, default 0.01):
       - Total cash spent = size_usd
-      - Orderbook notional = trade_usd = size_usd / (1 + fee_rate)
-      - Taker fee = fee_usd = size_usd - trade_usd
-      - Shares bought by walking capped sorted asks with trade_usd
+      - At ask level p: fee per share = rate * (p * (1 - p)) ** exp
+      - Cost per share = p + fee_per_share, so trade_usd + fee_usd == size_usd identically
       - vwap = trade_usd / shares
-      - effective_price = vwap * (1 + fee_rate) == size_usd / shares
+      - effective_price = size_usd / shares (on 1 level: p + rate * p * (1 - p))
+    Legacy fallback when `fee_schedule_rate is None`: flat `fee_rate` (trade_usd = size_usd / (1 + fee_rate)).
     """
     if not book or size_usd <= 0.0:
         return BuyWalkResult(
@@ -182,54 +205,112 @@ def simulate_buy_vwap(
     else:
         eligible_asks = asks
 
-    trade_usd = size_usd / (1.0 + fee_rate)
-    fee_usd = size_usd - trade_usd
     available_usd = sum(lvl.price * lvl.size for lvl in eligible_asks)
 
-    if available_usd + 1e-6 < trade_usd:
-        return BuyWalkResult(
-            ok=False,
-            reason=f"insufficient_liquidity (avail=${available_usd:.2f} < notional=${trade_usd:.2f})",
-            vwap=None,
-            effective_price=None,
-            best_ask=best_ask,
-            size_usd=size_usd,
-            trade_usd=0.0,
-            fee_usd=0.0,
-            shares=0.0,
-            available_usd=available_usd,
-            levels_used=0,
+    if fee_schedule_rate is not None:
+        avail_cash_cap = sum(
+            lvl.size * (lvl.price + calc_crypto_fee_per_share(lvl.price, fee_schedule_rate, fee_schedule_exponent))
+            for lvl in eligible_asks
         )
+        if avail_cash_cap + 1e-6 < size_usd:
+            return BuyWalkResult(
+                ok=False,
+                reason=f"insufficient_liquidity (avail=${available_usd:.2f} < size=${size_usd:.2f})",
+                vwap=None,
+                effective_price=None,
+                best_ask=best_ask,
+                size_usd=size_usd,
+                trade_usd=0.0,
+                fee_usd=0.0,
+                shares=0.0,
+                available_usd=available_usd,
+                levels_used=0,
+            )
 
-    remaining = trade_usd
-    shares = 0.0
-    levels_used = 0
-    for lvl in eligible_asks:
-        if remaining <= 1e-9:
-            break
-        lvl_usd = lvl.price * lvl.size
-        take_usd = min(remaining, lvl_usd)
-        shares += take_usd / lvl.price
-        remaining -= take_usd
-        levels_used += 1
+        remaining_cash = float(size_usd)
+        shares = 0.0
+        trade_usd = 0.0
+        fee_usd = 0.0
+        levels_used = 0
+        for lvl in eligible_asks:
+            if remaining_cash <= 1e-9:
+                break
+            fps = calc_crypto_fee_per_share(lvl.price, fee_schedule_rate, fee_schedule_exponent)
+            cost_per_share = lvl.price + fps
+            lvl_cash = lvl.size * cost_per_share
+            take_cash = min(remaining_cash, lvl_cash)
+            take_shares = take_cash / cost_per_share
+            shares += take_shares
+            trade_usd += take_shares * lvl.price
+            fee_usd += take_shares * fps
+            remaining_cash -= take_cash
+            levels_used += 1
 
-    if remaining > 1e-6 or shares <= 0.0:
-        return BuyWalkResult(
-            ok=False,
-            reason="insufficient_liquidity_fill",
-            vwap=None,
-            effective_price=None,
-            best_ask=best_ask,
-            size_usd=size_usd,
-            trade_usd=0.0,
-            fee_usd=0.0,
-            shares=0.0,
-            available_usd=available_usd,
-            levels_used=levels_used,
-        )
+        if remaining_cash > 1e-6 or shares <= 0.0:
+            return BuyWalkResult(
+                ok=False,
+                reason="insufficient_liquidity_fill",
+                vwap=None,
+                effective_price=None,
+                best_ask=best_ask,
+                size_usd=size_usd,
+                trade_usd=0.0,
+                fee_usd=0.0,
+                shares=0.0,
+                available_usd=available_usd,
+                levels_used=levels_used,
+            )
 
-    vwap = trade_usd / shares
-    effective_price = vwap * (1.0 + fee_rate)
+        vwap = trade_usd / shares
+        effective_price = float(size_usd) / shares
+    else:
+        trade_usd = size_usd / (1.0 + fee_rate)
+        fee_usd = size_usd - trade_usd
+
+        if available_usd + 1e-6 < trade_usd:
+            return BuyWalkResult(
+                ok=False,
+                reason=f"insufficient_liquidity (avail=${available_usd:.2f} < notional=${trade_usd:.2f})",
+                vwap=None,
+                effective_price=None,
+                best_ask=best_ask,
+                size_usd=size_usd,
+                trade_usd=0.0,
+                fee_usd=0.0,
+                shares=0.0,
+                available_usd=available_usd,
+                levels_used=0,
+            )
+
+        remaining = trade_usd
+        shares = 0.0
+        levels_used = 0
+        for lvl in eligible_asks:
+            if remaining <= 1e-9:
+                break
+            lvl_usd = lvl.price * lvl.size
+            take_usd = min(remaining, lvl_usd)
+            shares += take_usd / lvl.price
+            remaining -= take_usd
+            levels_used += 1
+
+        if remaining > 1e-6 or shares <= 0.0:
+            return BuyWalkResult(
+                ok=False,
+                reason="insufficient_liquidity_fill",
+                vwap=None,
+                effective_price=None,
+                best_ask=best_ask,
+                size_usd=size_usd,
+                trade_usd=0.0,
+                fee_usd=0.0,
+                shares=0.0,
+                available_usd=available_usd,
+                levels_used=levels_used,
+            )
+
+        vwap = trade_usd / shares
+        effective_price = vwap * (1.0 + fee_rate)
     return BuyWalkResult(
         ok=True,
         reason="ok",
@@ -249,6 +330,9 @@ def simulate_sell_vwap(
     book: Mapping[str, Any] | None,
     shares: float,
     fee_rate: float = 0.0125,
+    *,
+    fee_schedule_rate: float | None = 0.01,
+    fee_schedule_exponent: float = 1.0,
 ) -> SellWalkResult:
     """Walk sorted bids from highest price downwards to sell `shares` (for early Take-Profit)."""
     if not book or shares <= 0.0:
@@ -298,12 +382,17 @@ def simulate_sell_vwap(
 
     remaining = float(shares)
     gross_usd = 0.0
+    schedule_fee_usd = 0.0
     levels_used = 0
     for lvl in bids:
         if remaining <= 1e-9:
             break
         take = min(remaining, lvl.size)
         gross_usd += take * lvl.price
+        if fee_schedule_rate is not None:
+            schedule_fee_usd += take * calc_crypto_fee_per_share(
+                lvl.price, fee_schedule_rate, fee_schedule_exponent
+            )
         remaining -= take
         levels_used += 1
 
@@ -322,7 +411,7 @@ def simulate_sell_vwap(
         )
 
     vwap = gross_usd / float(shares)
-    fee_usd = gross_usd * max(0.0, float(fee_rate))
+    fee_usd = schedule_fee_usd if fee_schedule_rate is not None else gross_usd * max(0.0, float(fee_rate))
     net_payout_usd = max(0.0, gross_usd - fee_usd)
     return SellWalkResult(
         ok=True,

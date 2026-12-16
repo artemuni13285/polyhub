@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Sequence
 
 import httpx
 
@@ -16,11 +17,18 @@ logger = logging.getLogger(__name__)
 
 DERIBIT_PUBLIC_BASE = "https://www.deribit.com/api/v2/public"
 BINANCE_TICKER_URL = "https://api.binance.com/api/v3/ticker/price"
+BINANCE_KLINES_URL = "https://api.binance.com/api/v3/klines"
 
 DERIBIT_INDEX_NAMES: dict[str, str] = {
     "BTC": "btc_usd",
     "ETH": "eth_usd",
     "SOL": "sol_usd",
+}
+
+DERIBIT_PERP_INSTRUMENTS: dict[str, str] = {
+    "BTC": "BTC-PERPETUAL",
+    "ETH": "ETH-PERPETUAL",
+    "SOL": "SOL_USDC-PERPETUAL",
 }
 
 BINANCE_SYMBOLS: dict[str, str] = {
@@ -78,6 +86,40 @@ class AssetMarketData:
     options_count: int
     expiries_count: int
     atm_iv_7d: float | None
+    rv_7d: float | None = None
+    rv_source: str = ""
+
+
+def compute_realized_volatility(
+    closes: Sequence[float],
+    *,
+    bar_seconds: float = 3600.0,
+    min_returns: int = 24,
+) -> float | None:
+    """Compute annualized log-return realized volatility from ordered bar closes."""
+    if bar_seconds <= 0.0:
+        return None
+    clean: list[float] = []
+    for raw in closes:
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(val) and val > 0.0:
+            clean.append(val)
+    if len(clean) < min_returns + 1:
+        return None
+    rets = [math.log(clean[i] / clean[i - 1]) for i in range(1, len(clean))]
+    n = len(rets)
+    if n < max(2, min_returns):
+        return None
+    mean_r = sum(rets) / n
+    var = sum((r - mean_r) ** 2 for r in rets) / (n - 1)
+    if not math.isfinite(var) or var <= 0.0:
+        return None
+    periods_per_year = (365.0 * 86400.0) / float(bar_seconds)
+    rv = math.sqrt(var * periods_per_year)
+    return rv if math.isfinite(rv) and rv > 0.0 else None
 
 
 def parse_deribit_instrument_name(instrument_name: str) -> tuple[str, datetime, float, str] | None:
@@ -157,13 +199,17 @@ class DeribitBinanceClient:
         timeout: float = 25.0,
         max_retries: int = 2,
         cache_ttl_seconds: float = 75.0,
+        rv_cache_ttl_seconds: float = 900.0,
     ) -> None:
         self._timeout = timeout
         self._max_retries = max_retries
         self._cache_ttl = cache_ttl_seconds
+        self._rv_cache_ttl = float(rv_cache_ttl_seconds)
         self._client: httpx.AsyncClient | None = None
         # currency -> (monotonic_ts, raw_list)
         self._board_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        # asset -> (monotonic_ts, rv_7d, source)
+        self._rv_cache: dict[str, tuple[float, float, str]] = {}
 
     async def __aenter__(self) -> DeribitBinanceClient:
         await self.start()
@@ -278,11 +324,100 @@ class DeribitBinanceClient:
             logger.warning("Binance spot fetch failed for %s: %s", symbol, exc)
         return None
 
+    async def get_binance_rv_7d(self, asset: str) -> float | None:
+        """Fetch last 7 days of closed 1h klines from Binance and compute annualized RV_7d."""
+        symbol = BINANCE_SYMBOLS.get(asset.upper())
+        if not symbol:
+            return None
+        try:
+            payload = await self._get_json(
+                BINANCE_KLINES_URL,
+                params={"symbol": symbol, "interval": "1h", "limit": 170},
+            )
+            if not isinstance(payload, list) or len(payload) < 26:
+                return None
+            now_ms = int(time.time() * 1000)
+            bars = payload
+            # Drop the currently forming unclosed bar if its close_time is in the future
+            if isinstance(bars[-1], (list, tuple)) and len(bars[-1]) > 6:
+                try:
+                    if int(bars[-1][6]) > now_ms:
+                        bars = bars[:-1]
+                except (TypeError, ValueError):
+                    bars = bars[:-1]
+            # Keep last 169 closed 1h bars = 168 hourly returns = 7.0 days
+            bars = bars[-169:]
+            closes = [
+                float(row[4])
+                for row in bars
+                if isinstance(row, (list, tuple)) and len(row) > 4
+            ]
+            return compute_realized_volatility(closes, bar_seconds=3600.0, min_returns=72)
+        except (MarketDataError, TypeError, ValueError) as exc:
+            logger.warning("Binance 1h klines RV_7d fetch failed for %s: %s", symbol, exc)
+            return None
+
+    async def get_deribit_rv_7d(self, asset: str) -> float | None:
+        """Fallback: fetch last 7 days of 1h perpetual closes from Deribit TradingView endpoint."""
+        inst = DERIBIT_PERP_INSTRUMENTS.get(asset.upper())
+        if not inst:
+            return None
+        end_ms = int(time.time() * 1000)
+        start_ms = end_ms - int(7.2 * 86400 * 1000)
+        try:
+            payload = await self._get_json(
+                f"{DERIBIT_PUBLIC_BASE}/get_tradingview_chart_data",
+                params={
+                    "instrument_name": inst,
+                    "resolution": "60",
+                    "start_timestamp": start_ms,
+                    "end_timestamp": end_ms,
+                },
+            )
+            res = payload.get("result") if isinstance(payload, dict) else None
+            raw_closes = res.get("close") if isinstance(res, dict) else None
+            if not isinstance(raw_closes, list) or len(raw_closes) < 26:
+                return None
+            # Drop currently forming candle and keep last 169 closed 1h bars
+            closed = raw_closes[:-1][-169:]
+            return compute_realized_volatility(closed, bar_seconds=3600.0, min_returns=72)
+        except (MarketDataError, TypeError, ValueError) as exc:
+            logger.warning("Deribit 1h chart RV_7d fetch failed for %s: %s", inst, exc)
+            return None
+
+    async def get_realized_volatility_7d(
+        self,
+        asset: str,
+        *,
+        force_refresh: bool = False,
+    ) -> tuple[float | None, str]:
+        """Return cached (rv_7d, source) from Binance 1h klines with Deribit 1h fallback.
+
+        On complete feed failure returns (None, "fallback_iv_atm") so pricing falls back cleanly to IV_ATM.
+        """
+        sym = asset.upper()
+        now = time.monotonic()
+        cached = self._rv_cache.get(sym)
+        if not force_refresh and cached is not None and (now - cached[0]) < self._rv_cache_ttl:
+            return cached[1], cached[2]
+
+        rv = await self.get_binance_rv_7d(sym)
+        if rv is not None:
+            self._rv_cache[sym] = (now, rv, "binance_1h")
+            return rv, "binance_1h"
+
+        rv = await self.get_deribit_rv_7d(sym)
+        if rv is not None:
+            self._rv_cache[sym] = (now, rv, "deribit_1h")
+            return rv, "deribit_1h"
+
+        return None, "fallback_iv_atm"
+
     async def fetch_asset_market_data(
         self,
         asset: str,
         *,
-        max_feed_divergence_pct: float = 0.006,
+        max_feed_divergence_pct: float = 0.005,
         force_refresh: bool = False,
         now_utc: datetime | None = None,
     ) -> AssetMarketData:
@@ -290,10 +425,11 @@ class DeribitBinanceClient:
         deribit_currency = "USDC" if sym == "SOL" else sym
         ref = now_utc or datetime.now(timezone.utc)
 
-        deribit_spot, raw_board, binance_spot = await asyncio.gather(
+        deribit_spot, raw_board, binance_spot, (rv_7d, rv_source) = await asyncio.gather(
             self.get_deribit_index_price(sym),
             self.get_deribit_options_board(deribit_currency, force_refresh=force_refresh),
             self.get_binance_spot_price(sym),
+            self.get_realized_volatility_7d(sym, force_refresh=force_refresh),
         )
 
         quotes = parse_deribit_book_summary(raw_board, target_asset=sym)
@@ -331,4 +467,6 @@ class DeribitBinanceClient:
             options_count=len(quotes),
             expiries_count=len(surface.slices),
             atm_iv_7d=surface.get_atm_iv(days=7.0),
+            rv_7d=rv_7d,
+            rv_source=rv_source,
         )

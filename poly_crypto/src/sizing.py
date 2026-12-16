@@ -152,6 +152,7 @@ def evaluate_side_entry(
     cfg: CryptoBotConfig,
     market_type: str = "",
     current_direction_exposure_usd: float = 0.0,
+    current_open_positions_count: int = 0,
 ) -> SideEvaluation:
     """Run orderbook, edge, Kelly % sizing, directional delta cap, and anti-correlation risk checks."""
     direction = classify_position_direction(market_type, side) if market_type else "NEUTRAL"
@@ -245,6 +246,8 @@ def evaluate_side_entry(
         size_usd=probe_size,
         fee_rate=cfg.taker_fee_rate,
         max_ask_slippage_abs=cfg.max_ask_slippage_abs,
+        fee_schedule_rate=cfg.fee_schedule_rate,
+        fee_schedule_exponent=cfg.fee_schedule_exponent,
     )
     if not probe_walk.ok or probe_walk.vwap is None or probe_walk.effective_price is None:
         return SideEvaluation(
@@ -333,17 +336,47 @@ def evaluate_side_entry(
         )
 
     dir_room = float("inf")
+    dir_share = float(getattr(cfg, "max_directional_exposure_share", 0.65))
+    dir_min_pos = int(getattr(cfg, "directional_cap_min_positions", 3))
     if direction in ("BULLISH", "BEARISH") and limits.max_directional_exposure_usd > 0.0:
-        dir_room = max(0.0, limits.max_directional_exposure_usd - float(current_direction_exposure_usd))
+        abs_dir_room = max(0.0, limits.max_directional_exposure_usd - float(current_direction_exposure_usd))
+        dir_room = abs_dir_room
+
+        # Dynamic directional cap against ACTUAL current + new open exposure once >= dir_min_pos positions are open:
+        # require (D + s) / (T + s) <= dir_share  ==>  s <= (dir_share * T - D) / (1 - dir_share).
+        dynamic_active = (
+            0.0 < dir_share < 1.0
+            and int(current_open_positions_count) >= max(0, dir_min_pos)
+            and float(current_total_exposure_usd) > 0.0
+        )
+        dynamic_dir_room = float("inf")
+        if dynamic_active:
+            raw_dyn = (dir_share * float(current_total_exposure_usd) - float(current_direction_exposure_usd)) / (
+                1.0 - dir_share
+            )
+            dynamic_dir_room = max(0.0, math.floor(raw_dyn * 100.0) / 100.0)
+            dir_room = min(dir_room, dynamic_dir_room)
+
         if dir_room + 1e-6 < limits.min_trade_usd:
+            if dynamic_active and dynamic_dir_room <= abs_dir_room:
+                proj_total = float(current_total_exposure_usd) + limits.min_trade_usd
+                proj_dir = float(current_direction_exposure_usd) + limits.min_trade_usd
+                proj_share = (proj_dir / proj_total * 100.0) if proj_total > 0.0 else 100.0
+                reason = (
+                    f"{direction}_share={proj_share:.1f}% > {dir_share*100:.0f}% "
+                    f"(dir=${current_direction_exposure_usd:.2f}/open=${current_total_exposure_usd:.2f}, "
+                    f"open_pos={int(current_open_positions_count)} >= {dir_min_pos})"
+                )
+            else:
+                reason = (
+                    f"{direction}_exposure=${current_direction_exposure_usd:.2f}/"
+                    f"${limits.max_directional_exposure_usd:.0f} "
+                    f"({dir_share*100:.0f}% of max_exp)"
+                )
             return SideEvaluation(
                 eligible=False,
                 action="SKIP_DIRECTION_CAP",
-                reason=(
-                    f"{direction}_exposure=${current_direction_exposure_usd:.2f}/"
-                    f"${limits.max_directional_exposure_usd:.0f} "
-                    f"({cfg.max_directional_exposure_share*100:.0f}% of max_exp)"
-                ),
+                reason=reason,
                 side=side,
                 p_side=p_side,
                 best_bid=depth.best_bid,
@@ -418,6 +451,8 @@ def evaluate_side_entry(
         size_usd=target_size,
         fee_rate=cfg.taker_fee_rate,
         max_ask_slippage_abs=cfg.max_ask_slippage_abs,
+        fee_schedule_rate=cfg.fee_schedule_rate,
+        fee_schedule_exponent=cfg.fee_schedule_exponent,
     )
     if not final_walk.ok or final_walk.vwap is None or final_walk.effective_price is None:
         return SideEvaluation(

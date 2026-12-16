@@ -874,7 +874,7 @@ def parse_matchbook_payload(
         if len(open_runners) != expected_runners:
             continue
 
-        parsed_runners: list[tuple[str, float]] = []
+        parsed_runners: list[tuple[str, float, float]] = []
         valid_book = True
         for ru in open_runners:
             rname = str(ru.get("name") or "").strip()
@@ -909,18 +909,20 @@ def parse_matchbook_payload(
             if prob_spread > max_prob_spread + 1e-9:
                 valid_book = False
                 break
-            parsed_runners.append((rname, best_back))
+            parsed_runners.append((rname, best_back, best_lay))
 
         if not valid_book or len(parsed_runners) != expected_runners:
             continue
 
         odd_draw: float | None = None
-        team_runners: list[tuple[str, float]] = []
-        for rname, rodd in parsed_runners:
+        lay_draw: float | None = None
+        team_runners: list[tuple[str, float, float]] = []
+        for rname, rback, rlay in parsed_runners:
             if target_mkt_type == "one_x_two" and rname.lower() in ("draw", "tie"):
-                odd_draw = rodd
+                odd_draw = rback
+                lay_draw = rlay
             else:
-                team_runners.append((rname, rodd))
+                team_runners.append((rname, rback, rlay))
 
         if len(team_runners) != 2:
             continue
@@ -929,11 +931,11 @@ def parse_matchbook_payload(
 
         # US naming "Away at Home" -> runner 1 is Home, runner 0 is Away
         if " at " in ev_name.lower():
-            away_name, odd_away = team_runners[0]
-            home_name, odd_home = team_runners[1]
+            away_name, odd_away, lay_away = team_runners[0]
+            home_name, odd_home, lay_home = team_runners[1]
         else:
-            home_name, odd_home = team_runners[0]
-            away_name, odd_away = team_runners[1]
+            home_name, odd_home, lay_home = team_runners[0]
+            away_name, odd_away, lay_away = team_runners[1]
 
         out.append(
             SharpEvent(
@@ -948,6 +950,9 @@ def parse_matchbook_payload(
                 odds_away=odd_away,
                 odds_draw=odd_draw,
                 is_three_way=(odd_draw is not None),
+                lay_odds_home=lay_home,
+                lay_odds_away=lay_away,
+                lay_odds_draw=lay_draw,
             )
         )
         seen_ids.add(ev_id)

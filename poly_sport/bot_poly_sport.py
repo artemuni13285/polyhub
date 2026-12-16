@@ -16,11 +16,14 @@ from zoneinfo import ZoneInfo
 
 from src.config import BotConfig, load_config, mask_proxy_url
 from src.cross_bot_guard import check_sibling_opposite_position
-from src.db import SportDB, utc_now_iso
-from src.devig import devig_power
+from src.db import OpenPosition, SportDB, utc_now_iso
+from src.devig import DevigResult, devig_matchbook_mid, devig_power
 from src.matcher import (
     ParsedPolyMatch,
+    SharpEvent,
+    _parse_iso_utc,
     check_match_timing,
+    entities_match,
     match_poly_event_to_sharp,
     parse_polymarket_sports_event,
 )
@@ -58,10 +61,13 @@ class SportValueBot:
     async def start(self) -> None:
         await self.db.connect(initial_balance_usd=self.cfg.initial_balance_usd)
         logger.info(
-            "sim_poly_sport started in PAPER MODE (provider=%s, proxy=%s, sports=%s, sibling_copy_db=%s)",
+            "sim_poly_sport started in PAPER MODE (provider=%s, proxy=%s, sports=%s, "
+            "fee=clob_v3(%.2f), clv_window=%.0fm, sibling_copy_db=%s)",
             self.cfg.odds_provider,
             mask_proxy_url(self.cfg.proxy_url) or "direct",
             ",".join(self.cfg.sports),
+            self.cfg.fee_schedule_rate,
+            self.cfg.clv_capture_window_minutes,
             self.cfg.sibling_copy_db_path,
         )
         tasks = [
@@ -174,6 +180,128 @@ class SportValueBot:
                     )
         return resolved_count
 
+    def _devig_sharp_event(self, se: SharpEvent) -> tuple[DevigResult, tuple[float, ...]]:
+        """Devig sharp bookmaker event: Matchbook uses mid(back, lay) multiplicative devig; Pinnacle/PS3838 uses Power devig."""
+        raw_odds: tuple[float, ...] = (
+            (se.odds_home, se.odds_draw, se.odds_away)
+            if (se.is_three_way and se.odds_draw is not None)
+            else (se.odds_home, se.odds_away)
+        )
+        if (
+            se.bookmaker.lower() == "matchbook"
+            and se.lay_odds_home is not None
+            and se.lay_odds_away is not None
+            and (not se.is_three_way or se.lay_odds_draw is not None)
+        ):
+            lay_odds: tuple[float | None, ...] = (
+                (se.lay_odds_home, se.lay_odds_draw, se.lay_odds_away)
+                if se.is_three_way
+                else (se.lay_odds_home, se.lay_odds_away)
+            )
+            return devig_matchbook_mid(raw_odds, lay_odds, max_overround=self.cfg.max_overround), raw_odds
+        return devig_power(raw_odds, max_overround=self.cfg.max_overround), raw_odds
+
+    @staticmethod
+    def _resolve_position_fair_prob(
+        pos: OpenPosition,
+        se: SharpEvent,
+        fair_probs: tuple[float, ...],
+    ) -> float | None:
+        raw_out = str(pos.outcome or "").strip()
+        is_complement = raw_out.lower().endswith("(no)")
+        base_out = raw_out[:-4].strip() if is_complement else raw_out
+        if not base_out:
+            return None
+
+        base_fair: float | None = None
+        if se.is_three_way and len(fair_probs) == 3:
+            if base_out.lower() in ("draw", "tie"):
+                base_fair = fair_probs[1]
+            elif entities_match(base_out, se.home_team, sport=se.sport):
+                base_fair = fair_probs[0]
+            elif entities_match(base_out, se.away_team, sport=se.sport):
+                base_fair = fair_probs[2]
+        elif not se.is_three_way and len(fair_probs) == 2:
+            if entities_match(base_out, se.home_team, sport=se.sport):
+                base_fair = fair_probs[0]
+            elif entities_match(base_out, se.away_team, sport=se.sport):
+                base_fair = fair_probs[1]
+
+        if base_fair is None:
+            return None
+        return max(1e-6, min(1.0 - 1e-6, 1.0 - base_fair)) if is_complement else base_fair
+
+    async def _update_open_positions_clv(
+        self,
+        sharp_events: list[SharpEvent],
+        now_utc: datetime,
+    ) -> int:
+        """Capture sharp closing fair probability in the last ~15 min before kickoff for open positions."""
+        if not sharp_events:
+            return 0
+        open_pos = await self.db.get_open_positions()
+        if not open_pos:
+            return 0
+
+        updated = 0
+        window_min = float(self.cfg.clv_capture_window_minutes)
+        for pos in open_pos:
+            start_dt = _parse_iso_utc(pos.start_time_utc)
+            if start_dt is None:
+                continue
+            mins_to_start = (start_dt - now_utc).total_seconds() / 60.0
+            if mins_to_start < -2.0 or mins_to_start > window_min:
+                continue
+
+            cands: list[SharpEvent] = []
+            for se in sharp_events:
+                if pos.sport and se.sport and pos.sport.lower() != se.sport.lower():
+                    continue
+                diff_h = abs((se.start_time_utc - start_dt).total_seconds()) / 3600.0
+                if diff_h > self.cfg.match_time_tolerance_hours + 1e-9:
+                    continue
+                direct = (
+                    entities_match(pos.home_team, se.home_team, sport=se.sport)
+                    and entities_match(pos.away_team, se.away_team, sport=se.sport)
+                )
+                swapped = (
+                    entities_match(pos.home_team, se.away_team, sport=se.sport)
+                    and entities_match(pos.away_team, se.home_team, sport=se.sport)
+                )
+                if direct or swapped:
+                    cands.append(se)
+
+            if not cands:
+                continue
+            same_book = [se for se in cands if not pos.sharp_book or se.bookmaker.lower() == pos.sharp_book.lower()]
+            if len(same_book) != 1:
+                continue
+            se = same_book[0]
+            devig, _ = self._devig_sharp_event(se)
+            if not devig.ok:
+                continue
+            fair_close = self._resolve_position_fair_prob(pos, se, devig.fair_probs)
+            if fair_close is None:
+                continue
+
+            clv_diff = await self.db.update_position_clv(pos.id, fair_close)
+            if clv_diff is not None:
+                updated += 1
+                entry_f = pos.sharp_fair_entry if pos.sharp_fair_entry is not None else pos.fair_prob
+                logger.info(
+                    "CLV_UPDATE #%d [%s] %s (%s) | entry_fair=%.4f close_fair=%.4f CLV=%+.2fpp (T%+.1fm, %s)",
+                    pos.id,
+                    pos.sport.upper(),
+                    pos.match_title,
+                    pos.outcome,
+                    entry_f,
+                    fair_close,
+                    clv_diff * 100.0,
+                    mins_to_start,
+                    se.bookmaker,
+                )
+        return updated
+
     async def run_scan_cycle(self) -> dict[str, Any]:
         now_utc = datetime.now(timezone.utc)
         st = await self.db.get_state()
@@ -254,6 +382,9 @@ class SportValueBot:
             )
             return summary
 
+        # 2b. Capture CLV (sharp closing fair prob) for open positions approaching kickoff
+        clv_updated = await self._update_open_positions_clv(odds_report.events, now_utc)
+
         if not st.is_active:
             summary = {
                 "scanned_at": utc_now_iso(),
@@ -269,6 +400,7 @@ class SportValueBot:
                 "sharp_events_count": len(odds_report.events),
                 "matched_events_count": 0,
                 "trades_opened": 0,
+                "clv_updated": clv_updated,
                 "skip_counts": skip_counts,
             }
             await self.db.save_scan_summary(summary)
@@ -277,10 +409,16 @@ class SportValueBot:
         # 3. Match parsed Polymarket games against sharp events, devig, inspect CLOB, and simulate Paper buys
         matched_count = 0
         trades_opened = 0
+        no_legs_evaluated = 0
 
         for pm in parsed_matches:
             if trades_opened >= self.cfg.max_new_trades_per_cycle:
                 break
+
+            # Strict per-match guard: never hold two (or opposite) legs on the same sports event
+            if pm.event_slug and await self.db.has_open_event(pm.event_slug):
+                skip_counts["SKIP_DUPLICATE_MATCH"] = skip_counts.get("SKIP_DUPLICATE_MATCH", 0) + 1
+                continue
 
             mapping = match_poly_event_to_sharp(
                 pm,
@@ -303,12 +441,7 @@ class SportValueBot:
 
             matched_count += 1
             se = mapping.sharp_event
-            raw_odds = (
-                (se.odds_home, se.odds_draw, se.odds_away)
-                if (se.is_three_way and se.odds_draw is not None)
-                else (se.odds_home, se.odds_away)
-            )
-            devig = devig_power(raw_odds, max_overround=self.cfg.max_overround)
+            devig, raw_odds = self._devig_sharp_event(se)
             if not devig.ok:
                 skip_counts[devig.reason] = skip_counts.get(devig.reason, 0) + 1
                 if self._should_log_skip((pm.event_id, devig.reason), skip_logs_written):
@@ -327,14 +460,32 @@ class SportValueBot:
                     skip_logs_written += 1
                 continue
 
-            # Evaluate every leg of the match and pick best clean value edge
+            # Evaluate every leg (including YES and NO on 3-way soccer) and pick at most ONE best leg per match
             best_candidate: dict[str, Any] | None = None
             for leg in pm.legs:
                 if await self.db.has_open_condition(leg.condition_id):
                     continue
+                if leg.is_complement:
+                    no_legs_evaluated += 1
                 sharp_idx = mapping.leg_to_sharp_index[leg.token_id]
-                fair_p = devig.fair_probs[sharp_idx]
-                sharp_odd = float(raw_odds[sharp_idx])
+                base_fair = devig.fair_probs[sharp_idx]
+                if leg.is_complement:
+                    fair_p = max(1e-6, min(1.0 - 1e-6, 1.0 - base_fair))
+                    sharp_odd = round(1.0 / fair_p, 4)
+                else:
+                    fair_p = base_fair
+                    sharp_odd = float(raw_odds[sharp_idx])
+
+                fee_rate = (
+                    leg.fee_schedule_rate
+                    if leg.fee_schedule_rate is not None
+                    else self.cfg.fee_schedule_rate
+                )
+                fee_exp = (
+                    leg.fee_schedule_exponent
+                    if leg.fee_schedule_exponent is not None
+                    else self.cfg.fee_schedule_exponent
+                )
 
                 book = await self.poly_client.fetch_orderbook(leg.token_id)
                 probe_sim = simulate_buy_from_orderbook(
@@ -346,6 +497,8 @@ class SportValueBot:
                     min_book_liquidity_usd=self.cfg.min_book_liquidity_usd,
                     min_entry_price=self.cfg.min_entry_price,
                     max_entry_price=self.cfg.max_entry_price,
+                    fee_schedule_rate=fee_rate,
+                    fee_schedule_exponent=fee_exp,
                 )
                 if not probe_sim.ok:
                     skip_counts[probe_sim.reason] = skip_counts.get(probe_sim.reason, 0) + 1
@@ -371,7 +524,7 @@ class SportValueBot:
                             fair_prob=round(fair_p, 4),
                             market_vwap=round(probe_sim.vwap_price, 4),
                             net_edge=round(net_edge, 4),
-                            note=f"edge={net_edge * 100:+.2f}% < {self.cfg.min_edge * 100:.1f}%",
+                            note=f"edge={net_edge * 100:+.2f}% < {self.cfg.min_edge * 100:.1f}%;fee_v3={fee_rate:.2f}",
                         )
                         skip_logs_written += 1
                     continue
@@ -407,6 +560,8 @@ class SportValueBot:
                         "book": book,
                         "net_edge": net_edge,
                         "probe_sim": probe_sim,
+                        "fee_rate": fee_rate,
+                        "fee_exp": fee_exp,
                     }
 
             if best_candidate is None:
@@ -448,7 +603,11 @@ class SportValueBot:
 
             async with self._trade_lock:
                 st = await self.db.get_state()
-                if not st.is_active or await self.db.has_open_condition(leg.condition_id):
+                if (
+                    not st.is_active
+                    or await self.db.has_open_condition(leg.condition_id)
+                    or (pm.event_slug and await self.db.has_open_event(pm.event_slug))
+                ):
                     continue
                 open_cost = await self.db.get_open_cost_usd()
                 equity = st.cash_usd + open_cost
@@ -476,6 +635,8 @@ class SportValueBot:
                     min_book_liquidity_usd=self.cfg.min_book_liquidity_usd,
                     min_entry_price=self.cfg.min_entry_price,
                     max_entry_price=self.cfg.max_entry_price,
+                    fee_schedule_rate=best_candidate["fee_rate"],
+                    fee_schedule_exponent=best_candidate["fee_exp"],
                 )
                 if not final_sim.ok:
                     skip_counts[final_sim.reason] = skip_counts.get(final_sim.reason, 0) + 1
@@ -486,6 +647,7 @@ class SportValueBot:
                     skip_counts["SKIP_EDGE"] = skip_counts.get("SKIP_EDGE", 0) + 1
                     continue
 
+                side_tag = "NO" if leg.is_complement else "YES"
                 await self.db.open_position(
                     condition_id=leg.condition_id,
                     event_slug=leg.event_slug,
@@ -509,13 +671,18 @@ class SportValueBot:
                     shares=final_sim.shares,
                     cost_usd=sizing.stake_usd,
                     fee_usd=final_sim.fee_usd,
-                    note=f"book={se.bookmaker};odds={best_candidate['sharp_odd']:.3f};fair={best_candidate['fair_p']*100:.1f}%;edge={final_edge*100:+.1f}%",
+                    note=(
+                        f"book={se.bookmaker};side={side_tag};odds={best_candidate['sharp_odd']:.3f};"
+                        f"fair={best_candidate['fair_p']*100:.1f}%;edge={final_edge*100:+.1f}%;"
+                        f"fee_v3={best_candidate['fee_rate']:.2f}"
+                    ),
                 )
                 trades_opened += 1
                 logger.info(
-                    "BUY [%s] %s (%s) $%.2f @ %.4f (fair=%.1f%%, edge=%+.1f%%, %s=%.2f)",
-                    se.sport.upper(), pm.title, leg.outcome_label, sizing.stake_usd,
-                    final_sim.effective_price, best_candidate["fair_p"] * 100.0,
+                    "BUY [%s] %s (%s) [%s] $%.2f @ %.4f (vwap=%.4f, fee=$%.2f v3=%.2f, fair=%.1f%%, edge=%+.1f%%, %s=%.2f)",
+                    se.sport.upper(), pm.title, leg.outcome_label, side_tag, sizing.stake_usd,
+                    final_sim.effective_price, final_sim.vwap_price, final_sim.fee_usd,
+                    best_candidate["fee_rate"], best_candidate["fair_p"] * 100.0,
                     final_edge * 100.0, se.bookmaker, best_candidate["sharp_odd"],
                 )
                 if self.cfg.telegram.notify_buys:
@@ -540,14 +707,18 @@ class SportValueBot:
             "poly_by_sport": poly_by_sport,
             "sharp_events_count": len(odds_report.events),
             "matched_events_count": matched_count,
+            "no_legs_evaluated": no_legs_evaluated,
+            "clv_updated": clv_updated,
+            "fee_schedule_rate": self.cfg.fee_schedule_rate,
             "trades_opened": trades_opened,
             "skip_counts": skip_counts,
         }
         await self.db.save_scan_summary(summary)
         logger.info(
-            "SCAN COMPLETE: provider=%s sharp=%d poly_parsed=%d matched=%d opened=%d skips=%s",
+            "SCAN COMPLETE: provider=%s sharp=%d poly_parsed=%d matched=%d no_legs=%d clv_upd=%d fee_v3=%.2f opened=%d skips=%s",
             odds_report.provider_used, len(odds_report.events), len(parsed_matches),
-            matched_count, trades_opened, skip_counts,
+            matched_count, no_legs_evaluated, clv_updated, self.cfg.fee_schedule_rate,
+            trades_opened, skip_counts,
         )
         return summary
 

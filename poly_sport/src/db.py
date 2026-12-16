@@ -57,6 +57,10 @@ class OpenPosition:
     cost_usd: float
     fee_usd: float
     opened_at: str
+    sharp_fair_entry: float | None = None
+    sharp_fair_close: float | None = None
+    sharp_close_captured_at: str | None = None
+    clv_prob_diff: float | None = None
 
 
 SCHEMA_SQL = """
@@ -112,11 +116,16 @@ CREATE TABLE IF NOT EXISTS positions (
     pnl_usd REAL,
     status TEXT NOT NULL DEFAULT 'OPEN',
     opened_at TEXT NOT NULL,
-    closed_at TEXT
+    closed_at TEXT,
+    sharp_fair_entry REAL,
+    sharp_fair_close REAL,
+    sharp_close_captured_at TEXT,
+    clv_prob_diff REAL
 );
 
 CREATE INDEX IF NOT EXISTS idx_positions_bot_status ON positions(bot_id, status);
 CREATE INDEX IF NOT EXISTS idx_positions_cond_status ON positions(condition_id, status);
+CREATE INDEX IF NOT EXISTS idx_positions_event_status ON positions(bot_id, event_slug, status);
 
 CREATE TABLE IF NOT EXISTS trades_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -160,6 +169,7 @@ class SportDB:
         self._conn = await aiosqlite.connect(str(self.db_path), timeout=5.0)
         self._conn.row_factory = aiosqlite.Row
         await self._conn.executescript(SCHEMA_SQL)
+        await self._run_safe_migrations()
         await self._conn.commit()
 
         now = utc_now_iso()
@@ -174,6 +184,26 @@ class SportDB:
             )
             await self._conn.commit()
         await self.verify_accounting()
+
+    async def _run_safe_migrations(self) -> None:
+        """Idempotent additive schema migrations (preserves all existing rows)."""
+        assert self._conn is not None
+        rows = await (await self._conn.execute("PRAGMA table_info(positions)")).fetchall()
+        existing = {str(r["name"]) for r in rows}
+        additions = (
+            ("sharp_fair_entry", "REAL"),
+            ("sharp_fair_close", "REAL"),
+            ("sharp_close_captured_at", "TEXT"),
+            ("clv_prob_diff", "REAL"),
+        )
+        for col, col_type in additions:
+            if col not in existing:
+                await self._conn.execute(f"ALTER TABLE positions ADD COLUMN {col} {col_type}")
+                logger.info("DB migration applied: ALTER TABLE positions ADD COLUMN %s %s", col, col_type)
+        # Backfill sharp_fair_entry on historical rows where missing
+        await self._conn.execute(
+            "UPDATE positions SET sharp_fair_entry = fair_prob WHERE sharp_fair_entry IS NULL"
+        )
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -282,6 +312,12 @@ class SportDB:
                 cost_usd=float(r["cost_usd"]),
                 fee_usd=float(r["fee_usd"]),
                 opened_at=str(r["opened_at"]),
+                sharp_fair_entry=float(r["sharp_fair_entry"]) if r["sharp_fair_entry"] is not None else None,
+                sharp_fair_close=float(r["sharp_fair_close"]) if r["sharp_fair_close"] is not None else None,
+                sharp_close_captured_at=str(r["sharp_close_captured_at"])
+                if r["sharp_close_captured_at"] is not None
+                else None,
+                clv_prob_diff=float(r["clv_prob_diff"]) if r["clv_prob_diff"] is not None else None,
             )
             for r in rows
         ]
@@ -294,6 +330,51 @@ class SportDB:
             )
         ).fetchone()
         return row is not None
+
+    async def has_open_event(self, event_slug: str) -> bool:
+        """Prevent duplicate or opposite legs on the same sports match across scan cycles."""
+        if not event_slug:
+            return False
+        row = await (
+            await self.conn.execute(
+                "SELECT 1 FROM positions WHERE bot_id = ? AND event_slug = ? AND status = 'OPEN' LIMIT 1",
+                (self.bot_id, event_slug),
+            )
+        ).fetchone()
+        return row is not None
+
+    async def update_position_clv(
+        self,
+        position_id: int,
+        sharp_fair_close: float,
+        captured_at: str | None = None,
+    ) -> float | None:
+        """Persist closing sharp fair probability and compute CLV = sharp_fair_close - sharp_fair_entry."""
+        row = await (
+            await self.conn.execute(
+                "SELECT sharp_fair_entry, fair_prob FROM positions WHERE id = ? AND bot_id = ?",
+                (position_id, self.bot_id),
+            )
+        ).fetchone()
+        if row is None:
+            return None
+        entry_fair = float(row["sharp_fair_entry"] if row["sharp_fair_entry"] is not None else row["fair_prob"])
+        close_val = round(float(sharp_fair_close), 4)
+        clv_diff = round(close_val - entry_fair, 4)
+        ts = captured_at or utc_now_iso()
+        await self.conn.execute(
+            """
+            UPDATE positions
+               SET sharp_fair_entry = COALESCE(sharp_fair_entry, fair_prob),
+                   sharp_fair_close = ?,
+                   sharp_close_captured_at = ?,
+                   clv_prob_diff = ?
+             WHERE id = ? AND bot_id = ?
+            """,
+            (close_val, ts, clv_diff, position_id, self.bot_id),
+        )
+        await self.conn.commit()
+        return clv_diff
 
     async def get_open_cost_usd(self) -> float:
         row = await (
@@ -359,14 +440,14 @@ class SportDB:
             INSERT INTO positions (
                 bot_id, condition_id, event_slug, question, sport, league, match_title,
                 home_team, away_team, start_time_utc, outcome, token_id, odds_provider,
-                sharp_book, sharp_decimal_odds, overround, fair_prob, entry_vwap,
+                sharp_book, sharp_decimal_odds, overround, fair_prob, sharp_fair_entry, entry_vwap,
                 effective_price, edge_at_entry, shares, cost_usd, fee_usd, status, opened_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?)
             """,
             (
                 self.bot_id, condition_id, event_slug, question, sport, league, match_title,
                 home_team, away_team, start_time_utc, outcome, token_id, odds_provider,
-                sharp_book, sharp_decimal_odds, overround, fair_prob, entry_vwap,
+                sharp_book, sharp_decimal_odds, overround, fair_prob, fair_prob, entry_vwap,
                 effective_price, edge_at_entry, shares, cost_usd, fee_usd, now,
             ),
         )

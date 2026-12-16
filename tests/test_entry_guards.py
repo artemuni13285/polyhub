@@ -784,8 +784,8 @@ class TestEndToEndCopyEntryGuards(unittest.IsolatedAsyncioTestCase):
     def test_live_copy_config_contains_batch2_thresholds(self) -> None:
         cfg_path = REPO_ROOT / "live" / "config.copy.live.json"
         cfg = load_config(str(cfg_path))
-        self.assertAlmostEqual(cfg.min_whale_price, 0.20)
-        self.assertAlmostEqual(cfg.max_whale_price, 0.82)
+        self.assertAlmostEqual(cfg.min_whale_price, 0.40)
+        self.assertAlmostEqual(cfg.max_whale_price, 0.65)
         self.assertAlmostEqual(cfg.max_negative_slippage_pct, 0.25)
         self.assertAlmostEqual(cfg.max_relative_spread_pct, 0.08)
         self.assertAlmostEqual(cfg.mm_window_sec, 60.0)

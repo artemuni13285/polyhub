@@ -69,6 +69,9 @@ class BotConfig:
     match_time_tolerance_hours: float = 6.0
 
     taker_fee_rate: float = 0.0125
+    fee_schedule_rate: float = 0.05
+    fee_schedule_exponent: float = 1.0
+    clv_capture_window_minutes: float = 15.0
     max_spread: float = 0.04
     max_ask_slippage_abs: float = 0.025
     min_book_liquidity_usd: float = 150.0
@@ -172,6 +175,9 @@ def load_config(config_path: str | Path = "config.json") -> BotConfig:
         max_hours_to_start=float(raw.get("max_hours_to_start", 72.0)),
         match_time_tolerance_hours=float(raw.get("match_time_tolerance_hours", 6.0)),
         taker_fee_rate=float(raw.get("taker_fee_rate", 0.0125)),
+        fee_schedule_rate=float(raw.get("fee_schedule_rate", 0.05)),
+        fee_schedule_exponent=float(raw.get("fee_schedule_exponent", 1.0)),
+        clv_capture_window_minutes=float(raw.get("clv_capture_window_minutes", 15.0)),
         max_spread=float(raw.get("max_spread", 0.04)),
         max_ask_slippage_abs=float(raw.get("max_ask_slippage_abs", 0.025)),
         min_book_liquidity_usd=float(raw.get("min_book_liquidity_usd", 150.0)),

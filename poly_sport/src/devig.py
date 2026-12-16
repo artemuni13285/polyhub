@@ -115,3 +115,60 @@ def devig_power(
         power_k=k,
         reason="ok",
     )
+
+
+def devig_matchbook_mid(
+    back_odds: Sequence[float],
+    lay_odds: Sequence[float | None],
+    max_overround: float = 1.07,
+) -> DevigResult:
+    """Devig Matchbook exchange markets using mid(back, lay) in probability space + multiplicative normalization.
+
+    For each outcome i with valid back b_i and lay l_i (>= b_i):
+      p_mid_i = 0.5 * (1 / b_i + 1 / l_i)
+    (falls back to 1 / b_i only if l_i is None).
+    Then fair_i = p_mid_i / sum(p_mid), guaranteeing exact sum(fair_probs) == 1.0 without single-side back bias.
+    """
+    if len(back_odds) < 2 or len(back_odds) != len(lay_odds):
+        return DevigResult(ok=False, reason="INVALID_OUTCOME_COUNT")
+
+    mid_probs: list[float] = []
+    for b_raw, l_raw in zip(back_odds, lay_odds):
+        b = float(b_raw)
+        if not math.isfinite(b) or b <= 1.0001:
+            return DevigResult(ok=False, reason="INVALID_ODDS")
+        p_back = 1.0 / b
+        if l_raw is not None:
+            l = float(l_raw)
+            if not math.isfinite(l) or l <= 1.0001 or l < b - 1e-6:
+                return DevigResult(ok=False, reason="INVALID_ODDS")
+            p_lay = 1.0 / l
+            mid_probs.append(0.5 * (p_back + p_lay))
+        else:
+            mid_probs.append(p_back)
+
+    total = sum(mid_probs)
+    if total < 0.95:
+        return DevigResult(
+            ok=False,
+            raw_implied=tuple(mid_probs),
+            overround=total,
+            reason="INVALID_UNDERROUND",
+        )
+    if total > max_overround + 1e-9:
+        return DevigResult(
+            ok=False,
+            raw_implied=tuple(mid_probs),
+            overround=total,
+            reason="SKIP_HIGH_VIG",
+        )
+
+    fair = tuple(p / total for p in mid_probs)
+    return DevigResult(
+        ok=True,
+        fair_probs=fair,
+        raw_implied=tuple(mid_probs),
+        overround=total,
+        power_k=1.0,
+        reason="ok",
+    )

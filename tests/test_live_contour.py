@@ -524,7 +524,8 @@ class TestWeatherCityTotalExposureCap(unittest.TestCase):
         self.assertAlmostEqual(copy_raw["max_total_open_pct"], 0.60)
         self.assertAlmostEqual(copy_raw["min_cash_reserve_pct"], 0.40)
         self.assertEqual(copy_raw["max_days_to_resolution"], 2)
-        self.assertEqual(copy_raw["max_whale_price"], 0.82)
+        self.assertEqual(copy_raw["min_whale_price"], 0.40)
+        self.assertEqual(copy_raw["max_whale_price"], 0.65)
         self.assertEqual(copy_raw["daily_loss_limit_pct"], 15.0)
         self.assertEqual(copy_raw["max_drawdown_pct"], 20.0)
         active_labels = {
@@ -532,7 +533,7 @@ class TestWeatherCityTotalExposureCap(unittest.TestCase):
             for w in copy_raw["tracked_wallets"]
             if w.get("is_active")
         }
-        self.assertEqual(active_labels, {"Richidd", "LuckyLoo", "Limousin", "cornboy", "CORGII"})
+        self.assertEqual(active_labels, {"Richidd", "Limousin", "CORGII"})
         gets = next(w for w in copy_raw["tracked_wallets"] if "GetsOnBase" in w["label"])
         self.assertFalse(gets["is_active"])
 
@@ -1212,10 +1213,10 @@ class TestSetupLiveWalletCli(unittest.TestCase):
         self.assertAlmostEqual(float(live_cfg["poll_interval_sec"]), 5.0)
         self.assertAlmostEqual(float(live_cfg["wallet_poll_delay_sec"]), 0.4)
         self.assertAlmostEqual(float(live_cfg["reaction_delay_sec"]), 0.0)
-        self.assertAlmostEqual(float(live_cfg["min_whale_price"]), 0.20)
-        self.assertAlmostEqual(float(live_cfg["max_whale_price"]), 0.82)
+        self.assertAlmostEqual(float(live_cfg["min_whale_price"]), 0.40)
+        self.assertAlmostEqual(float(live_cfg["max_whale_price"]), 0.65)
         active_wallets = [w for w in live_cfg["tracked_wallets"] if w.get("is_active")]
-        self.assertEqual(len(active_wallets), 5)
+        self.assertEqual(len(active_wallets), 3)
 
         # Verify low lottery prices ($0.05 / $0.19) are rejected while $0.20..$0.82 pass
         with tempfile.TemporaryDirectory() as td_px:

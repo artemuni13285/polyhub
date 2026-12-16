@@ -28,7 +28,7 @@ from src.market_parser import (
     check_already_touched,
     parse_crypto_market,
 )
-from src.orderbook import get_mid_price, simulate_sell_vwap
+from src.orderbook import calc_crypto_net_bid_price, get_mid_price, simulate_sell_vwap
 from src.polymarket_api import (
     PolymarketAPIError,
     PolymarketCryptoClient,
@@ -36,7 +36,7 @@ from src.polymarket_api import (
     extract_candidate_markets_from_events,
     resolve_position_from_sources,
 )
-from src.pricing_engine import PricingResult, price_parsed_market
+from src.pricing_engine import PricingResult, calc_effective_sigma, price_parsed_market
 from src.sizing import (
     SideEvaluation,
     classify_position_direction,
@@ -74,6 +74,7 @@ class PolyCryptoBot:
         self.market_data = DeribitBinanceClient(
             timeout=cfg.http_timeout_seconds,
             cache_ttl_seconds=float(cfg.deribit_cache_ttl_seconds),
+            rv_cache_ttl_seconds=float(cfg.rv_cache_ttl_seconds),
         )
         self.tg = TelegramCryptoNotifier(cfg.telegram)
 
@@ -274,9 +275,27 @@ class PolyCryptoBot:
 
         for sym, ad in sorted(asset_data_map.items()):
             iv7 = f"{ad.atm_iv_7d*100:.1f}%" if ad.atm_iv_7d is not None else "n/a"
+            rv7 = (
+                f"{ad.rv_7d*100:.1f}%({ad.rv_source})"
+                if ad.rv_7d is not None
+                else f"n/a({ad.rv_source or 'fallback_iv_atm'})"
+            )
+            sig7_val = (
+                calc_effective_sigma(
+                    ad.atm_iv_7d,
+                    rv_7d=ad.rv_7d,
+                    rv_cap_multiplier=self.cfg.rv_cap_multiplier,
+                    min_iv=self.cfg.min_iv,
+                    max_iv=self.cfg.max_iv,
+                )
+                if ad.atm_iv_7d is not None
+                else None
+            )
+            sig7 = f"{sig7_val*100:.1f}%" if sig7_val is not None else "n/a"
             div_s = f"{ad.divergence_pct*100:.3f}%" if ad.divergence_pct is not None else "n/a"
             logger.info(
-                "MarketData %s | Deribit=$%.2f Binance=%s (div=%s, feed_ok=%s) | options=%d expiries=%d ATM_IV_7d=%s",
+                "MarketData %s | Deribit=$%.2f Binance=%s (div=%s, feed_ok=%s) | options=%d expiries=%d "
+                "ATM_IV_7d=%s RV_7d=%s sigma_7d=%s",
                 sym,
                 ad.deribit_spot,
                 f"${ad.binance_spot:.2f}" if ad.binance_spot is not None else "N/A",
@@ -285,6 +304,8 @@ class PolyCryptoBot:
                 ad.options_count,
                 ad.expiries_count,
                 iv7,
+                rv7,
+                sig7,
             )
 
         # 2. Fetch active Polymarket crypto events and flatten to binary Yes/No markets
@@ -300,6 +321,7 @@ class PolyCryptoBot:
             open_cids: set[str] = set()
             open_asset_expiry_counts: Counter[tuple[str, str]] = Counter()
             direction_exp: dict[str, float] = {"BULLISH": 0.0, "BEARISH": 0.0}
+            open_positions_count = 0
         else:
             snap = await self.compute_portfolio_snapshot(fetch_mtm_mid=True)
             effective_equity = float(snap["effective_equity_usd"])
@@ -307,6 +329,7 @@ class PolyCryptoBot:
             total_exp, asset_exp = await self.db.get_exposure_summary(self.cfg.bot_id)
             open_positions = snap["open_positions"]
             open_cids, open_asset_expiry_counts, direction_exp = self._build_open_risk_maps(open_positions)
+            open_positions_count = len(open_positions)
 
         # 3. Parse markets, apply feed-divergence / already-touched / Deribit IV pricing
         clob_candidates: list[PricedCandidate] = []
@@ -406,6 +429,12 @@ class PolyCryptoBot:
                     spot_price=ad.deribit_spot,
                     buffer_pct=self.cfg.already_touched_buffer_pct,
                 )
+                if not touched and ad.binance_spot is not None and ad.binance_spot > 0.0:
+                    touched, touch_reason = check_already_touched(
+                        parsed,
+                        spot_price=ad.binance_spot,
+                        buffer_pct=self.cfg.already_touched_buffer_pct,
+                    )
                 if touched:
                     skip_counts["SKIP_ALREADY_TOUCHED"] += 1
                     pending_skips.append(
@@ -418,7 +447,7 @@ class PolyCryptoBot:
                             "market_type": parsed.market_type.value,
                             "strike_label": parsed.strike_label,
                             "end_date": parsed.end_date_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                            "spot_price": ad.deribit_spot,
+                            "spot_price": ad.binance_spot or ad.deribit_spot,
                             "note": touch_reason,
                         }
                     )
@@ -432,6 +461,11 @@ class PolyCryptoBot:
                 max_iv=self.cfg.max_iv,
                 max_front_expiry_fallback_days=self.cfg.max_front_expiry_fallback_days,
                 one_touch_atm_iv_weight=self.cfg.one_touch_atm_iv_weight,
+                rv_7d=ad.rv_7d,
+                rv_cap_multiplier=self.cfg.rv_cap_multiplier,
+                binance_spot=ad.binance_spot,
+                deribit_spot=ad.deribit_spot,
+                max_feed_divergence_pct=self.cfg.max_feed_divergence_pct,
             )
             if not pricing.ok or pricing.prob_yes is None or pricing.prob_no is None or pricing.iv_used is None:
                 act = pricing.skip_action or "SKIP_IV_UNAVAILABLE"
@@ -512,6 +546,7 @@ class PolyCryptoBot:
                 cfg=self.cfg,
                 market_type=mtype_str,
                 current_direction_exposure_usd=direction_exp.get(yes_dir, 0.0),
+                current_open_positions_count=open_positions_count,
             )
             no_eval = evaluate_side_entry(
                 side="NO",
@@ -525,6 +560,7 @@ class PolyCryptoBot:
                 cfg=self.cfg,
                 market_type=mtype_str,
                 current_direction_exposure_usd=direction_exp.get(no_dir, 0.0),
+                current_open_positions_count=open_positions_count,
             )
             best = pick_best_side(yes_eval, no_eval)
             cand.best_eval = best
@@ -589,6 +625,7 @@ class PolyCryptoBot:
                     _, open_asset_expiry_counts, direction_exp = self._build_open_risk_maps(
                         snap_now["open_positions"]
                     )
+                    open_positions_count = len(snap_now["open_positions"])
 
                     mtm_stop_limit_pct = float(self.cfg.mtm_drawdown_stop_pct) * 100.0
                     mtm_blocked = mtm_stop_limit_pct > 0.0 and mtm_drawdown_pct >= mtm_stop_limit_pct - 1e-9
@@ -659,6 +696,7 @@ class PolyCryptoBot:
                             cfg=self.cfg,
                             market_type=mtype_str,
                             current_direction_exposure_usd=direction_exp.get(cand_dir, 0.0),
+                            current_open_positions_count=open_positions_count,
                         )
                         if (
                             not final_eval.eligible
@@ -690,23 +728,33 @@ class PolyCryptoBot:
                             continue
 
                         stake_pct = (final_eval.size_usd / effective_equity * 100.0) if effective_equity > 0 else 0.0
+                        iv_atm_s = (
+                            f"{cand.pricing.atm_iv_used*100:.1f}%"
+                            if cand.pricing.atm_iv_used is not None
+                            else "n/a"
+                        )
+                        rv_7d_s = (
+                            f"{cand.pricing.rv_7d_used*100:.1f}%"
+                            if cand.pricing.rv_7d_used is not None
+                            else "n/a"
+                        )
                         note_parts = [
                             f"eff_eq=${effective_equity:.2f}",
                             f"size_pct={stake_pct:.2f}%",
                             f"dir={final_eval.direction}",
                             f"spot={cand.asset_data.deribit_spot:.2f}",
                             f"fwd={cand.pricing.forward_used:.2f}",
-                            f"iv={cand.pricing.iv_used*100:.1f}%",
+                            f"basis={cand.pricing.basis_ratio:.5f}",
+                            f"iv_atm={iv_atm_s}",
+                            f"rv_7d={rv_7d_s}",
+                            f"sigma={cand.pricing.iv_used*100:.1f}%",
+                            f"fee=clob_v2({self.cfg.fee_schedule_rate:.2f})",
                             f"spr={final_eval.spread:.3f}" if final_eval.spread is not None else "spr=-",
                             f"depth=${final_eval.depth_usd:.0f}",
                             f"t={cand.parsed.hours_to_expiry:.1f}h",
                         ]
-                        if cand.pricing.d_sigma_dk is not None:
-                            note_parts.append(f"skew={cand.pricing.d_sigma_dk:.2e}")
-                        if cand.pricing.atm_iv_used is not None and cand.pricing.barrier_iv_raw is not None:
-                            note_parts.append(
-                                f"iv_blend={cand.pricing.atm_iv_used*100:.1f}%/{cand.pricing.barrier_iv_raw*100:.1f}%"
-                            )
+                        if cand.pricing.barrier_iv_raw is not None:
+                            note_parts.append(f"iv_wing={cand.pricing.barrier_iv_raw*100:.1f}%")
 
                         pos_id, cash_after = await self.db.open_position_and_log_buy(
                             bot_id=self.cfg.bot_id,
@@ -738,6 +786,7 @@ class PolyCryptoBot:
                         total_exp += final_eval.size_usd
                         asset_exp[cand.parsed.asset] = cur_asset_exp + final_eval.size_usd
                         open_asset_expiry_counts[ae_key] += 1
+                        open_positions_count += 1
                         if final_eval.direction in direction_exp:
                             direction_exp[final_eval.direction] += final_eval.size_usd
 
@@ -751,6 +800,13 @@ class PolyCryptoBot:
                             "model_prob": round(final_eval.p_side, 4),
                             "vwap": round(final_eval.vwap, 4),
                             "net_edge": round(final_eval.net_edge, 4),
+                            "iv_atm": round(cand.pricing.atm_iv_used, 4)
+                            if cand.pricing.atm_iv_used is not None
+                            else None,
+                            "rv_7d": round(cand.pricing.rv_7d_used, 4)
+                            if cand.pricing.rv_7d_used is not None
+                            else None,
+                            "sigma": round(cand.pricing.iv_used, 4),
                             "iv": round(cand.pricing.iv_used, 4),
                             "effective_equity_usd": round(effective_equity, 2),
                             "size_usd": round(final_eval.size_usd, 2),
@@ -760,8 +816,9 @@ class PolyCryptoBot:
                         opened_trades.append(trade_info)
 
                         logger.info(
-                            "BUY #%d | %s %s %s [%s/%s] | spot=$%.2f iv=%.1f%% | model=%.1f%% vs vwap=%.3f (eff=%.3f) edge=+%.2f%% | "
-                            "eff_eq=$%.2f size=$%.2f (%.2f%%) shares=%.2f cash=$%.2f",
+                            "BUY #%d | %s %s %s [%s/%s] | spot=$%.2f iv_atm=%s rv_7d=%s sigma=%.1f%% | "
+                            "model=%.1f%% vs vwap=%.3f (eff=%.3f) edge=+%.2f%% | "
+                            "eff_eq=$%.2f size=$%.2f (%.2f%%) fee=$%.2f shares=%.2f cash=$%.2f",
                             pos_id,
                             cand.parsed.asset,
                             cand.parsed.market_type.value,
@@ -769,6 +826,8 @@ class PolyCryptoBot:
                             final_eval.side,
                             final_eval.direction,
                             cand.asset_data.deribit_spot,
+                            iv_atm_s,
+                            rv_7d_s,
                             cand.pricing.iv_used * 100.0,
                             final_eval.p_side * 100.0,
                             final_eval.vwap,
@@ -777,6 +836,7 @@ class PolyCryptoBot:
                             effective_equity,
                             final_eval.size_usd,
                             stake_pct,
+                            final_eval.fee_usd,
                             final_eval.shares,
                             cash_after,
                         )
@@ -841,6 +901,20 @@ class PolyCryptoBot:
                 "options_count": ad.options_count,
                 "expiries_count": ad.expiries_count,
                 "atm_iv_7d": round(ad.atm_iv_7d, 4) if ad.atm_iv_7d is not None else None,
+                "rv_7d": round(ad.rv_7d, 4) if ad.rv_7d is not None else None,
+                "rv_source": ad.rv_source,
+                "sigma_7d": round(
+                    calc_effective_sigma(
+                        ad.atm_iv_7d,
+                        rv_7d=ad.rv_7d,
+                        rv_cap_multiplier=self.cfg.rv_cap_multiplier,
+                        min_iv=self.cfg.min_iv,
+                        max_iv=self.cfg.max_iv,
+                    ),
+                    4,
+                )
+                if ad.atm_iv_7d is not None
+                else None,
             }
             for sym, ad in sorted(asset_data_map.items())
         }
@@ -892,31 +966,98 @@ class PolyCryptoBot:
         self,
         pos: dict[str, Any],
         now_utc: datetime,
+        *,
+        asset_data: AssetMarketData | None = None,
     ) -> bool:
-        """Close eligible open position early into live CLOB bid if Take-Profit threshold is met.
+        """Close eligible open position early into live CLOB bid using model-based Take-Profit.
 
-        Rules:
-          - EXPIRY_ABOVE / EXPIRY_BELOW: always eligible prior to resolution.
-          - ONE_TOUCH_UP / ONE_TOUCH_DOWN: eligible strictly when hours_to_expiry > take_profit_one_touch_min_hours (24h).
-          - Trigger: sell_vwap >= 2.2 * entry_vwap OR sell_vwap >= 0.85, and net_payout_usd > cost_usd.
+        Rules (P1-11):
+          - Recompute live model probability `p_model_now` using current spot, forward basis, T_left, and sigma.
+          - ONE_TOUCH_UP / ONE_TOUCH_DOWN: eligible strictly when hours_left > take_profit_one_touch_min_hours (24h)
+            and not already touched.
+          - Trigger strictly when net exit proceeds per share >= p_model_now + take_profit_edge_buffer (+0.02)
+            AND net_payout_usd > cost_usd (real net profit after CLOB V2 fee).
         """
-        mtype = str(pos.get("market_type") or "").strip().upper()
-        if mtype in ("ONE_TOUCH_UP", "ONE_TOUCH_DOWN"):
-            end_dt = self._parse_end_date_utc(pos.get("end_date"))
-            if end_dt is None:
-                return False
-            hours_left = (end_dt - now_utc).total_seconds() / 3600.0
-            if hours_left <= float(self.cfg.take_profit_one_touch_min_hours):
-                return False
-        elif mtype not in ("EXPIRY_ABOVE", "EXPIRY_BELOW"):
+        mtype_str = str(pos.get("market_type") or "").strip().upper()
+        try:
+            mtype = MarketType(mtype_str)
+        except ValueError:
             return False
 
+        end_dt = self._parse_end_date_utc(pos.get("end_date"))
+        if end_dt is None:
+            return False
+        hours_left = (end_dt - now_utc).total_seconds() / 3600.0
+        if hours_left <= 0.0:
+            return False
+        if mtype in (MarketType.ONE_TOUCH_UP, MarketType.ONE_TOUCH_DOWN):
+            if hours_left <= float(self.cfg.take_profit_one_touch_min_hours):
+                return False
+
         tid = str(pos["token_id"])
+        asset = str(pos.get("asset") or "").strip().upper()
+        side = str(pos.get("side") or "").strip().upper()
         shares = float(pos["shares"])
         entry_vwap = float(pos["entry_vwap"])
         cost_usd = float(pos["cost_usd"])
-        if shares <= 0.0:
+        strike_low = float(pos["strike_low"]) if pos.get("strike_low") is not None else 0.0
+        strike_high = float(pos["strike_high"]) if pos.get("strike_high") is not None else None
+        if shares <= 0.0 or strike_low <= 0.0 or side not in ("YES", "NO") or not asset:
             return False
+        if mtype == MarketType.EXPIRY_RANGE and (strike_high is None or strike_high <= strike_low):
+            return False
+
+        ad = asset_data
+        if ad is None:
+            try:
+                ad = await self.market_data.fetch_asset_market_data(
+                    asset,
+                    max_feed_divergence_pct=self.cfg.max_feed_divergence_pct,
+                    force_refresh=False,
+                    now_utc=now_utc,
+                )
+            except (DeribitMaintenanceError, MarketDataError) as exc:
+                logger.debug("Take-Profit market data unavailable for %s: %s", asset, exc)
+                return False
+        if ad is None or not ad.feed_ok:
+            return False
+
+        parsed = ParsedCryptoMarket(
+            asset=asset,
+            market_type=mtype,
+            strike_low=strike_low,
+            strike_high=strike_high,
+            end_date_utc=end_dt,
+            hours_to_expiry=hours_left,
+            strike_label=str(pos.get("strike_label") or ""),
+        )
+        if mtype in (MarketType.ONE_TOUCH_UP, MarketType.ONE_TOUCH_DOWN):
+            touched_d, _ = check_already_touched(parsed, spot_price=ad.deribit_spot, buffer_pct=0.0)
+            touched_b = (
+                check_already_touched(parsed, spot_price=ad.binance_spot, buffer_pct=0.0)[0]
+                if ad.binance_spot is not None and ad.binance_spot > 0.0
+                else False
+            )
+            if touched_d or touched_b:
+                return False
+
+        pricing = price_parsed_market(
+            parsed,
+            ad.surface,
+            now_utc=now_utc,
+            min_iv=self.cfg.min_iv,
+            max_iv=self.cfg.max_iv,
+            max_front_expiry_fallback_days=self.cfg.max_front_expiry_fallback_days,
+            one_touch_atm_iv_weight=self.cfg.one_touch_atm_iv_weight,
+            rv_7d=ad.rv_7d,
+            rv_cap_multiplier=self.cfg.rv_cap_multiplier,
+            binance_spot=ad.binance_spot,
+            deribit_spot=ad.deribit_spot,
+            max_feed_divergence_pct=self.cfg.max_feed_divergence_pct,
+        )
+        if not pricing.ok or pricing.prob_yes is None or pricing.prob_no is None or pricing.iv_used is None:
+            return False
+        p_model_now = pricing.prob_yes if side == "YES" else pricing.prob_no
 
         try:
             book = await self.poly.get_orderbook(tid)
@@ -924,23 +1065,38 @@ class PolyCryptoBot:
             logger.debug("Take-Profit /book error for %s: %s", tid[:16], exc)
             return False
 
-        sell = simulate_sell_vwap(book, shares=shares, fee_rate=self.cfg.taker_fee_rate)
-        if not sell.ok or sell.vwap is None:
+        sell = simulate_sell_vwap(
+            book,
+            shares=shares,
+            fee_rate=self.cfg.taker_fee_rate,
+            fee_schedule_rate=self.cfg.fee_schedule_rate,
+            fee_schedule_exponent=self.cfg.fee_schedule_exponent,
+        )
+        if not sell.ok or sell.vwap is None or sell.best_bid is None:
             return False
 
-        hit_mult = entry_vwap > 0.0 and sell.vwap >= self.cfg.take_profit_multiplier * entry_vwap - 1e-9
-        hit_min_bid = sell.vwap >= self.cfg.take_profit_min_bid - 1e-9
-        if not (hit_mult or hit_min_bid):
-            return False
+        # Must be strictly profitable after exit fee
         if sell.net_payout_usd <= cost_usd + 1e-6:
             return False
 
-        trigger_tag = (
-            f"bid_mult ({sell.vwap:.3f} >= {self.cfg.take_profit_multiplier:.1f}x {entry_vwap:.3f})"
-            if hit_mult
-            else f"bid_floor ({sell.vwap:.3f} >= {self.cfg.take_profit_min_bid:.2f})"
+        buffer = float(self.cfg.take_profit_edge_buffer)
+        net_exit_price = sell.net_payout_usd / shares
+        net_best_bid = calc_crypto_net_bid_price(
+            sell.best_bid,
+            rate=self.cfg.fee_schedule_rate,
+            exponent=self.cfg.fee_schedule_exponent,
         )
-        note = f"early_take_profit:{trigger_tag};best_bid={sell.best_bid:.3f};fee=${sell.fee_usd:.2f}"
+        threshold = p_model_now + buffer
+        if net_exit_price < threshold - 1e-9 or net_best_bid < threshold - 1e-9:
+            return False
+
+        iv_atm_s = f"{pricing.atm_iv_used*100:.1f}%" if pricing.atm_iv_used is not None else "n/a"
+        rv_7d_s = f"{pricing.rv_7d_used*100:.1f}%" if pricing.rv_7d_used is not None else "n/a"
+        trigger_tag = f"model_tp (net_bid={net_exit_price:.3f} >= p_now={p_model_now:.3f}+{buffer:.2f})"
+        note = (
+            f"early_take_profit:{trigger_tag};best_bid={sell.best_bid:.3f};"
+            f"iv_atm={iv_atm_s};rv_7d={rv_7d_s};sigma={pricing.iv_used*100:.1f}%;fee=${sell.fee_usd:.2f}"
+        )
 
         async with self._trade_lock:
             current_open = await self.db.get_open_positions(self.cfg.bot_id)
@@ -959,10 +1115,10 @@ class PolyCryptoBot:
 
             logger.info(
                 "TAKE_PROFIT #%s | %s %s %s [%s] | entry=%.3f exit_bid_vwap=%.3f (%s) | "
-                "payout=$%.2f pnl=%+.2f$ | cash=$%.2f | accounting_ok=%s",
+                "payout=$%.2f pnl=%+.2f$ fee=$%.2f | cash=$%.2f | accounting_ok=%s",
                 pos["id"],
                 pos["asset"],
-                mtype,
+                mtype_str,
                 pos["strike_label"],
                 pos["side"],
                 entry_vwap,
@@ -970,6 +1126,7 @@ class PolyCryptoBot:
                 trigger_tag,
                 payout_usd,
                 pnl_usd,
+                sell.fee_usd,
                 cash_after,
                 acc["accounting_ok"],
             )
@@ -987,6 +1144,7 @@ class PolyCryptoBot:
     async def run_resolve_check_once(self) -> int:
         resolved_count = 0
         now_utc = datetime.now(timezone.utc)
+        asset_data_cache: dict[str, AssetMarketData | None] = {}
         try:
             open_positions = await self.db.get_open_positions(self.cfg.bot_id)
             if not open_positions:
@@ -1015,7 +1173,23 @@ class PolyCryptoBot:
                     )
 
                 if not is_res or settlement is None:
-                    if await self._maybe_take_profit_position(pos, now_utc):
+                    sym = str(pos.get("asset") or "").strip().upper()
+                    if sym and sym not in asset_data_cache:
+                        try:
+                            asset_data_cache[sym] = await self.market_data.fetch_asset_market_data(
+                                sym,
+                                max_feed_divergence_pct=self.cfg.max_feed_divergence_pct,
+                                force_refresh=False,
+                                now_utc=now_utc,
+                            )
+                        except (DeribitMaintenanceError, MarketDataError) as exc:
+                            logger.debug("Take-Profit market data unavailable for %s: %s", sym, exc)
+                            asset_data_cache[sym] = None
+                    if await self._maybe_take_profit_position(
+                        pos,
+                        now_utc,
+                        asset_data=asset_data_cache.get(sym),
+                    ):
                         resolved_count += 1
                     continue
 
@@ -1186,7 +1360,8 @@ class PolyCryptoBot:
             )
             logger.info(
                 "Запуск sim_poly_crypto (Paper Mode, deposit=$%.0f, scan=%ds, resolve=%ds, horizon=%.0fh..%.1fd, "
-                "min_edge=%.1f%%, sizing=%s, strike_cap=%d, dir_cap=%.0f%%, mtm_stop=%.0f%%)",
+                "min_edge=%.1f%%, sizing=%s, strike_cap=%d, dir_cap=%.0f%%(min_pos=%d), "
+                "rv_cap=%.2fx, max_div=%.2f%%, tp_model=+%.1fpp, fee=clob_v2(%.2f), mtm_stop=%.0f%%)",
                 self.cfg.initial_balance_usd,
                 self.cfg.scan_interval_seconds,
                 self.cfg.resolve_interval_seconds,
@@ -1196,6 +1371,11 @@ class PolyCryptoBot:
                 sizing_desc,
                 self.cfg.max_open_positions_per_asset_expiry,
                 self.cfg.max_directional_exposure_share * 100.0,
+                self.cfg.directional_cap_min_positions,
+                self.cfg.rv_cap_multiplier,
+                self.cfg.max_feed_divergence_pct * 100.0,
+                self.cfg.take_profit_edge_buffer * 100.0,
+                self.cfg.fee_schedule_rate,
                 self.cfg.mtm_drawdown_stop_pct * 100.0,
             )
 

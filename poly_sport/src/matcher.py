@@ -27,6 +27,9 @@ class SharpEvent:
     odds_away: float
     odds_draw: float | None = None  # present for 3-way soccer lines
     is_three_way: bool = False
+    lay_odds_home: float | None = None  # Matchbook exchange lay odds for mid(back, lay) devig
+    lay_odds_away: float | None = None
+    lay_odds_draw: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,11 +37,14 @@ class PolyMarketLeg:
     condition_id: str
     question: str
     event_slug: str
-    outcome_label: str  # e.g. "Celtics", "Yes", "Draw"
+    outcome_label: str  # e.g. "Celtics", "Draw", "Arsenal (No)"
     token_id: str
     role: str  # "home" | "away" | "draw"
     target_team: str  # raw team name for this leg (or "DRAW")
     end_date_utc: datetime | None = None
+    is_complement: bool = False  # True for NO-legs on 3-way binary soccer markets (fair = 1 - p_yes)
+    fee_schedule_rate: float | None = None  # Gamma feeSchedule.rate (None -> use bot config V3 default 0.05)
+    fee_schedule_exponent: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -560,6 +566,29 @@ def _parse_json_list_str(raw: Any) -> list[str]:
     return []
 
 
+def _extract_fee_schedule(market: dict[str, Any]) -> tuple[float | None, float | None]:
+    """Extract Gamma `feeSchedule` (rate, exponent) when explicitly provided on a market."""
+    if market.get("feesEnabled") is False:
+        return 0.0, 1.0
+    fs = market.get("feeSchedule")
+    if isinstance(fs, str) and fs.strip():
+        import json
+
+        try:
+            fs = json.loads(fs)
+        except Exception:
+            fs = None
+    if isinstance(fs, dict) and fs.get("rate") is not None:
+        try:
+            rate = float(fs["rate"])
+            exp = float(fs.get("exponent", 1.0))
+            if rate >= 0.0 and exp >= 0.0:
+                return rate, exp
+        except (TypeError, ValueError):
+            pass
+    return None, None
+
+
 def parse_polymarket_sports_event(
     event: dict[str, Any],
     sport_hint: str = "",
@@ -639,12 +668,25 @@ def parse_polymarket_sports_event(
                 or _parse_iso_utc(event.get("endDate"))
             )
             end_dt = _parse_iso_utc(m.get("endDate")) or start_dt
+            fee_rate, fee_exp = _extract_fee_schedule(m)
             if o0_matches_a and o1_matches_b:
-                leg_a = PolyMarketLeg(cid, q, ev_slug, outcomes[0], token_ids[0], "home", team_a, end_dt)
-                leg_b = PolyMarketLeg(cid, q, ev_slug, outcomes[1], token_ids[1], "away", team_b, end_dt)
+                leg_a = PolyMarketLeg(
+                    cid, q, ev_slug, outcomes[0], token_ids[0], "home", team_a, end_dt,
+                    is_complement=False, fee_schedule_rate=fee_rate, fee_schedule_exponent=fee_exp,
+                )
+                leg_b = PolyMarketLeg(
+                    cid, q, ev_slug, outcomes[1], token_ids[1], "away", team_b, end_dt,
+                    is_complement=False, fee_schedule_rate=fee_rate, fee_schedule_exponent=fee_exp,
+                )
             else:
-                leg_a = PolyMarketLeg(cid, q, ev_slug, outcomes[1], token_ids[1], "home", team_a, end_dt)
-                leg_b = PolyMarketLeg(cid, q, ev_slug, outcomes[0], token_ids[0], "away", team_b, end_dt)
+                leg_a = PolyMarketLeg(
+                    cid, q, ev_slug, outcomes[1], token_ids[1], "home", team_a, end_dt,
+                    is_complement=False, fee_schedule_rate=fee_rate, fee_schedule_exponent=fee_exp,
+                )
+                leg_b = PolyMarketLeg(
+                    cid, q, ev_slug, outcomes[0], token_ids[0], "away", team_b, end_dt,
+                    is_complement=False, fee_schedule_rate=fee_rate, fee_schedule_exponent=fee_exp,
+                )
             return ParsedPolyMatch(
                 ok=True,
                 reason="ok",
@@ -659,10 +701,13 @@ def parse_polymarket_sports_event(
                 legs=(leg_a, leg_b),
             )
 
-    # Case 2: 3-way soccer event (Win A / Draw / Win B binary YES markets)
+    # Case 2: 3-way soccer event (Win A / Draw / Win B binary markets — evaluate BOTH YES and NO legs)
     leg_win_a: PolyMarketLeg | None = None
+    leg_win_a_no: PolyMarketLeg | None = None
     leg_win_b: PolyMarketLeg | None = None
+    leg_win_b_no: PolyMarketLeg | None = None
     leg_draw: PolyMarketLeg | None = None
+    leg_draw_no: PolyMarketLeg | None = None
     start_dt: datetime | None = _parse_iso_utc(event.get("gameStartTime"))
 
     for m in markets:
@@ -680,27 +725,60 @@ def parse_polymarket_sports_event(
         if set(outs_lower) != {"yes", "no"}:
             continue
         yes_idx = outs_lower.index("yes")
+        no_idx = outs_lower.index("no")
         yes_tok = token_ids[yes_idx]
+        no_tok = token_ids[no_idx]
+        if not yes_tok or not no_tok or yes_tok == no_tok:
+            continue
         m_start = _parse_iso_utc(m.get("gameStartTime")) or _parse_iso_utc(m.get("endDate"))
         if start_dt is None and m_start is not None:
             start_dt = m_start
         end_dt = _parse_iso_utc(m.get("endDate")) or start_dt
+        fee_rate, fee_exp = _extract_fee_schedule(m)
 
         ql = q.lower()
         if re.search(r"\b(end in a draw|draw|tie)\b", ql):
             if leg_draw is None:
-                leg_draw = PolyMarketLeg(cid, q, ev_slug, "Draw", yes_tok, "draw", "DRAW", end_dt)
+                leg_draw = PolyMarketLeg(
+                    cid, q, ev_slug, "Draw", yes_tok, "draw", "DRAW", end_dt,
+                    is_complement=False, fee_schedule_rate=fee_rate, fee_schedule_exponent=fee_exp,
+                )
+                leg_draw_no = PolyMarketLeg(
+                    cid, q, ev_slug, "Draw (No)", no_tok, "draw", "DRAW", end_dt,
+                    is_complement=True, fee_schedule_rate=fee_rate, fee_schedule_exponent=fee_exp,
+                )
             continue
 
         m_win = re.search(r"will\s+(.+?)\s+win\b", q, re.IGNORECASE)
         if m_win:
             cand = m_win.group(1).strip()
             if entities_match(cand, team_a, sport=sport) and leg_win_a is None:
-                leg_win_a = PolyMarketLeg(cid, q, ev_slug, team_a, yes_tok, "home", team_a, end_dt)
+                leg_win_a = PolyMarketLeg(
+                    cid, q, ev_slug, team_a, yes_tok, "home", team_a, end_dt,
+                    is_complement=False, fee_schedule_rate=fee_rate, fee_schedule_exponent=fee_exp,
+                )
+                leg_win_a_no = PolyMarketLeg(
+                    cid, q, ev_slug, f"{team_a} (No)", no_tok, "home", team_a, end_dt,
+                    is_complement=True, fee_schedule_rate=fee_rate, fee_schedule_exponent=fee_exp,
+                )
             elif entities_match(cand, team_b, sport=sport) and leg_win_b is None:
-                leg_win_b = PolyMarketLeg(cid, q, ev_slug, team_b, yes_tok, "away", team_b, end_dt)
+                leg_win_b = PolyMarketLeg(
+                    cid, q, ev_slug, team_b, yes_tok, "away", team_b, end_dt,
+                    is_complement=False, fee_schedule_rate=fee_rate, fee_schedule_exponent=fee_exp,
+                )
+                leg_win_b_no = PolyMarketLeg(
+                    cid, q, ev_slug, f"{team_b} (No)", no_tok, "away", team_b, end_dt,
+                    is_complement=True, fee_schedule_rate=fee_rate, fee_schedule_exponent=fee_exp,
+                )
 
-    if leg_win_a is not None and leg_win_b is not None and leg_draw is not None:
+    if (
+        leg_win_a is not None
+        and leg_win_b is not None
+        and leg_draw is not None
+        and leg_win_a_no is not None
+        and leg_win_b_no is not None
+        and leg_draw_no is not None
+    ):
         return ParsedPolyMatch(
             ok=True,
             reason="ok",
@@ -712,7 +790,7 @@ def parse_polymarket_sports_event(
             team_b=team_b,
             start_time_utc=start_dt,
             is_three_way=True,
-            legs=(leg_win_a, leg_draw, leg_win_b),
+            legs=(leg_win_a, leg_draw, leg_win_b, leg_win_a_no, leg_draw_no, leg_win_b_no),
         )
 
     return ParsedPolyMatch(

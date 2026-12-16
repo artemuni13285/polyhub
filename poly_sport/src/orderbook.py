@@ -21,6 +21,16 @@ class BookSimulation:
     levels_used: int = 0
 
 
+def calc_sport_fee_per_share(
+    price: float,
+    rate: float = 0.05,
+    exponent: float = 1.0,
+) -> float:
+    """Polymarket CLOB sports_fees_v3 taker fee per share: `rate * (p * (1 - p)) ** exponent`."""
+    p = max(0.0, min(1.0, float(price)))
+    return max(0.0, float(rate)) * (p * (1.0 - p)) ** max(0.0, float(exponent))
+
+
 def simulate_buy_from_orderbook(
     book: dict[str, Any] | None,
     notional_usd: float,
@@ -30,6 +40,9 @@ def simulate_buy_from_orderbook(
     min_book_liquidity_usd: float = 150.0,
     min_entry_price: float = 0.15,
     max_entry_price: float = 0.85,
+    *,
+    fee_schedule_rate: float | None = 0.05,
+    fee_schedule_exponent: float = 1.0,
 ) -> BookSimulation:
     if not book or not isinstance(book, dict):
         return BookSimulation(ok=False, reason="SKIP_LIQUIDITY")
@@ -89,23 +102,43 @@ def simulate_buy_from_orderbook(
             book_liquidity_usd=usable_liq_usd,
         )
 
-    # Net cash allocated to shares after taker fee (fee is inside notional_usd)
-    net_spend = notional_usd / (1.0 + taker_fee_rate)
-    fee_usd = notional_usd - net_spend
-
-    remaining_usd = net_spend
+    # Walk asks using real Polymarket CLOB sports_fees_v3 curve (rate * (p*(1-p))^exp per share)
+    # when fee_schedule_rate is provided; falls back to legacy flat taker_fee_rate only if None.
     total_shares = 0.0
     levels_used = 0
-    for p, sz in asks:
-        if remaining_usd <= 1e-9:
-            break
-        lvl_usd = p * sz
-        take_usd = min(remaining_usd, lvl_usd)
-        total_shares += take_usd / p
-        remaining_usd -= take_usd
-        levels_used += 1
+    if fee_schedule_rate is not None:
+        remaining_cash = float(notional_usd)
+        net_spend = 0.0
+        fee_usd = 0.0
+        for p, sz in asks:
+            if remaining_cash <= 1e-9:
+                break
+            fee_ps = calc_sport_fee_per_share(p, rate=fee_schedule_rate, exponent=fee_schedule_exponent)
+            cost_ps = p + fee_ps
+            lvl_cash = sz * cost_ps
+            take_cash = min(remaining_cash, lvl_cash)
+            take_shares = take_cash / cost_ps
+            total_shares += take_shares
+            net_spend += take_shares * p
+            fee_usd += take_shares * fee_ps
+            remaining_cash -= take_cash
+            levels_used += 1
+        unfilled = remaining_cash
+    else:
+        net_spend = notional_usd / (1.0 + taker_fee_rate)
+        fee_usd = notional_usd - net_spend
+        remaining_usd = net_spend
+        for p, sz in asks:
+            if remaining_usd <= 1e-9:
+                break
+            lvl_usd = p * sz
+            take_usd = min(remaining_usd, lvl_usd)
+            total_shares += take_usd / p
+            remaining_usd -= take_usd
+            levels_used += 1
+        unfilled = remaining_usd
 
-    if remaining_usd > 1e-4 or total_shares <= 0.0:
+    if unfilled > 1e-4 or total_shares <= 0.0:
         return BookSimulation(
             ok=False,
             reason="SKIP_LIQUIDITY",

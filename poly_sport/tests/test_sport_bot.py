@@ -165,7 +165,13 @@ def test_parse_polymarket_2way_3way_and_reject_ambiguous() -> None:
     parsed_epl = parse_polymarket_sports_event(epl_event, sport_hint="soccer")
     assert parsed_epl.ok is True
     assert parsed_epl.is_three_way is True
-    assert len(parsed_epl.legs) == 3
+    # 3 YES legs + 3 NO complement legs = 6 total legs
+    assert len(parsed_epl.legs) == 6
+    yes_legs = [lg for lg in parsed_epl.legs if not lg.is_complement]
+    no_legs = [lg for lg in parsed_epl.legs if lg.is_complement]
+    assert len(yes_legs) == 3
+    assert len(no_legs) == 3
+    assert {lg.token_id for lg in no_legs} == {"tok_mc_no", "tok_draw_no", "tok_ars_no"}
 
     # 3. Disqualified markets (Map 1, Halftime, Spread, Futures) -> SKIP_MATCH_AMBIGUOUS
     for bad_title in (
@@ -254,7 +260,9 @@ def test_orderbook_sizing_and_odds_parsers() -> None:
     sim = simulate_buy_from_orderbook(book, notional_usd=45.0)
     assert sim.ok is True
     assert sim.spread == pytest.approx(0.02, abs=1e-6)
-    assert sim.effective_price == pytest.approx(0.54 * 1.0125, abs=1e-4)
+    # Real CLOB V3 sports fee: p + 0.05 * p * (1 - p) = 0.54 + 0.01242 = 0.55242
+    assert sim.effective_price == pytest.approx(0.54 + 0.05 * 0.54 * 0.46, abs=1e-5)
+    assert sim.fee_usd == pytest.approx(sim.shares * (0.05 * 0.54 * 0.46), abs=1e-4)
 
     # Wide spread (> 0.04) -> SKIP_SPREAD
     wide_book = {"bids": [{"price": "0.40", "size": "500"}], "asks": [{"price": "0.50", "size": "500"}]}
@@ -851,3 +859,286 @@ async def test_sharp_odds_client_arcadia_503_maintenance_failover_and_cooldown()
         assert client._arcadia_maintenance_until > 0.0
     finally:
         await client.aclose()
+
+
+def test_sport_v3_fees_and_matchbook_mid_devig() -> None:
+    from src.devig import devig_matchbook_mid
+    from src.odds_client import parse_matchbook_payload
+    from src.orderbook import calc_sport_fee_per_share
+
+    # 1) Exact Polymarket CLOB V3 sports fee curve: 0.05 * p * (1 - p) per share
+    assert calc_sport_fee_per_share(0.50, rate=0.05, exponent=1.0) == pytest.approx(0.0125, abs=1e-9)
+    assert calc_sport_fee_per_share(0.70, rate=0.05, exponent=1.0) == pytest.approx(0.0105, abs=1e-9)
+    assert calc_sport_fee_per_share(0.25, rate=0.05, exponent=1.0) == pytest.approx(0.009375, abs=1e-9)
+
+    book_50 = {
+        "bids": [{"price": "0.49", "size": "500"}],
+        "asks": [{"price": "0.50", "size": "500"}],
+    }
+    sim_v3 = simulate_buy_from_orderbook(book_50, notional_usd=45.0, fee_schedule_rate=0.05, fee_schedule_exponent=1.0)
+    assert sim_v3.ok
+    assert sim_v3.effective_price == pytest.approx(0.5125, abs=1e-6)
+    assert sim_v3.shares == pytest.approx(45.0 / 0.5125, abs=1e-4)
+    assert sim_v3.fee_usd == pytest.approx(sim_v3.shares * 0.0125, abs=1e-4)
+    assert sim_v3.shares * sim_v3.vwap_price + sim_v3.fee_usd == pytest.approx(45.0, abs=1e-4)
+
+    # 2) Matchbook parser retains BOTH back and lay odds and devig_matchbook_mid uses mid(back, lay)
+    mb_payload = {
+        "events": [
+            {
+                "id": 777,
+                "name": "Arsenal vs Chelsea",
+                "start": "2026-12-20T15:00:00.000Z",
+                "status": "open",
+                "in-running-flag": False,
+                "meta-tags": [{"type": "COMPETITION", "name": "EPL"}],
+                "markets": [
+                    {
+                        "market-type": "one_x_two",
+                        "status": "open",
+                        "runners": [
+                            {
+                                "name": "Arsenal",
+                                "status": "open",
+                                "prices": [
+                                    {"side": "back", "decimal-odds": 2.00, "available-amount": 500.0},
+                                    {"side": "lay", "decimal-odds": 2.10, "available-amount": 500.0},
+                                ],
+                            },
+                            {
+                                "name": "Draw",
+                                "status": "open",
+                                "prices": [
+                                    {"side": "back", "decimal-odds": 3.50, "available-amount": 300.0},
+                                    {"side": "lay", "decimal-odds": 3.60, "available-amount": 300.0},
+                                ],
+                            },
+                            {
+                                "name": "Chelsea",
+                                "status": "open",
+                                "prices": [
+                                    {"side": "back", "decimal-odds": 4.20, "available-amount": 300.0},
+                                    {"side": "lay", "decimal-odds": 4.40, "available-amount": 300.0},
+                                ],
+                            },
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+    mb_evs = parse_matchbook_payload("soccer", mb_payload)
+    assert len(mb_evs) == 1
+    ev = mb_evs[0]
+    assert ev.odds_home == pytest.approx(2.00)
+    assert ev.lay_odds_home == pytest.approx(2.10)
+    assert ev.odds_draw == pytest.approx(3.50)
+    assert ev.lay_odds_draw == pytest.approx(3.60)
+    assert ev.odds_away == pytest.approx(4.20)
+    assert ev.lay_odds_away == pytest.approx(4.40)
+
+    dv = devig_matchbook_mid(
+        [ev.odds_home, ev.odds_draw, ev.odds_away],
+        [ev.lay_odds_home, ev.lay_odds_draw, ev.lay_odds_away],
+        max_overround=1.07,
+    )
+    assert dv.ok
+    assert sum(dv.fair_probs) == pytest.approx(1.0, abs=1e-9)
+    p_mid_h = 0.5 * (1.0 / 2.00 + 1.0 / 2.10)
+    p_mid_d = 0.5 * (1.0 / 3.50 + 1.0 / 3.60)
+    p_mid_a = 0.5 * (1.0 / 4.20 + 1.0 / 4.40)
+    tot = p_mid_h + p_mid_d + p_mid_a
+    assert dv.fair_probs[0] == pytest.approx(p_mid_h / tot, abs=1e-6)
+    assert dv.fair_probs[1] == pytest.approx(p_mid_d / tot, abs=1e-6)
+    assert dv.fair_probs[2] == pytest.approx(p_mid_a / tot, abs=1e-6)
+
+
+@pytest.mark.asyncio
+async def test_soccer_3way_no_leg_duplicate_guard_and_clv_migration(tmp_path: Path) -> None:
+    from bot_poly_sport import SportValueBot
+    from src.odds_client import OddsFetchReport
+
+    # 1) Create a legacy DB WITHOUT CLV columns to verify idempotent ALTER TABLE migration
+    db_file = tmp_path / "sim_sport_legacy.db"
+    conn = sqlite3.connect(db_file)
+    conn.executescript(
+        """
+        CREATE TABLE bots_state (
+            bot_id TEXT PRIMARY KEY,
+            initial_balance_usd REAL NOT NULL DEFAULT 2000.0,
+            cash_usd REAL NOT NULL,
+            peak_equity_usd REAL NOT NULL,
+            daily_start_equity_usd REAL NOT NULL,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            pause_reason TEXT,
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO bots_state VALUES ('poly_sport', 2000.0, 2000.0, 2000.0, 2000.0, 1, NULL, '2026-12-15T00:00:00Z');
+        CREATE TABLE positions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            bot_id TEXT NOT NULL, condition_id TEXT NOT NULL, event_slug TEXT NOT NULL,
+            question TEXT NOT NULL, sport TEXT NOT NULL, league TEXT NOT NULL,
+            match_title TEXT NOT NULL, home_team TEXT NOT NULL, away_team TEXT NOT NULL,
+            start_time_utc TEXT NOT NULL, outcome TEXT NOT NULL, token_id TEXT NOT NULL,
+            odds_provider TEXT NOT NULL, sharp_book TEXT NOT NULL, sharp_decimal_odds REAL NOT NULL,
+            overround REAL NOT NULL, fair_prob REAL NOT NULL, entry_vwap REAL NOT NULL,
+            effective_price REAL NOT NULL, edge_at_entry REAL NOT NULL, shares REAL NOT NULL,
+            cost_usd REAL NOT NULL, fee_usd REAL NOT NULL DEFAULT 0.0,
+            exit_price REAL, payout_usd REAL, pnl_usd REAL,
+            status TEXT NOT NULL DEFAULT 'OPEN', opened_at TEXT NOT NULL, closed_at TEXT
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    future_start_dt = datetime.now(timezone.utc) + timedelta(hours=4)
+    future_start_str = future_start_dt.strftime("%Y-%m-%d %H:%M:%S+00")
+    soccer_ev = (
+        "soccer",
+        {
+            "id": "ev_epl_no",
+            "slug": "epl-arsenal-vs-chelsea",
+            "title": "Arsenal vs. Chelsea",
+            "markets": [
+                {
+                    "conditionId": "0xc_ars",
+                    "question": "Will Arsenal win on 2026-12-20?",
+                    "outcomes": ["Yes", "No"],
+                    "clobTokenIds": ["tok_ars_yes", "tok_ars_no"],
+                    "gameStartTime": future_start_str,
+                    "feeSchedule": {"rate": 0.05, "exponent": 1},
+                    "active": True,
+                    "closed": False,
+                },
+                {
+                    "conditionId": "0xc_draw",
+                    "question": "Will Arsenal vs. Chelsea end in a draw?",
+                    "outcomes": ["Yes", "No"],
+                    "clobTokenIds": ["tok_draw_yes", "tok_draw_no"],
+                    "gameStartTime": future_start_str,
+                    "feeSchedule": {"rate": 0.05, "exponent": 1},
+                    "active": True,
+                    "closed": False,
+                },
+                {
+                    "conditionId": "0xc_che",
+                    "question": "Will Chelsea win on 2026-12-20?",
+                    "outcomes": ["Yes", "No"],
+                    "clobTokenIds": ["tok_che_yes", "tok_che_no"],
+                    "gameStartTime": future_start_str,
+                    "feeSchedule": {"rate": 0.05, "exponent": 1},
+                    "active": True,
+                    "closed": False,
+                },
+            ],
+        },
+    )
+
+    cfg = BotConfig(
+        db_path=str(db_file),
+        sibling_copy_db_path=str(tmp_path / "nonexistent_copy.db"),
+        sports=["soccer"],
+        min_edge=0.025,
+        fee_schedule_rate=0.05,
+        clv_capture_window_minutes=15.0,
+    )
+    bot = SportValueBot(cfg)
+    await bot.db.connect(initial_balance_usd=2000.0)
+    try:
+        # Verify CLV columns were added safely via ALTER TABLE
+        cols = [r["name"] for r in await (await bot.db.conn.execute("PRAGMA table_info(positions)")).fetchall()]
+        for expected_col in ("sharp_fair_entry", "sharp_fair_close", "sharp_close_captured_at", "clv_prob_diff"):
+            assert expected_col in cols
+
+        # Sharp line: Arsenal 2.50 (~0.39), Draw 3.40 (~0.29), Chelsea 3.10 (~0.32) -> Arsenal (No) fair ~ 0.61!
+        # Price Polymarket YES legs fairly, but make Arsenal (No) cheap at 0.50 (eff 0.5125 -> +9.7% edge!)
+        async def _mock_poly_events(*args, **kwargs):
+            return [soccer_ev]
+
+        async def _mock_book(token_id: str):
+            if token_id == "tok_ars_no":
+                return {"bids": [{"price": "0.49", "size": "500"}], "asks": [{"price": "0.50", "size": "500"}]}
+            return {"bids": [{"price": "0.78", "size": "500"}], "asks": [{"price": "0.80", "size": "500"}]}
+
+        sharp_ev_entry = SharpEvent(
+            event_id="ps3838:500",
+            sport="soccer",
+            league="EPL",
+            home_team="Arsenal",
+            away_team="Chelsea",
+            start_time_utc=future_start_dt,
+            bookmaker="pinnacle_ps3838",
+            odds_home=2.50,
+            odds_draw=3.40,
+            odds_away=3.10,
+            is_three_way=True,
+        )
+
+        async def _mock_sharp_entry(*args, **kwargs):
+            return OddsFetchReport(
+                ok=True,
+                provider_used="pinnacle_ps3838",
+                status="ok",
+                events=[sharp_ev_entry],
+            )
+
+        bot.poly_client.fetch_upcoming_sports_events = _mock_poly_events  # type: ignore[method-assign]
+        bot.poly_client.fetch_orderbook = _mock_book  # type: ignore[method-assign]
+        bot.odds_client.fetch_sharp_events = _mock_sharp_entry  # type: ignore[method-assign]
+
+        # Scan 1: MUST evaluate 3 NO legs and open Arsenal (No) with V3 fee
+        sum1 = await bot.run_scan_cycle()
+        assert sum1["trades_opened"] == 1
+        assert sum1["no_legs_evaluated"] == 3
+        open_pos = await bot.db.get_open_positions()
+        assert len(open_pos) == 1
+        pos = open_pos[0]
+        assert pos.outcome == "Arsenal (No)"
+        assert pos.token_id == "tok_ars_no"
+        assert pos.effective_price == pytest.approx(0.5125, abs=1e-4)
+        assert pos.sharp_fair_entry == pytest.approx(pos.fair_prob, abs=1e-4)
+        assert pos.sharp_fair_close is None
+
+        # Scan 2: even if Chelsea (Yes) becomes super cheap, per-match guard MUST block 2nd/opposite leg!
+        async def _mock_book_opp(token_id: str):
+            if token_id == "tok_che_yes":
+                return {"bids": [{"price": "0.19", "size": "500"}], "asks": [{"price": "0.20", "size": "500"}]}
+            return {"bids": [{"price": "0.78", "size": "500"}], "asks": [{"price": "0.80", "size": "500"}]}
+
+        bot.poly_client.fetch_orderbook = _mock_book_opp  # type: ignore[method-assign]
+        sum2 = await bot.run_scan_cycle()
+        assert sum2["trades_opened"] == 0
+        assert sum2["skip_counts"].get("SKIP_DUPLICATE_MATCH") == 1
+        assert len(await bot.db.get_open_positions()) == 1
+
+        # CLV capture: move simulated clock to T-10m before kickoff with Arsenal drifting to 2.90
+        # (Arsenal Win fair drops -> Arsenal (No) closing fair RISES -> positive CLV!)
+        sharp_ev_close = SharpEvent(
+            event_id="ps3838:500",
+            sport="soccer",
+            league="EPL",
+            home_team="Arsenal",
+            away_team="Chelsea",
+            start_time_utc=future_start_dt,
+            bookmaker="pinnacle_ps3838",
+            odds_home=2.90,
+            odds_draw=3.30,
+            odds_away=2.70,
+            is_three_way=True,
+        )
+        t_minus_10m = future_start_dt - timedelta(minutes=10)
+        clv_cnt = await bot._update_open_positions_clv([sharp_ev_close], t_minus_10m)
+        assert clv_cnt == 1
+        pos_after = (await bot.db.get_open_positions())[0]
+        assert pos_after.sharp_fair_close is not None
+        assert pos_after.sharp_close_captured_at is not None
+        assert pos_after.clv_prob_diff is not None
+        assert pos_after.sharp_fair_close > pos_after.sharp_fair_entry
+        assert pos_after.clv_prob_diff > 0.03
+        assert await bot.db.verify_accounting() is True
+    finally:
+        await bot.odds_client.aclose()
+        await bot.poly_client.aclose()
+        await bot.tg.aclose()
+        await bot.db.close()

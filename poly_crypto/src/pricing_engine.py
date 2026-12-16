@@ -60,6 +60,9 @@ class PricingResult:
     d_sigma_dk: float | None = None
     atm_iv_used: float | None = None
     barrier_iv_raw: float | None = None
+    rv_7d_used: float | None = None
+    forward_raw: float | None = None
+    basis_ratio: float = 1.0
 
 
 def norm_cdf(x: float) -> float:
@@ -423,6 +426,23 @@ class IVSurface:
         return pt.iv if pt.ok else None
 
 
+def calc_effective_sigma(
+    iv_atm: float,
+    rv_7d: float | None = None,
+    *,
+    rv_cap_multiplier: float = 1.15,
+    min_iv: float = 0.15,
+    max_iv: float = 2.50,
+) -> float:
+    """Compute put-skew-free volatility: `sigma = min(IV_ATM, 1.15 * RV_7d)`, falling back to `IV_ATM` if RV is unavailable."""
+    base = float(iv_atm)
+    if rv_7d is not None and math.isfinite(float(rv_7d)) and float(rv_7d) > 0.0 and rv_cap_multiplier > 0.0:
+        sigma = min(base, float(rv_cap_multiplier) * float(rv_7d))
+    else:
+        sigma = base
+    return max(float(min_iv), min(float(max_iv), sigma))
+
+
 def price_parsed_market(
     parsed: ParsedCryptoMarket,
     surface: IVSurface,
@@ -431,14 +451,22 @@ def price_parsed_market(
     min_iv: float = 0.15,
     max_iv: float = 2.50,
     max_front_expiry_fallback_days: float = 7.0,
-    one_touch_atm_iv_weight: float = 0.50,
+    one_touch_atm_iv_weight: float = 0.50,  # kept for signature compatibility; superseded by min(IV_ATM, 1.15*RV_7d)
+    rv_7d: float | None = None,
+    rv_cap_multiplier: float = 1.15,
+    binance_spot: float | None = None,
+    deribit_spot: float | None = None,
+    max_feed_divergence_pct: float = 0.005,
 ) -> PricingResult:
-    """Compute smile-calibrated option-implied YES and NO probabilities for a parsed Polymarket crypto market.
+    """Compute put-skew-free YES and NO probabilities for a parsed Polymarket crypto market.
 
-    - EXPIRY_ABOVE / EXPIRY_BELOW / EXPIRY_RANGE apply Breeden-Litzenberger `-Vega(K) * (d_sigma/dK)`.
-    - ONE_TOUCH_UP / ONE_TOUCH_DOWN blend ATM IV with barrier wing IV (`0.5 * ATM_IV + 0.5 * Barrier_IV`)
-      to eliminate Deribit Put-Skew wing inflation on downside touch barriers.
+    - Uses `sigma = min(IV_ATM, rv_cap_multiplier * RV_7d)` (default `1.15 * RV_7d`) for both
+      ONE_TOUCH and EXPIRY markets, eliminating Deribit put-skew wing inflation (audit #4).
+      Falls back cleanly to `IV_ATM` only when `rv_7d` is unavailable.
+    - Adjusts Deribit forward to Binance spot settlement basis (`F *= binance_spot / deribit_spot`)
+      guarded by `max_feed_divergence_pct` (P2-6).
     """
+    _ = one_touch_atm_iv_weight
     ref = now_utc or surface.now_utc
     if ref.tzinfo is None:
         ref = ref.replace(tzinfo=timezone.utc)
@@ -446,100 +474,88 @@ def price_parsed_market(
     if t_years <= 0.0:
         return PricingResult(False, "SKIP_SHORT_TERM", "non_positive_t_years", t_years=t_years)
 
-    d_sigma_dk_val: float | None = None
-    atm_iv_used: float | None = None
-    barrier_iv_raw: float | None = None
+    # Guard & compute Binance/Deribit spot basis ratio (P2-6)
+    basis_ratio = 1.0
+    if binance_spot is not None and deribit_spot is not None:
+        if binance_spot <= 0.0 or deribit_spot <= 0.0:
+            return PricingResult(False, "SKIP_FEED_DIVERGENCE", "invalid_spot_for_basis", t_years=t_years)
+        div = abs(float(deribit_spot) - float(binance_spot)) / float(binance_spot)
+        if max_feed_divergence_pct > 0.0 and div > max_feed_divergence_pct + 1e-12:
+            return PricingResult(
+                False,
+                "SKIP_FEED_DIVERGENCE",
+                f"feed_divergence={div*100:.3f}% > {max_feed_divergence_pct*100:.2f}% "
+                f"(deribit={deribit_spot:.2f}, binance={binance_spot:.2f})",
+                t_years=t_years,
+            )
+        basis_ratio = float(binance_spot) / float(deribit_spot)
+
+    # Resolve Deribit forward F_raw(T) and ATM IV at K = F_raw(T)
+    ref_strike = surface.spot_price if surface.spot_price > 0.0 else parsed.strike_low
+    fwd_probe = surface.interpolate(
+        strike=ref_strike,
+        t_years=t_years,
+        min_iv=min_iv,
+        max_iv=max_iv,
+        max_front_expiry_fallback_days=max_front_expiry_fallback_days,
+    )
+    if not fwd_probe.ok or fwd_probe.forward is None:
+        return PricingResult(False, "SKIP_IV_UNAVAILABLE", fwd_probe.reason, t_years=t_years)
+
+    fwd_raw = fwd_probe.forward
+    atm_pt = surface.interpolate(
+        strike=fwd_raw,
+        t_years=t_years,
+        min_iv=min_iv,
+        max_iv=max_iv,
+        max_front_expiry_fallback_days=max_front_expiry_fallback_days,
+    )
+    if not atm_pt.ok or atm_pt.iv is None:
+        return PricingResult(False, "SKIP_IV_UNAVAILABLE", f"atm_iv:{atm_pt.reason}", t_years=t_years)
+
+    atm_iv_used = float(atm_pt.iv)
+    rv_clean = float(rv_7d) if (rv_7d is not None and math.isfinite(float(rv_7d)) and float(rv_7d) > 0.0) else None
+    sigma = calc_effective_sigma(
+        atm_iv_used,
+        rv_7d=rv_clean,
+        rv_cap_multiplier=rv_cap_multiplier,
+        min_iv=min_iv,
+        max_iv=max_iv,
+    )
+    fwd = fwd_raw * basis_ratio
+
+    # Optional diagnostic: capture raw strike IV without letting put-skew inflate pricing
+    strike_pt = surface.interpolate(
+        strike=parsed.strike_low,
+        t_years=t_years,
+        min_iv=0.01,
+        max_iv=5.0,
+        max_front_expiry_fallback_days=max_front_expiry_fallback_days,
+    )
+    barrier_iv_raw: float | None = float(strike_pt.iv) if (strike_pt.ok and strike_pt.iv is not None) else None
 
     if parsed.market_type == MarketType.EXPIRY_RANGE:
         assert parsed.strike_high is not None
-        p_lo = surface.interpolate(
-            strike=parsed.strike_low,
-            t_years=t_years,
-            min_iv=min_iv,
-            max_iv=max_iv,
-            max_front_expiry_fallback_days=max_front_expiry_fallback_days,
-        )
-        p_hi = surface.interpolate(
-            strike=parsed.strike_high,
-            t_years=t_years,
-            min_iv=min_iv,
-            max_iv=max_iv,
-            max_front_expiry_fallback_days=max_front_expiry_fallback_days,
-        )
-        if not p_lo.ok or p_lo.iv is None or p_lo.forward is None:
-            return PricingResult(False, "SKIP_IV_UNAVAILABLE", f"iv_low:{p_lo.reason}", t_years=t_years)
-        if not p_hi.ok or p_hi.iv is None or p_hi.forward is None:
-            return PricingResult(False, "SKIP_IV_UNAVAILABLE", f"iv_high:{p_hi.reason}", t_years=t_years)
-
-        slope_lo = surface.interpolate_slope(
-            strike=parsed.strike_low,
-            t_years=t_years,
-            max_front_expiry_fallback_days=max_front_expiry_fallback_days,
-        )
-        slope_hi = surface.interpolate_slope(
-            strike=parsed.strike_high,
-            t_years=t_years,
-            max_front_expiry_fallback_days=max_front_expiry_fallback_days,
-        )
-        fwd = 0.5 * (p_lo.forward + p_hi.forward)
         prob_yes = prob_expiry_range(
             fwd,
             parsed.strike_low,
             parsed.strike_high,
             t_years,
-            p_lo.iv,
-            p_hi.iv,
-            d_sigma_dk_low=slope_lo,
-            d_sigma_dk_high=slope_hi,
+            sigma,
+            sigma,
+            d_sigma_dk_low=0.0,
+            d_sigma_dk_high=0.0,
         )
-        iv_used = 0.5 * (p_lo.iv + p_hi.iv)
-        d_sigma_dk_val = 0.5 * (slope_lo + slope_hi)
+    elif parsed.market_type == MarketType.EXPIRY_ABOVE:
+        prob_yes = prob_expiry_above(fwd, parsed.strike_low, t_years, sigma, d_sigma_dk=0.0)
+    elif parsed.market_type == MarketType.EXPIRY_BELOW:
+        prob_yes = prob_expiry_below(fwd, parsed.strike_low, t_years, sigma, d_sigma_dk=0.0)
+    elif parsed.market_type == MarketType.ONE_TOUCH_UP:
+        prob_yes = prob_one_touch_up(fwd, parsed.strike_low, t_years, sigma)
+    elif parsed.market_type == MarketType.ONE_TOUCH_DOWN:
+        prob_yes = prob_one_touch_down(fwd, parsed.strike_low, t_years, sigma)
     else:
-        pt = surface.interpolate(
-            strike=parsed.strike_low,
-            t_years=t_years,
-            min_iv=min_iv,
-            max_iv=max_iv,
-            max_front_expiry_fallback_days=max_front_expiry_fallback_days,
-        )
-        if not pt.ok or pt.iv is None or pt.forward is None:
-            return PricingResult(False, "SKIP_IV_UNAVAILABLE", pt.reason, t_years=t_years)
-
-        fwd = pt.forward
-        iv_used = pt.iv
-        if parsed.market_type == MarketType.EXPIRY_ABOVE:
-            d_sigma_dk_val = surface.interpolate_slope(
-                strike=parsed.strike_low,
-                t_years=t_years,
-                max_front_expiry_fallback_days=max_front_expiry_fallback_days,
-            )
-            prob_yes = prob_expiry_above(fwd, parsed.strike_low, t_years, iv_used, d_sigma_dk=d_sigma_dk_val)
-        elif parsed.market_type == MarketType.EXPIRY_BELOW:
-            d_sigma_dk_val = surface.interpolate_slope(
-                strike=parsed.strike_low,
-                t_years=t_years,
-                max_front_expiry_fallback_days=max_front_expiry_fallback_days,
-            )
-            prob_yes = prob_expiry_below(fwd, parsed.strike_low, t_years, iv_used, d_sigma_dk=d_sigma_dk_val)
-        elif parsed.market_type in (MarketType.ONE_TOUCH_UP, MarketType.ONE_TOUCH_DOWN):
-            barrier_iv_raw = pt.iv
-            atm_pt = surface.interpolate(
-                strike=fwd,
-                t_years=t_years,
-                min_iv=min_iv,
-                max_iv=max_iv,
-                max_front_expiry_fallback_days=max_front_expiry_fallback_days,
-            )
-            if atm_pt.ok and atm_pt.iv is not None:
-                atm_iv_used = atm_pt.iv
-                w_atm = max(0.0, min(1.0, float(one_touch_atm_iv_weight)))
-                iv_used = w_atm * atm_iv_used + (1.0 - w_atm) * barrier_iv_raw
-            if parsed.market_type == MarketType.ONE_TOUCH_UP:
-                prob_yes = prob_one_touch_up(fwd, parsed.strike_low, t_years, iv_used)
-            else:
-                prob_yes = prob_one_touch_down(fwd, parsed.strike_low, t_years, iv_used)
-        else:
-            return PricingResult(False, "SKIP_PARSE", f"unsupported_type:{parsed.market_type}", t_years=t_years)
+        return PricingResult(False, "SKIP_PARSE", f"unsupported_type:{parsed.market_type}", t_years=t_years)
 
     prob_no = clamp_prob(1.0 - prob_yes)
     return PricingResult(
@@ -548,10 +564,13 @@ def price_parsed_market(
         reason="ok",
         prob_yes=prob_yes,
         prob_no=prob_no,
-        iv_used=iv_used,
+        iv_used=sigma,
         forward_used=fwd,
         t_years=t_years,
-        d_sigma_dk=d_sigma_dk_val,
+        d_sigma_dk=0.0,
         atm_iv_used=atm_iv_used,
         barrier_iv_raw=barrier_iv_raw,
+        rv_7d_used=rv_clean,
+        forward_raw=fwd_raw,
+        basis_ratio=basis_ratio,
     )
