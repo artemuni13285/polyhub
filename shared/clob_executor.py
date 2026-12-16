@@ -178,6 +178,96 @@ def snap_price_to_tick(price: float, tick_size: float = DEFAULT_TICK_SIZE, side:
     return float(snapped)
 
 
+def calc_clob_taker_fee_usd(
+    price: float,
+    shares: float,
+    *,
+    rate: float | None = None,
+    exponent: float = 1.0,
+    fee_rate_bps: int | None = None,
+) -> float:
+    """Compute Polymarket CLOB V2/V3 taker fee in USDC.
+
+    Polymarket V2/V3 fee schedule formula:
+      ``fee_usdc = rate * (p * (1 - p)) ** exponent * shares``
+    where ``rate`` is ``0.01`` for crypto_fees_v2 (default) and ``0.05`` for sports_fees_v3
+    (published in Gamma ``feeSchedule.rate``). Note: CLOB ``/fee-rate`` returns the signed max
+    cap ``base_fee=1000`` bps (not the effective multiplier), so only explicit rates or
+    ``0 < fee_rate_bps < 1000`` override the ``0.01`` baseline.
+    """
+    p = float(price or 0.0)
+    sh = float(shares or 0.0)
+    if p <= 0.0 or p >= 1.0 or sh <= 0.0:
+        return 0.0
+    if rate is not None:
+        eff_rate = max(0.0, float(rate))
+    elif fee_rate_bps is not None and 0 < int(fee_rate_bps) < 1000:
+        eff_rate = float(fee_rate_bps) / 10_000.0
+    else:
+        eff_rate = 0.01
+    if eff_rate <= 0.0:
+        return 0.0
+    exp = max(0.5, float(exponent or 1.0))
+    return round(eff_rate * ((p * (1.0 - p)) ** exp) * sh, 6)
+
+
+def is_insufficient_balance_error(err_msg: str) -> bool:
+    """Detect CLOB balance / allowance failures that must NEVER be masked as SKIP_FOK_UNFILLED."""
+    low = str(err_msg or "").lower()
+    return (
+        "not enough balance" in low
+        or "not enough allowance" in low
+        or "insufficient balance" in low
+        or "insufficient allowance" in low
+        or "balance / allowance" in low
+        or "balance/allowance" in low
+    )
+
+
+def is_fok_unfilled_error(err_msg: str) -> bool:
+    """Detect genuine FOK/FAK liquidity miss (explicitly excluding balance/allowance errors)."""
+    if is_insufficient_balance_error(err_msg):
+        return False
+    low = str(err_msg or "").lower()
+    return (
+        "couldn't be fully filled" in low
+        or "could not be fully filled" in low
+        or "fully filled or killed" in low
+        or "fully filled" in low
+        or "not enough liquidity" in low
+        or "no match" in low
+        or ("fok" in low and ("killed" in low or "fill" in low))
+    )
+
+
+def _extract_clob_fee_usd(payload: Any) -> float | None:
+    """Extract explicit fee in USDC from a CLOB order/trade payload if present."""
+    if not isinstance(payload, dict):
+        return None
+    for key in ("fee_usdc", "fee_usd", "entry_fees_usdc", "fee_amount", "fee_paid", "fee"):
+        val = payload.get(key)
+        if val is not None and str(val).strip() != "":
+            try:
+                fval = float(val)
+                if math.isfinite(fval) and fval >= 0.0:
+                    return round(fval, 6)
+            except (TypeError, ValueError):
+                continue
+    assoc = payload.get("associate_trades")
+    if isinstance(assoc, list) and assoc:
+        fee_sum = 0.0
+        found = False
+        for tr in assoc:
+            if isinstance(tr, dict):
+                f = _extract_clob_fee_usd(tr)
+                if f is not None:
+                    fee_sum += f
+                    found = True
+        if found:
+            return round(fee_sum, 6)
+    return None
+
+
 class SecretVaultReader:
     """Read-only compatible reader for PolyHub's Fernet SecretVault (.vault_key)."""
 
@@ -451,6 +541,8 @@ class ClobExecutorConfig:
     http_timeout_sec: float = 15.0
     clob_host: str = CLOB_API_BASE
     chain_id: int = POLYGON_CHAIN_ID
+    reconcile_poll_delays_sec: tuple[float, ...] = (0.65, 0.85, 1.0, 1.2, 1.5)
+    post_cancel_reconcile_delay_sec: float = 0.35
 
 
 @dataclass(slots=True)
@@ -459,7 +551,7 @@ class OrderResult:
     mode: str
     dry_run: bool
     order_id: str = ""
-    status: str = ""  # DRY_RUN_VALIDATED | FILLED | PARTIAL | REJECTED | ERROR
+    status: str = ""  # DRY_RUN_VALIDATED | FILLED | PARTIAL | UNFILLED | PENDING_RECONCILE | REJECTED | ERROR
     token_id: str = ""
     side: str = ""
     order_type: str = "FOK"
@@ -475,6 +567,8 @@ class OrderResult:
     error: str = ""
     kill_switch_triggered: bool = False
     kill_switch_reason: str = ""
+    needs_reconcile: bool = False
+    fee_source: str = ""
 
 
 @dataclass(slots=True)
@@ -488,6 +582,7 @@ class FillReconciliation:
     remaining_shares: float = 0.0
     error: str = ""
     raw: dict[str, Any] = field(default_factory=dict)
+    fee_usd: float | None = None
 
 
 class ClobExecutor:
@@ -832,6 +927,8 @@ class ClobExecutor:
         order_version: int | None = None,
         market_label: str = "",
         effective_equity_usd: float | None = None,
+        fee_schedule_rate: float | None = None,
+        fee_schedule_exponent: float = 1.0,
     ) -> OrderResult:
         """Validate and execute (or dry-run validate) a Polymarket CLOB order."""
         mode = self.cfg.execution_mode
@@ -1121,18 +1218,34 @@ class ClobExecutor:
             raw_status = str(resp.get("status") or "").upper()
             raw_err = str(resp.get("errorMsg") or resp.get("error") or "").strip()
             unfilled_statuses = {"CANCELED", "CANCELLED", "KILLED", "EXPIRED", "UNMATCHED"}
-            is_fok_miss_msg = (
-                "fok" in raw_err.lower()
-                or "fully filled" in raw_err.lower()
-                or "not enough" in raw_err.lower()
-                or "no match" in raw_err.lower()
-                or "killed" in raw_err.lower()
-            )
             if (not order_id and not resp.get("success", False)) or (
                 resp.get("success") is False and raw_err
             ):
                 err_msg = self._sanitize_error(raw_err or resp)
-                if is_fok_miss_msg:
+                # P1-4: NEVER mask insufficient balance/allowance as SKIP_FOK_UNFILLED!
+                if is_insufficient_balance_error(err_msg):
+                    ks, ks_reason = self._record_error("clob_insufficient_balance", err_msg)
+                    return OrderResult(
+                        ok=False,
+                        mode=mode,
+                        dry_run=False,
+                        order_id=order_id,
+                        status="ERROR",
+                        token_id=tid,
+                        side=norm_side,
+                        order_type=norm_type,
+                        limit_price=limit_price,
+                        requested_usd=calc_usd,
+                        shares=0.0,
+                        signed=True,
+                        payload=payload,
+                        reason="CLOB_INSUFFICIENT_BALANCE",
+                        error=err_msg,
+                        kill_switch_triggered=ks,
+                        kill_switch_reason=ks_reason,
+                        needs_reconcile=False,
+                    )
+                if is_fok_unfilled_error(err_msg):
                     self._record_success()
                     return OrderResult(
                         ok=False,
@@ -1156,6 +1269,7 @@ class ClobExecutor:
                     ok=False,
                     mode=mode,
                     dry_run=False,
+                    order_id=order_id,
                     status="REJECTED",
                     token_id=tid,
                     side=norm_side,
@@ -1192,11 +1306,13 @@ class ClobExecutor:
                 )
 
             pending_statuses = {"DELAYED", "LIVE", "PENDING", "OPEN", "SUBMITTED"}
+            poll_delays = self.cfg.reconcile_poll_delays_sec or (0.65, 0.85, 1.0, 1.2, 1.5)
             if order_id and raw_status in pending_statuses:
                 # Live sports markets apply a 1-3s matching delay (status='delayed'); poll until settled
                 recon = FillReconciliation(ok=False, order_id=order_id, status=raw_status)
-                for delay_sec in (0.65, 0.85, 1.0, 1.2, 1.5):
-                    await asyncio.sleep(delay_sec)
+                for delay_sec in poll_delays:
+                    if delay_sec > 0.0:
+                        await asyncio.sleep(delay_sec)
                     recon = await self.reconcile_fill(order_id)
                     if recon.filled_shares > 0.0:
                         break
@@ -1213,11 +1329,13 @@ class ClobExecutor:
                 )
                 # Retry once briefly if post_order said MATCHED but get_order hasn't indexed fill yet
                 if order_id and raw_status == "MATCHED" and recon.filled_shares <= 0.0:
-                    await asyncio.sleep(0.35)
+                    if self.cfg.post_cancel_reconcile_delay_sec > 0.0:
+                        await asyncio.sleep(self.cfg.post_cancel_reconcile_delay_sec)
                     recon = await self.reconcile_fill(order_id)
                 elif order_id and recon.ok and recon.status.upper() in pending_statuses and recon.filled_shares <= 0.0:
-                    for delay_sec in (0.7, 1.0, 1.2):
-                        await asyncio.sleep(delay_sec)
+                    for delay_sec in poll_delays[:3]:
+                        if delay_sec > 0.0:
+                            await asyncio.sleep(delay_sec)
                         recon = await self.reconcile_fill(order_id)
                         if recon.filled_shares > 0.0 or (recon.ok and recon.status.upper() not in pending_statuses):
                             break
@@ -1238,10 +1356,75 @@ class ClobExecutor:
             except (TypeError, ValueError):
                 pass
 
+            # P0-2: If order is STILL DELAYED/LIVE (or reconcile failed) with 0 observed fill,
+            # actively cancel(order_id) on CLOB V2 and do a FINAL reconcile_fill AFTER cancel!
+            # Only a confirmed terminal 0-fill after cancel may be treated as UNFILLED.
+            recon_st_upper = (recon.status or raw_status or "").upper()
+            still_hanging = (
+                bool(order_id)
+                and recon.filled_shares <= 0.0
+                and resp_shares <= 0.0
+                and raw_status != "MATCHED"
+                and (not recon.ok or recon_st_upper in pending_statuses)
+            )
+            if still_hanging:
+                logger.warning(
+                    "P0-2: Order %s still %s after reconcile window — cancelling via CLOB V2 and re-reconciling",
+                    order_id[:18],
+                    recon_st_upper or "UNKNOWN",
+                )
+                cancel_res = await self.cancel_order(order_id)
+                if self.cfg.post_cancel_reconcile_delay_sec > 0.0:
+                    await asyncio.sleep(self.cfg.post_cancel_reconcile_delay_sec)
+                recon = await self.reconcile_fill(order_id)
+                recon_st_upper = (recon.status or "").upper()
+                if recon.filled_shares > 0.0:
+                    logger.warning(
+                        "P0-2: Order %s FILLED right before cancel (shares=%.4f @ $%.4f) — recording fill!",
+                        order_id[:18],
+                        recon.filled_shares,
+                        recon.avg_fill_price or limit_price,
+                    )
+                elif not recon.ok or recon_st_upper in pending_statuses:
+                    err_detail = (
+                        f"order_still_pending_after_cancel (status={recon_st_upper or 'UNKNOWN'}, "
+                        f"cancel_ok={cancel_res.get('ok')}, err={recon.error or cancel_res.get('error', '')})"
+                    )
+                    ks, ks_reason = self._record_error("pending_order_unresolved", err_detail)
+                    return OrderResult(
+                        ok=False,
+                        mode=mode,
+                        dry_run=False,
+                        order_id=order_id,
+                        status="PENDING_RECONCILE",
+                        token_id=tid,
+                        side=norm_side,
+                        order_type=norm_type,
+                        limit_price=limit_price,
+                        requested_usd=calc_usd,
+                        shares=0.0,
+                        signed=True,
+                        payload=payload,
+                        reason="CLOB_ORDER_PENDING_RECONCILE",
+                        error=err_detail,
+                        kill_switch_triggered=ks,
+                        kill_switch_reason=ks_reason,
+                        needs_reconcile=True,
+                    )
+
             if recon.filled_shares > 0.0:
                 filled_shares = recon.filled_shares
-                fill_price = recon.avg_fill_price if recon.avg_fill_price > 0.0 else limit_price
-                filled_usd = round(filled_shares * fill_price, 4)
+                # Prefer actual post_order taking/making ratio if it reflects exact multi-level fill price
+                if (
+                    resp_shares > 0.0
+                    and resp_usd > 0.0
+                    and abs(resp_shares - filled_shares) <= max(0.01, filled_shares * 0.005)
+                ):
+                    filled_usd = round(resp_usd, 4)
+                    fill_price = round(filled_usd / filled_shares, 6)
+                else:
+                    fill_price = recon.avg_fill_price if recon.avg_fill_price > 0.0 else limit_price
+                    filled_usd = round(filled_shares * fill_price, 4)
             elif resp_shares > 0.0:
                 filled_shares = round(resp_shares, 4)
                 filled_usd = round(resp_usd, 4)
@@ -1252,7 +1435,7 @@ class ClobExecutor:
                 fill_price = limit_price
                 filled_usd = round(filled_shares * fill_price, 4)
             else:
-                # Verified 0-fill (e.g. FOK/FAK killed/unmatched/canceled with 0 matched shares) -> NEVER fabricate fill!
+                # Verified terminal 0-fill (e.g. CANCELED/KILLED/UNMATCHED with 0 matched shares) -> NEVER fabricate fill!
                 term_status = (recon.status or raw_status or "UNFILLED").upper()
                 self._record_success()
                 return OrderResult(
@@ -1273,7 +1456,22 @@ class ClobExecutor:
                     error=f"zero_fill (status={term_status})",
                 )
 
-            fee_usd = round(filled_usd * (self.cfg.fee_rate_bps / 10_000.0), 4)
+            # P1-1: Real CLOB V2/V3 fee — prefer explicit CLOB trade/order fee, fallback to exact
+            # V2/V3 taker formula `rate * (p * (1 - p)) ** exponent * shares` (0.01 crypto / 0.05 sports).
+            explicit_fee = recon.fee_usd if recon.fee_usd is not None else _extract_clob_fee_usd(resp)
+            if explicit_fee is not None:
+                fee_usd = round(explicit_fee, 6)
+                fee_source = "clob_actual"
+            else:
+                fee_usd = calc_clob_taker_fee_usd(
+                    fill_price,
+                    filled_shares,
+                    rate=fee_schedule_rate,
+                    exponent=fee_schedule_exponent,
+                    fee_rate_bps=None if fee_schedule_rate is not None else self.cfg.fee_rate_bps,
+                )
+                fee_source = "clob_v2_formula"
+
             final_status = (
                 "PARTIAL"
                 if recon.ok and recon.remaining_shares > 1e-4 and filled_shares < calc_shares - 1e-4
@@ -1298,18 +1496,36 @@ class ClobExecutor:
                 signed=True,
                 payload=payload,
                 reason=f"LIVE_ORDER_{final_status}",
+                fee_source=fee_source,
             )
         except Exception as exc:
             err_msg = self._sanitize_error(exc)
-            low_err = err_msg.lower()
+            # P1-4: Explicitly classify balance / allowance exceptions as ERROR + Kill-Switch counter
+            if is_insufficient_balance_error(err_msg):
+                ks, ks_reason = self._record_error("clob_insufficient_balance", err_msg)
+                return OrderResult(
+                    ok=False,
+                    mode=mode,
+                    dry_run=False,
+                    order_id="",
+                    status="ERROR",
+                    token_id=tid,
+                    side=norm_side,
+                    order_type=norm_type,
+                    limit_price=limit_price,
+                    requested_usd=calc_usd,
+                    shares=0.0,
+                    signed=True,
+                    payload=payload,
+                    reason="CLOB_INSUFFICIENT_BALANCE",
+                    error=err_msg,
+                    kill_switch_triggered=ks,
+                    kill_switch_reason=ks_reason,
+                    needs_reconcile=False,
+                )
             # py-clob-client-v2 raises PolyApiException(400) when a FOK order cannot be fully filled —
             # this is normal liquidity/slippage behavior, NOT a transport/auth error, so never trip Kill-Switch.
-            if (
-                "couldn't be fully filled" in low_err
-                or "fully filled or killed" in low_err
-                or ("fok" in low_err and "killed" in low_err)
-                or "no match" in low_err
-            ):
+            if is_fok_unfilled_error(err_msg):
                 self._record_success()
                 return OrderResult(
                     ok=False,
@@ -1346,6 +1562,7 @@ class ClobExecutor:
                 error=err_msg,
                 kill_switch_triggered=ks,
                 kill_switch_reason=ks_reason,
+                needs_reconcile=True,
             )
 
     @classmethod
@@ -1485,7 +1702,8 @@ class ClobExecutor:
         raw_str = str(res["balance"]).strip()
         if not raw_str:
             return None
-        bal = round(float(raw_str), 2) if "." in raw_str else round(int(raw_str) / 1e6, 2)
+        bal_exact = round(float(raw_str), 6) if "." in raw_str else round(int(raw_str) / 1e6, 6)
+        bal = round(bal_exact, 2)
         allowances = res.get("allowances")
         allow_map = allowances if isinstance(allowances, dict) else {}
         nonzero = 0
@@ -1497,6 +1715,7 @@ class ClobExecutor:
                 continue
         return {
             "balance_usd": bal,
+            "balance_usd_exact": bal_exact,
             "nonzero_allowances": nonzero,
             "total_allowances": len(allow_map),
             "allowances": allow_map,
@@ -1519,7 +1738,7 @@ class ClobExecutor:
             logger.warning("CLOB get_collateral_status failed: %s", self._sanitize_error(exc))
             return None
 
-    async def get_usdc_balance(self) -> float | None:
+    async def get_usdc_balance(self, *, exact: bool = False) -> float | None:
         """Read live collateral balance (pUSD on CLOB V2, fallback to Polygon RPC pUSD -> USDC.e)."""
         if self._rpc_balance_fetcher is not None:
             try:
@@ -1533,6 +1752,8 @@ class ClobExecutor:
             try:
                 status = await self.get_collateral_status(auto_refresh=True)
                 if status is not None:
+                    if exact and status.get("balance_usd_exact") is not None:
+                        return float(status["balance_usd_exact"])
                     return float(status["balance_usd"])
             except Exception as exc:
                 logger.debug("CLOB balance fetch failed, falling back to Polygon RPC: %s", self._sanitize_error(exc))
@@ -1633,8 +1854,45 @@ class ClobExecutor:
             res = fn()
         return list(res) if isinstance(res, list) else []
 
+    async def cancel_order(self, order_id: str) -> dict[str, Any]:
+        """Cancel a hanging LIVE/DELAYED CLOB order via CLOB V2 (no-op in DRY_RUN)."""
+        oid = str(order_id or "").strip()
+        if not oid:
+            return {"ok": False, "order_id": "", "error": "empty_order_id"}
+        if self.is_dry_run or oid.startswith("dry_"):
+            return {"ok": True, "order_id": oid, "dry_run": True}
+        try:
+            client = self._get_or_init_clob_client(require_l2=True)
+            raw = await asyncio.to_thread(self._cancel_order_sync, client, oid)
+            return {"ok": True, "order_id": oid, "raw": raw}
+        except Exception as exc:
+            err = self._sanitize_error(exc)
+            logger.warning("cancel_order(%s) failed: %s", oid[:18], err)
+            return {"ok": False, "order_id": oid, "error": err}
+
+    @classmethod
+    def _cancel_order_sync(cls, client: Any, order_id: str) -> Any:
+        # Prefer py-clob-client-v2 `cancel_order(OrderPayload(orderID=...))`
+        cancel_order_fn = getattr(client, "cancel_order", None)
+        if callable(cancel_order_fn):
+            try:
+                from py_clob_client_v2.clob_types import OrderPayload  # type: ignore[import-not-found]
+
+                return cancel_order_fn(OrderPayload(orderID=order_id))
+            except ImportError:
+                return cancel_order_fn(order_id)
+            except TypeError:
+                return cancel_order_fn(order_id)
+        cancel_fn = getattr(client, "cancel", None)
+        if callable(cancel_fn):
+            return cancel_fn(order_id)
+        cancel_many = getattr(client, "cancel_orders", None)
+        if callable(cancel_many):
+            return cancel_many([order_id])
+        raise RuntimeError("clob_client_has_no_cancel_method")
+
     async def reconcile_fill(self, order_id: str) -> FillReconciliation:
-        """Reconcile actual fill status/price/shares for a submitted order_id."""
+        """Reconcile actual fill status/price/shares/fee for a submitted order_id."""
         oid = str(order_id or "").strip()
         if not oid:
             return FillReconciliation(ok=False, order_id="", status="INVALID", error="empty_order_id")
@@ -1654,6 +1912,7 @@ class ClobExecutor:
             orig_size = float(raw.get("original_size") or raw.get("size") or size_matched)
             avg_price = float(raw.get("associate_trades_avg_price") or raw.get("price") or 0.0)
             remaining = max(0.0, orig_size - size_matched)
+            fee_usd = _extract_clob_fee_usd(raw)
             return FillReconciliation(
                 ok=True,
                 order_id=oid,
@@ -1663,6 +1922,7 @@ class ClobExecutor:
                 filled_usd=round(size_matched * avg_price, 4),
                 remaining_shares=round(remaining, 4),
                 raw=raw,
+                fee_usd=fee_usd,
             )
         except Exception as exc:
             err = self._sanitize_error(exc)

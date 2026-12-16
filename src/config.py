@@ -99,6 +99,12 @@ class BotConfig:
     wallet_poll_delay_sec: float = 0.4
     resolution_check_interval_sec: float = 180.0
     kill_switch_check_interval_sec: float = 60.0
+    reconcile_interval_sec: float = 300.0
+    reconcile_cash_drift_min_usd: float = 1.0
+    reconcile_cash_drift_pct: float = 0.01
+    reconcile_dust_shares: float = 0.01
+    sell_retry_backoffs_sec: tuple[float, ...] = (10.0, 30.0, 60.0)
+    sell_retry_max_attempts: int = 4
     max_catchup_sec: int = 120
 
     # Risk kill-switch
@@ -439,6 +445,26 @@ def load_config(config_path: str | None = None) -> BotConfig:
         kill_switch_check_interval_sec=_env_float(
             "KILL_SWITCH_CHECK_INTERVAL_SEC",
             float(raw_cfg.get("kill_switch_check_interval_sec", 60.0)),
+        ),
+        reconcile_interval_sec=_env_float(
+            "RECONCILE_INTERVAL_SEC",
+            float(raw_cfg.get("reconcile_interval_sec", 300.0)),
+        ),
+        reconcile_cash_drift_min_usd=_env_float(
+            "RECONCILE_CASH_DRIFT_MIN_USD",
+            float(raw_cfg.get("reconcile_cash_drift_min_usd", 1.0)),
+        ),
+        reconcile_cash_drift_pct=_env_float(
+            "RECONCILE_CASH_DRIFT_PCT",
+            float(raw_cfg.get("reconcile_cash_drift_pct", 0.01)),
+        ),
+        reconcile_dust_shares=_env_float(
+            "RECONCILE_DUST_SHARES",
+            float(raw_cfg.get("reconcile_dust_shares", 0.01)),
+        ),
+        sell_retry_max_attempts=_env_int(
+            "SELL_RETRY_MAX_ATTEMPTS",
+            int(raw_cfg.get("sell_retry_max_attempts", 4)),
         ),
         max_catchup_sec=_env_int(
             "MAX_CATCHUP_SEC", int(raw_cfg.get("max_catchup_sec", 120))

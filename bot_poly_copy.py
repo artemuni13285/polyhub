@@ -449,6 +449,8 @@ class PolyCopyBot:
         )
         self._config_mtime: float | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._critical_order_tasks: set[asyncio.Task[Any]] = set()
+        self._sell_retry_tasks: dict[tuple[str, str], asyncio.Task[Any]] = {}
         self._consecutive_api_errors: int = 0
         self._consecutive_rate_limits: int = 0
         self._rate_limit_backoff_sec: float = 0.0
@@ -466,21 +468,48 @@ class PolyCopyBot:
     def _invalidate_live_usdc_cache(self) -> None:
         self._live_usdc_cache = None
 
-    async def _get_live_usdc_balance(self, *, force: bool = False, cache_ttl_sec: float = 20.0) -> float | None:
-        """Read actual USDC.e wallet balance via ClobExecutor in MICRO_LIVE (cached briefly)."""
+    async def _get_live_usdc_balance(
+        self,
+        *,
+        force: bool = False,
+        cache_ttl_sec: float = 20.0,
+        exact: bool = False,
+    ) -> float | None:
+        """Read actual pUSD / USDC.e wallet balance via ClobExecutor in MICRO_LIVE (cached briefly)."""
         if not self._is_micro_live or self.executor is None:
             return None
         now = time.monotonic()
-        if not force and self._live_usdc_cache is not None and (now - self._live_usdc_cache[0]) < cache_ttl_sec:
+        if not force and not exact and self._live_usdc_cache is not None and (now - self._live_usdc_cache[0]) < cache_ttl_sec:
             return self._live_usdc_cache[1]
         try:
-            bal = await self.executor.get_usdc_balance()
+            try:
+                bal = await self.executor.get_usdc_balance(exact=exact)
+            except TypeError:
+                bal = await self.executor.get_usdc_balance()
             if bal is not None and bal >= 0.0:
                 self._live_usdc_cache = (now, float(bal))
                 return float(bal)
         except Exception as exc:
-            logger.warning("Не удалось прочитать реальный баланс USDC.e в MICRO_LIVE: %s", exc)
+            logger.warning("Не удалось прочитать реальный баланс pUSD/USDC.e в MICRO_LIVE: %s", exc)
         return self._live_usdc_cache[1] if self._live_usdc_cache is not None else None
+
+    async def _run_shielded_order(self, coro: Any) -> Any:
+        """Execute a critical live order+DB commit under asyncio.shield so shutdown waits for it."""
+        task = asyncio.create_task(coro)
+        self._critical_order_tasks.add(task)
+        task.add_done_callback(self._critical_order_tasks.discard)
+        return await asyncio.shield(task)
+
+    async def _resolve_fee_schedule(self, condition_id: str) -> tuple[float | None, float]:
+        """Resolve cached Gamma feeSchedule `(rate, exponent)` for exact CLOB V2/V3 fee calculation."""
+        getter = getattr(self.api, "get_market_fee_schedule", None)
+        if callable(getter) and condition_id:
+            try:
+                rate, exp = await getter(condition_id)
+                return float(rate), float(exp)
+            except Exception as exc:
+                logger.debug("Fee schedule lookup failed for %s: %s", condition_id[:16], exc)
+        return None, 1.0
 
     @property
     def _execution_status_label(self) -> str:
@@ -735,6 +764,26 @@ class PolyCopyBot:
     async def shutdown(self) -> None:
         logger.info("Остановка бота %s...", self.cfg.bot_id)
         self.stop_event.set()
+        if self._critical_order_tasks:
+            logger.info(
+                "Ожидаем завершения %d активных ордеров (asyncio.shield) перед остановкой...",
+                len(self._critical_order_tasks),
+            )
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*list(self._critical_order_tasks), return_exceptions=True),
+                    timeout=20.0,
+                )
+            except asyncio.TimeoutError:
+                logger.critical(
+                    "Таймаут ожидания активных ордеров на shutdown (%d задач остались незавершёнными)!",
+                    len(self._critical_order_tasks),
+                )
+        for retry_task in list(self._sell_retry_tasks.values()):
+            retry_task.cancel()
+        if self._sell_retry_tasks:
+            await asyncio.gather(*list(self._sell_retry_tasks.values()), return_exceptions=True)
+            self._sell_retry_tasks.clear()
         if self._bg_tasks:
             for task in list(self._bg_tasks):
                 task.cancel()
@@ -753,6 +802,10 @@ class PolyCopyBot:
             asyncio.create_task(self.daily_report_loop(), name="daily_report_loop"),
             asyncio.create_task(self.tg.run_polling_loop(self.stop_event), name="telegram_poll"),
         ]
+        if self._is_micro_live:
+            loops.append(
+                asyncio.create_task(self.reconcile_onchain_loop(), name="reconcile_onchain_loop")
+            )
         try:
             await self.stop_event.wait()
         finally:
@@ -2340,98 +2393,194 @@ class PolyCopyBot:
                 )
 
                 executed_live_fill = False
-                if self.executor is not None:
-                    buy_limit_price = (
-                        min(sim.max_allowed_price, sim.worst_ask)
-                        if sim.worst_ask is not None
-                        else sim.vwap_price
-                    )
-                    buy_limit_price = max(0.01, min(0.99, buy_limit_price))
-                    buy_tick = None
-                    try:
-                        if book.get("tick_size") is not None:
-                            buy_tick = float(book["tick_size"])
-                    except (TypeError, ValueError):
-                        buy_tick = None
-                    order_res = await self.executor.place_order(
-                        token_id=token_id,
-                        side="BUY",
-                        price=buy_limit_price,
-                        size_usd=sim.gross_usd,
-                        order_type=self.cfg.live_order_type,
-                        tick_size=buy_tick,
-                        neg_risk=bool(book.get("neg_risk", False)),
-                        book_version=book.get("version"),
-                        market_label=question,
-                        effective_equity_usd=sizing.effective_equity_usd,
-                    )
-                    if order_res.kill_switch_triggered:
-                        await self.db.set_bot_active(
-                            self.cfg.bot_id,
-                            False,
-                            f"kill_switch: {order_res.kill_switch_reason}",
-                        )
-                        logger.error("KILL-SWITCH triggered by CLOB executor: %s", order_res.kill_switch_reason)
-                    if not order_res.ok:
-                        await self.db.record_skip(
-                            bot_id=self.cfg.bot_id,
-                            action=order_res.reason or "SKIP_LIVE_REJECTED",
-                            source_wallet=wallet.address,
-                            tx_hash=tx_hash,
-                            market_question=question,
-                            token_id=token_id,
-                            outcome=outcome,
-                            wallet_price=wallet_price,
-                            sim_price=sim.vwap_price,
-                            slippage_pct=sim.slippage_pct,
-                            size_usd=order_usd,
-                            note=f"clob_{order_res.reason}: {order_res.error}",
-                        )
-                        logger.warning(
-                            "%s [%s] %s (%s): %s",
-                            order_res.reason or "SKIP_LIVE_REJECTED",
-                            wallet.label,
-                            question[:50],
-                            outcome,
-                            order_res.error,
-                        )
-                        return
-                    if not order_res.dry_run and order_res.shares > 0:
-                        executed_live_fill = True
-                        self._invalidate_live_usdc_cache()
-                        exec_price = order_res.fill_price
-                        exec_gross_usd = order_res.filled_usd
-                        exec_shares = order_res.shares
-                        exec_fee_usd = order_res.fee_usd
-                    exec_note = (
-                        f"exec={self._execution_status_label};oid={order_res.order_id};"
-                        f"signed={int(order_res.signed)};{exec_note}"
-                    )
+                committed = False
+                new_cash = 0.0
+                reject_action: str | None = None
+                reject_reason = "ok"
 
-                if executed_live_fill:
-                    # Live CLOB order is already filled on-chain: MUST persist in DB without rounding-cap rollback!
-                    committed, new_cash = await self.db.commit_buy(
-                        bot_id=self.cfg.bot_id,
-                        source_wallet=wallet.address,
-                        tx_hash=tx_hash,
-                        condition_id=condition_id,
-                        market_question=question,
-                        token_id=token_id,
-                        outcome=outcome,
-                        wallet_price=wallet_price,
-                        sim_price=exec_price,
-                        slippage_pct=sim.slippage_pct,
-                        gross_usd=exec_gross_usd,
-                        shares=exec_shares,
-                        fee_usd=exec_fee_usd,
-                        note=exec_note,
-                        execution_status=self._execution_status_label,
-                        event_slug=event_slug,
-                        neg_risk_market_id=neg_risk_market_id,
-                    )
-                    reject_action, reject_reason = None, "ok"
-                else:
-                    committed, new_cash, reject_action, reject_reason = await self.db.commit_buy_atomic(
+                async def _execute_and_commit_buy() -> tuple[bool, bool, float, str | None, str]:
+                    nonlocal exec_price, exec_gross_usd, exec_shares, exec_fee_usd, exec_note, executed_live_fill
+                    pending_id: int | None = None
+                    if self.executor is not None:
+                        buy_limit_price = (
+                            min(sim.max_allowed_price, sim.worst_ask)
+                            if sim.worst_ask is not None
+                            else sim.vwap_price
+                        )
+                        buy_limit_price = max(0.01, min(0.99, buy_limit_price))
+                        buy_tick = None
+                        try:
+                            if book.get("tick_size") is not None:
+                                buy_tick = float(book["tick_size"])
+                        except (TypeError, ValueError):
+                            buy_tick = None
+                        fee_sched_rate, fee_sched_exp = await self._resolve_fee_schedule(condition_id)
+                        if self._is_micro_live:
+                            pending_id = await self.db.create_pending_order(
+                                bot_id=self.cfg.bot_id,
+                                tx_hash=tx_hash,
+                                source_wallet=wallet.address,
+                                condition_id=condition_id,
+                                token_id=token_id,
+                                outcome=outcome,
+                                market_question=question,
+                                side="BUY",
+                                requested_usd=sim.gross_usd,
+                                requested_shares=sim.shares,
+                                limit_price=buy_limit_price,
+                                order_type=self.cfg.live_order_type,
+                                note=f"pre_submit_whale={wallet.label}",
+                            )
+                        try:
+                            order_res = await self.executor.place_order(
+                                token_id=token_id,
+                                side="BUY",
+                                price=buy_limit_price,
+                                size_usd=sim.gross_usd,
+                                order_type=self.cfg.live_order_type,
+                                tick_size=buy_tick,
+                                neg_risk=bool(book.get("neg_risk", False)),
+                                book_version=book.get("version"),
+                                market_label=question,
+                                effective_equity_usd=sizing.effective_equity_usd,
+                                fee_schedule_rate=fee_sched_rate,
+                                fee_schedule_exponent=fee_sched_exp,
+                            )
+                        except TypeError:
+                            # Backwards compatibility with duck-typed test executors without fee_schedule kwargs
+                            order_res = await self.executor.place_order(
+                                token_id=token_id,
+                                side="BUY",
+                                price=buy_limit_price,
+                                size_usd=sim.gross_usd,
+                                order_type=self.cfg.live_order_type,
+                                tick_size=buy_tick,
+                                neg_risk=bool(book.get("neg_risk", False)),
+                                book_version=book.get("version"),
+                                market_label=question,
+                                effective_equity_usd=sizing.effective_equity_usd,
+                            )
+                        if order_res.kill_switch_triggered:
+                            await self._trigger_kill_switch(
+                                f"kill_switch: {order_res.kill_switch_reason}"
+                            )
+                            logger.error("KILL-SWITCH triggered by CLOB executor: %s", order_res.kill_switch_reason)
+                        if not order_res.ok:
+                            if pending_id is not None:
+                                keep_pending = bool(getattr(order_res, "needs_reconcile", False)) or (
+                                    order_res.reason in ("CLOB_ORDER_ERROR", "CLOB_ORDER_PENDING_RECONCILE")
+                                )
+                                await self.db.update_pending_order(
+                                    pending_id,
+                                    status="PENDING_RECONCILE" if keep_pending else "CLOSED_UNFILLED",
+                                    order_id=order_res.order_id,
+                                    note=f"{order_res.reason}: {order_res.error}",
+                                )
+                            await self.db.record_skip(
+                                bot_id=self.cfg.bot_id,
+                                action=order_res.reason or "SKIP_LIVE_REJECTED",
+                                source_wallet=wallet.address,
+                                tx_hash=tx_hash,
+                                market_question=question,
+                                token_id=token_id,
+                                outcome=outcome,
+                                wallet_price=wallet_price,
+                                sim_price=sim.vwap_price,
+                                slippage_pct=sim.slippage_pct,
+                                size_usd=order_usd,
+                                note=f"clob_{order_res.reason}: {order_res.error}",
+                            )
+                            log_fn = (
+                                logger.error
+                                if order_res.reason in ("CLOB_INSUFFICIENT_BALANCE", "CLOB_ORDER_ERROR", "CLOB_ORDER_PENDING_RECONCILE")
+                                else logger.warning
+                            )
+                            log_fn(
+                                "%s [%s] %s (%s): %s",
+                                order_res.reason or "SKIP_LIVE_REJECTED",
+                                wallet.label,
+                                question[:50],
+                                outcome,
+                                order_res.error,
+                            )
+                            return False, False, 0.0, None, "order_not_ok"
+                        if not order_res.dry_run and order_res.shares > 0:
+                            executed_live_fill = True
+                            self._invalidate_live_usdc_cache()
+                            exec_price = order_res.fill_price
+                            exec_gross_usd = order_res.filled_usd
+                            exec_shares = order_res.shares
+                            exec_fee_usd = order_res.fee_usd
+                        fee_src_tag = f";fee_src={order_res.fee_source}" if getattr(order_res, "fee_source", "") else ""
+                        exec_note = (
+                            f"exec={self._execution_status_label};oid={order_res.order_id};"
+                            f"signed={int(order_res.signed)}{fee_src_tag};{exec_note}"
+                        )
+
+                    if executed_live_fill:
+                        # Live CLOB order is already filled on-chain: MUST persist in DB and deduct real CLOB fee from cash!
+                        commit_err = ""
+                        try:
+                            c_ok, c_cash = await self.db.commit_buy(
+                                bot_id=self.cfg.bot_id,
+                                source_wallet=wallet.address,
+                                tx_hash=tx_hash,
+                                condition_id=condition_id,
+                                market_question=question,
+                                token_id=token_id,
+                                outcome=outcome,
+                                wallet_price=wallet_price,
+                                sim_price=exec_price,
+                                slippage_pct=sim.slippage_pct,
+                                gross_usd=exec_gross_usd,
+                                shares=exec_shares,
+                                fee_usd=exec_fee_usd,
+                                note=exec_note,
+                                execution_status=self._execution_status_label,
+                                event_slug=event_slug,
+                                neg_risk_market_id=neg_risk_market_id,
+                                deduct_fee_from_cash=True,
+                            )
+                        except Exception as db_exc:
+                            c_ok, c_cash = False, 0.0
+                            commit_err = str(db_exc)
+
+                        if not c_ok:
+                            oid_str = order_res.order_id if self.executor is not None else ""
+                            crit_msg = (
+                                f"CRITICAL: Live on-chain BUY FILLED (oid={oid_str[:18]}, token={token_id[:14]}, "
+                                f"shares={exec_shares:.4f}, usd=${exec_gross_usd:.2f}, fee=${exec_fee_usd:.4f}) "
+                                f"FAILED TO COMMIT TO DB (tx={tx_hash[:18]}, err={commit_err or 'commit_returned_false'})!"
+                            )
+                            logger.critical(crit_msg)
+                            if pending_id is not None:
+                                await self.db.update_pending_order(
+                                    pending_id,
+                                    status="COMMIT_FAILED",
+                                    order_id=oid_str,
+                                    filled_shares=exec_shares,
+                                    filled_usd=exec_gross_usd,
+                                    fee_usd=exec_fee_usd,
+                                    note=crit_msg[:280],
+                                )
+                            await self._trigger_kill_switch(
+                                f"kill_switch: live_buy_db_commit_failed (oid={oid_str[:16]}, token={token_id[:12]})"
+                            )
+                            return True, False, c_cash, None, "commit_failed"
+
+                        if pending_id is not None:
+                            await self.db.update_pending_order(
+                                pending_id,
+                                status="COMMITTED",
+                                order_id=order_res.order_id if self.executor is not None else "",
+                                filled_shares=exec_shares,
+                                filled_usd=exec_gross_usd,
+                                fee_usd=exec_fee_usd,
+                                note="committed",
+                            )
+                        return True, True, c_cash, None, "ok"
+
+                    c_ok, c_cash, r_act, r_rsn = await self.db.commit_buy_atomic(
                         bot_id=self.cfg.bot_id,
                         source_wallet=wallet.address,
                         tx_hash=tx_hash,
@@ -2455,7 +2604,15 @@ class PolyCopyBot:
                         event_slug=event_slug,
                         neg_risk_market_id=neg_risk_market_id,
                         max_event_exposure_usd=sizing.max_event_exposure_usd,
+                        deduct_fee_from_cash=False,
                     )
+                    return True, c_ok, c_cash, r_act, r_rsn
+
+                proceeded, committed, new_cash, reject_action, reject_reason = await self._run_shielded_order(
+                    _execute_and_commit_buy()
+                )
+                if not proceeded:
+                    return
 
                 if not committed and reject_action:
                     await self.db.record_skip(
@@ -2618,6 +2775,82 @@ class PolyCopyBot:
         # Close completely if whale exited >= 92% (avoid dust)
         return 1.0 if ratio >= 0.92 else max(0.05, ratio)
 
+    def _schedule_sell_retry(
+        self,
+        *,
+        wallet: TrackedWallet,
+        base_tx_hash: str,
+        condition_id: str,
+        token_id: str,
+        outcome: str,
+        question: str,
+        wallet_price: float,
+        whale_sold_shares: float,
+        attempt: int,
+        reason: str,
+    ) -> bool:
+        """Queue a bounded SELL retry with exponential backoff (10s -> 30s -> 60s) on retryable failures."""
+        max_attempts = max(1, int(getattr(self.cfg, "sell_retry_max_attempts", 4) or 1))
+        if self.executor is None or attempt >= max_attempts or self.stop_event.is_set():
+            if self.executor is not None and attempt >= max_attempts:
+                logger.error(
+                    "SELL retry исчерпан (%d/%d) [%s] %s [%s]: %s",
+                    attempt,
+                    max_attempts,
+                    wallet.label,
+                    question[:50],
+                    outcome,
+                    reason,
+                )
+            return False
+
+        key = (wallet.address.lower(), str(token_id))
+        existing = self._sell_retry_tasks.get(key)
+        if existing is not None and not existing.done():
+            return False
+
+        backoffs = tuple(getattr(self.cfg, "sell_retry_backoffs_sec", (10.0, 30.0, 60.0)) or (10.0, 30.0, 60.0))
+        delay_sec = float(backoffs[min(max(0, attempt - 1), len(backoffs) - 1)])
+        next_attempt = attempt + 1
+        logger.warning(
+            "SELL retry %d/%d запланирован через %.1fs [%s] %s [%s]: %s",
+            next_attempt,
+            max_attempts,
+            delay_sec,
+            wallet.label,
+            question[:50],
+            outcome,
+            reason,
+        )
+
+        async def _delayed_retry_runner() -> None:
+            try:
+                await self._sleep_cancelable(delay_sec)
+                if self.stop_event.is_set():
+                    return
+                await self._execute_delayed_sell(
+                    wallet=wallet,
+                    tx_hash=f"{base_tx_hash}:retry{next_attempt}",
+                    condition_id=condition_id,
+                    token_id=token_id,
+                    outcome=outcome,
+                    question=question,
+                    wallet_price=wallet_price,
+                    whale_sold_shares=whale_sold_shares,
+                    attempt=next_attempt,
+                    base_tx_hash=base_tx_hash,
+                )
+            finally:
+                cur = self._sell_retry_tasks.get(key)
+                if cur is asyncio.current_task():
+                    self._sell_retry_tasks.pop(key, None)
+
+        task = asyncio.create_task(_delayed_retry_runner())
+        self._sell_retry_tasks[key] = task
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return True
+
     async def _execute_delayed_sell(
         self,
         wallet: TrackedWallet,
@@ -2628,9 +2861,14 @@ class PolyCopyBot:
         question: str,
         wallet_price: float,
         whale_sold_shares: float,
+        *,
+        attempt: int = 1,
+        base_tx_hash: str | None = None,
     ) -> None:
+        root_tx = base_tx_hash or tx_hash
+        self._in_flight_txs.add(tx_hash)
         try:
-            if self.cfg.reaction_delay_sec > 0.0:
+            if attempt <= 1 and self.cfg.reaction_delay_sec > 0.0:
                 await self._sleep_cancelable(self.cfg.reaction_delay_sec)
             if self.stop_event.is_set():
                 return
@@ -2647,10 +2885,34 @@ class PolyCopyBot:
                 await self._record_api_success()
             except PolymarketAPIError as exc:
                 await self._record_api_error(f"clob_sell:{token_id[:12]}", exc)
+                self._schedule_sell_retry(
+                    wallet=wallet,
+                    base_tx_hash=root_tx,
+                    condition_id=condition_id,
+                    token_id=token_id,
+                    outcome=outcome,
+                    question=question,
+                    wallet_price=wallet_price,
+                    whale_sold_shares=whale_sold_shares,
+                    attempt=attempt,
+                    reason=f"orderbook_api_error: {str(exc)[:100]}",
+                )
                 return
 
             if book is None:
-                logger.warning("SELL пропущен: стакан 404 для %s [%s] (ждём экспирацию)", question[:45], outcome)
+                logger.warning("SELL пропущен: стакан 404 для %s [%s] (ждём экспирацию/retry)", question[:45], outcome)
+                self._schedule_sell_retry(
+                    wallet=wallet,
+                    base_tx_hash=root_tx,
+                    condition_id=condition_id,
+                    token_id=token_id,
+                    outcome=outcome,
+                    question=question,
+                    wallet_price=wallet_price,
+                    whale_sold_shares=whale_sold_shares,
+                    attempt=attempt,
+                    reason="orderbook_404",
+                )
                 return
 
             async with self._trade_lock:
@@ -2707,6 +2969,18 @@ class PolyCopyBot:
                         outcome,
                         sim.reason,
                     )
+                    self._schedule_sell_retry(
+                        wallet=wallet,
+                        base_tx_hash=root_tx,
+                        condition_id=condition_id,
+                        token_id=token_id,
+                        outcome=outcome,
+                        question=question,
+                        wallet_price=wallet_price,
+                        whale_sold_shares=whale_sold_shares,
+                        attempt=attempt,
+                        reason=f"empty_bids ({sim.reason})",
+                    )
                     return
 
                 allow_sell, slip_warn, slip_note = evaluate_sell_slippage(
@@ -2747,93 +3021,242 @@ class PolyCopyBot:
                 exec_fee_usd = sim.fee_usd
                 exec_net_usd = sim.net_usd
                 note_parts = [f"ratio={min(1.0, sim.shares_sold / pos.shares):.2%}", sell_plan.reason, sim.reason]
+                if attempt > 1:
+                    note_parts.append(f"retry_attempt={attempt}")
                 if slip_note:
                     note_parts.append(slip_note)
 
-                if self.executor is not None:
-                    sell_limit_price = max(0.01, min(0.99, sim.worst_bid or sim.vwap_price))
-                    sell_tick = None
-                    try:
-                        if book.get("tick_size") is not None:
-                            sell_tick = float(book["tick_size"])
-                    except (TypeError, ValueError):
+                async def _execute_and_commit_sell() -> tuple[bool, bool, float, float, float, float, str | None]:
+                    nonlocal exec_sell_price, exec_sell_shares, exec_gross_usd, exec_fee_usd, exec_net_usd
+                    pending_id: int | None = None
+                    executed_live_sell = False
+                    sell_oid = ""
+                    retry_reason: str | None = None
+
+                    if self.executor is not None:
+                        sell_limit_price = max(0.01, min(0.99, sim.worst_bid or sim.vwap_price))
                         sell_tick = None
-                    sell_res = await self.executor.place_order(
-                        token_id=token_id,
-                        side="SELL",
-                        price=sell_limit_price,
-                        size_usd=sim.gross_usd,
-                        shares=sim.shares_sold,
-                        order_type="FAK",
-                        tick_size=sell_tick,
-                        neg_risk=bool(book.get("neg_risk", False)),
-                        book_version=book.get("version"),
-                        market_label=pos.market_question,
+                        try:
+                            if book.get("tick_size") is not None:
+                                sell_tick = float(book["tick_size"])
+                        except (TypeError, ValueError):
+                            sell_tick = None
+                        fee_sched_rate, fee_sched_exp = await self._resolve_fee_schedule(condition_id)
+                        if self._is_micro_live:
+                            pending_id = await self.db.create_pending_order(
+                                bot_id=self.cfg.bot_id,
+                                tx_hash=tx_hash,
+                                source_wallet=wallet.address,
+                                condition_id=condition_id,
+                                token_id=token_id,
+                                outcome=pos.outcome,
+                                market_question=pos.market_question,
+                                side="SELL",
+                                requested_usd=sim.gross_usd,
+                                requested_shares=sim.shares_sold,
+                                limit_price=sell_limit_price,
+                                order_type="FAK",
+                                note=f"pre_submit_sell_attempt={attempt}",
+                            )
+                        try:
+                            sell_res = await self.executor.place_order(
+                                token_id=token_id,
+                                side="SELL",
+                                price=sell_limit_price,
+                                size_usd=sim.gross_usd,
+                                shares=sim.shares_sold,
+                                order_type="FAK",
+                                tick_size=sell_tick,
+                                neg_risk=bool(book.get("neg_risk", False)),
+                                book_version=book.get("version"),
+                                market_label=pos.market_question,
+                                fee_schedule_rate=fee_sched_rate,
+                                fee_schedule_exponent=fee_sched_exp,
+                            )
+                        except TypeError:
+                            sell_res = await self.executor.place_order(
+                                token_id=token_id,
+                                side="SELL",
+                                price=sell_limit_price,
+                                size_usd=sim.gross_usd,
+                                shares=sim.shares_sold,
+                                order_type="FAK",
+                                tick_size=sell_tick,
+                                neg_risk=bool(book.get("neg_risk", False)),
+                                book_version=book.get("version"),
+                                market_label=pos.market_question,
+                            )
+                        sell_oid = sell_res.order_id
+                        if sell_res.kill_switch_triggered:
+                            await self._trigger_kill_switch(
+                                f"kill_switch: {sell_res.kill_switch_reason}"
+                            )
+                        if not sell_res.ok:
+                            if pending_id is not None:
+                                keep_pending = bool(getattr(sell_res, "needs_reconcile", False)) or (
+                                    sell_res.reason in ("CLOB_ORDER_ERROR", "CLOB_ORDER_PENDING_RECONCILE")
+                                )
+                                await self.db.update_pending_order(
+                                    pending_id,
+                                    status="PENDING_RECONCILE" if keep_pending else "CLOSED_UNFILLED",
+                                    order_id=sell_res.order_id,
+                                    note=f"{sell_res.reason}: {sell_res.error}",
+                                )
+                            await self.db.record_skip(
+                                bot_id=self.cfg.bot_id,
+                                action=sell_res.reason or "SKIP_SELL_REJECTED",
+                                source_wallet=wallet.address,
+                                tx_hash=tx_hash,
+                                market_question=pos.market_question,
+                                token_id=token_id,
+                                outcome=pos.outcome,
+                                wallet_price=wallet_price,
+                                sim_price=sim.vwap_price,
+                                slippage_pct=sim.slippage_pct,
+                                size_usd=sim.gross_usd,
+                                note=f"clob_sell_{sell_res.reason}: {sell_res.error}",
+                            )
+                            if sell_res.reason == "CLOB_INSUFFICIENT_BALANCE":
+                                logger.error(
+                                    "CLOB_INSUFFICIENT_BALANCE on SELL [%s] %s [%s]: %s",
+                                    wallet.label,
+                                    pos.market_question[:50],
+                                    pos.outcome,
+                                    sell_res.error,
+                                )
+                            elif sell_res.reason in ("SKIP_FOK_UNFILLED", "CLOB_ORDER_ERROR", "CLOB_ORDER_PENDING_RECONCILE"):
+                                retry_reason = f"{sell_res.reason}: {sell_res.error[:80]}"
+                            return False, False, 0.0, 0.0, 0.0, 0.0, retry_reason
+
+                        if not sell_res.dry_run and sell_res.shares > 0:
+                            executed_live_sell = True
+                            self._invalidate_live_usdc_cache()
+                            exec_sell_price = sell_res.fill_price
+                            exec_sell_shares = sell_res.shares
+                            exec_gross_usd = sell_res.filled_usd
+                            exec_fee_usd = sell_res.fee_usd
+                            exec_net_usd = max(0.0, exec_gross_usd - exec_fee_usd)
+                        fee_src_tag = f";fee_src={sell_res.fee_source}" if getattr(sell_res, "fee_source", "") else ""
+                        note_parts.insert(0, f"exec={self._execution_status_label};oid={sell_res.order_id}{fee_src_tag}")
+
+                    actual_fraction = min(1.0, exec_sell_shares / pos.shares)
+                    remaining_shares = max(0.0, pos.shares - exec_sell_shares)
+                    try:
+                        book_min_size = float(book.get("min_order_size") or 0.0)
+                    except (TypeError, ValueError):
+                        book_min_size = 0.0
+                    dust_floor = max(float(getattr(self.cfg, "reconcile_dust_shares", 0.01) or 0.01), 0.01)
+                    # P1-4: Close dust residuals (< 0.01 share, e.g. 15.8333 -> 15.83 leaves 0.0033)
+                    # or unsellable sub-min_order_size remainder on a full-exit SELL so it never blocks whale slots!
+                    min_sellable = max(
+                        dust_floor,
+                        book_min_size,
+                        float(self.cfg.min_sell_shares or 0.0) if self.executor is not None else 0.0,
                     )
-                    if sell_res.kill_switch_triggered:
-                        await self.db.set_bot_active(
-                            self.cfg.bot_id,
-                            False,
-                            f"kill_switch: {sell_res.kill_switch_reason}",
-                        )
-                    if not sell_res.ok:
-                        await self.db.record_skip(
+                    is_dust_rem = remaining_shares < dust_floor
+                    is_unsellable_rem = (
+                        self.executor is not None
+                        and remaining_shares < min_sellable
+                        and (sell_plan.close_completely or sell_ratio >= 0.999)
+                    )
+                    close_completely = is_dust_rem or is_unsellable_rem or (
+                        (sell_plan.close_completely or sell_ratio >= 0.999)
+                        and exec_sell_shares >= pos.shares - dust_floor
+                    )
+                    if close_completely and remaining_shares > 1e-6:
+                        note_parts.append(f"dust_closed_rem={remaining_shares:.4f}sh")
+                    cost_basis_sold = pos.cost_usd if close_completely else (pos.cost_usd * actual_fraction)
+
+                    commit_err = ""
+                    try:
+                        c_ok, c_pnl, c_cash = await self.db.commit_sell(
                             bot_id=self.cfg.bot_id,
-                            action=sell_res.reason or "SKIP_SELL_REJECTED",
+                            position_id=pos.id,
                             source_wallet=wallet.address,
                             tx_hash=tx_hash,
                             market_question=pos.market_question,
                             token_id=token_id,
                             outcome=pos.outcome,
                             wallet_price=wallet_price,
-                            sim_price=sim.vwap_price,
+                            sim_price=exec_sell_price,
                             slippage_pct=sim.slippage_pct,
-                            size_usd=sim.gross_usd,
-                            note=f"clob_sell_{sell_res.reason}: {sell_res.error}",
+                            shares_sold=exec_sell_shares,
+                            gross_proceeds_usd=exec_gross_usd,
+                            net_proceeds_usd=exec_net_usd,
+                            fee_usd=exec_fee_usd,
+                            cost_basis_sold=cost_basis_sold,
+                            close_completely=close_completely,
+                            note="; ".join(p for p in note_parts if p),
+                            execution_status=self._execution_status_label,
                         )
-                        return
-                    if not sell_res.dry_run and sell_res.shares > 0:
-                        self._invalidate_live_usdc_cache()
-                        exec_sell_price = sell_res.fill_price
-                        exec_sell_shares = sell_res.shares
-                        exec_gross_usd = sell_res.filled_usd
-                        exec_fee_usd = sell_res.fee_usd
-                        exec_net_usd = max(0.0, exec_gross_usd - exec_fee_usd)
-                    note_parts.insert(0, f"exec={self._execution_status_label};oid={sell_res.order_id}")
+                    except Exception as db_exc:
+                        c_ok, c_pnl, c_cash = False, 0.0, 0.0
+                        commit_err = str(db_exc)
 
-                actual_fraction = min(1.0, exec_sell_shares / pos.shares)
-                close_completely = (pos.shares - exec_sell_shares <= 1e-5) or (
-                    (sell_plan.close_completely or sell_ratio >= 0.999)
-                    and exec_sell_shares >= pos.shares - 1e-5
-                )
-                cost_basis_sold = pos.cost_usd if close_completely else (pos.cost_usd * actual_fraction)
+                    if executed_live_sell and not c_ok:
+                        crit_msg = (
+                            f"CRITICAL: Live on-chain SELL FILLED (oid={sell_oid[:18]}, token={token_id[:14]}, "
+                            f"shares={exec_sell_shares:.4f}, net=${exec_net_usd:.2f}, fee=${exec_fee_usd:.4f}) "
+                            f"FAILED TO COMMIT TO DB (tx={tx_hash[:18]}, err={commit_err or 'commit_returned_false'})!"
+                        )
+                        logger.critical(crit_msg)
+                        if pending_id is not None:
+                            await self.db.update_pending_order(
+                                pending_id,
+                                status="COMMIT_FAILED",
+                                order_id=sell_oid,
+                                filled_shares=exec_sell_shares,
+                                filled_usd=exec_gross_usd,
+                                fee_usd=exec_fee_usd,
+                                note=crit_msg[:280],
+                            )
+                        await self._trigger_kill_switch(
+                            f"kill_switch: live_sell_db_commit_failed (oid={sell_oid[:16]}, token={token_id[:12]})"
+                        )
+                        return True, False, 0.0, c_cash, actual_fraction, cost_basis_sold, None
 
-                committed, pnl_usd, new_cash = await self.db.commit_sell(
-                    bot_id=self.cfg.bot_id,
-                    position_id=pos.id,
-                    source_wallet=wallet.address,
-                    tx_hash=tx_hash,
-                    market_question=pos.market_question,
-                    token_id=token_id,
-                    outcome=pos.outcome,
-                    wallet_price=wallet_price,
-                    sim_price=exec_sell_price,
-                    slippage_pct=sim.slippage_pct,
-                    shares_sold=exec_sell_shares,
-                    gross_proceeds_usd=exec_gross_usd,
-                    net_proceeds_usd=exec_net_usd,
-                    fee_usd=exec_fee_usd,
-                    cost_basis_sold=cost_basis_sold,
-                    close_completely=close_completely,
-                    note="; ".join(p for p in note_parts if p),
-                    execution_status=self._execution_status_label,
-                )
+                    if pending_id is not None:
+                        await self.db.update_pending_order(
+                            pending_id,
+                            status="COMMITTED" if c_ok else "CLOSED_UNFILLED",
+                            order_id=sell_oid,
+                            filled_shares=exec_sell_shares,
+                            filled_usd=exec_gross_usd,
+                            fee_usd=exec_fee_usd,
+                            note="committed" if c_ok else "not_committed",
+                        )
+                    return True, c_ok, c_pnl, c_cash, actual_fraction, cost_basis_sold, None
+
+                (
+                    proceeded,
+                    committed,
+                    pnl_usd,
+                    new_cash,
+                    actual_fraction,
+                    cost_basis_sold,
+                    retry_reason,
+                ) = await self._run_shielded_order(_execute_and_commit_sell())
+                if not proceeded:
+                    if retry_reason:
+                        self._schedule_sell_retry(
+                            wallet=wallet,
+                            base_tx_hash=root_tx,
+                            condition_id=condition_id,
+                            token_id=token_id,
+                            outcome=outcome,
+                            question=question,
+                            wallet_price=wallet_price,
+                            whale_sold_shares=whale_sold_shares,
+                            attempt=attempt,
+                            reason=retry_reason,
+                        )
+                    return
 
                 if committed:
                     pnl_pct = (pnl_usd / cost_basis_sold * 100.0) if cost_basis_sold > 0 else 0.0
                     logger.info(
                         "EXECUTED SELL [%s] %s [%s]: %.0f%% pos, whale=$%.4f -> exec=$%.4f (%+.2f%%) "
-                        "shares=%.2f net=$%.2f pnl=%+.2f$ cash=$%.2f",
+                        "shares=%.2f net=$%.2f fee=$%.4f pnl=%+.2f$ cash=$%.2f",
                         wallet.label,
                         pos.market_question[:50],
                         pos.outcome,
@@ -2843,6 +3266,7 @@ class PolyCopyBot:
                         sim.slippage_pct,
                         exec_sell_shares,
                         exec_net_usd,
+                        exec_fee_usd,
                         pnl_usd,
                         new_cash,
                     )
@@ -3052,6 +3476,306 @@ class PolyCopyBot:
             except Exception as exc:
                 logger.warning("Ошибка в kill_switch_loop: %s", exc)
             await self._sleep_cancelable(self.cfg.kill_switch_check_interval_sec)
+
+    # ------------------------------------------------------------------
+    # Loop 3b: Periodic On-Chain & Data API Reconciliation (P1-2 + P0-2)
+    # ------------------------------------------------------------------
+    async def reconcile_onchain_loop(self) -> None:
+        logger.info(
+            "Запущена фоновая сверка on-chain/CLOB (интервал %.0f сек, порог дрейфа max($%.2f, %.1f%%))",
+            self.cfg.reconcile_interval_sec,
+            self.cfg.reconcile_cash_drift_min_usd,
+            self.cfg.reconcile_cash_drift_pct * 100.0,
+        )
+        # First pass runs shortly after startup so drift/ghosts are detected immediately
+        await self._sleep_cancelable(20.0)
+        while not self.stop_event.is_set():
+            try:
+                await self.reconcile_onchain_state()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.warning("Ошибка в reconcile_onchain_loop: %s", exc)
+            await self._sleep_cancelable(self.cfg.reconcile_interval_sec)
+
+    async def _reconcile_pending_orders(
+        self,
+        onchain_active_by_tok: dict[str, dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Inspect unresolved `pending_orders` via CLOB get_order/cancel/open_orders & on-chain state."""
+        unresolved_alerts: list[dict[str, Any]] = []
+        pending_rows = await self.db.get_pending_orders(
+            self.cfg.bot_id, statuses=("PENDING_RECONCILE", "COMMIT_FAILED")
+        )
+        if not pending_rows or self.executor is None:
+            return unresolved_alerts
+
+        open_orders = await self.executor.get_open_orders()
+        open_order_ids = {
+            str(o.get("id") or o.get("orderID") or o.get("order_id") or "")
+            for o in open_orders
+            if isinstance(o, dict)
+        }
+
+        for row in pending_rows:
+            pid = int(row["id"])
+            st = str(row.get("status") or "")
+            oid = str(row.get("order_id") or "").strip()
+            tok = str(row.get("token_id") or "").strip()
+            side = str(row.get("side") or "").upper()
+
+            if st == "COMMIT_FAILED":
+                unresolved_alerts.append(row)
+                continue
+
+            if oid:
+                if oid in open_order_ids:
+                    await self.executor.cancel_order(oid)
+                recon = await self.executor.reconcile_fill(oid)
+                if recon.ok and recon.filled_shares > 0.0:
+                    await self.db.update_pending_order(
+                        pid,
+                        status="COMMIT_FAILED",
+                        order_id=oid,
+                        filled_shares=recon.filled_shares,
+                        filled_usd=recon.filled_usd,
+                        note=f"reconcile_found_uncommitted_fill ({recon.filled_shares:.4f}sh)",
+                    )
+                    unresolved_alerts.append({**row, "status": "COMMIT_FAILED", "filled_shares": recon.filled_shares})
+                    continue
+                if recon.ok and recon.filled_shares <= 0.0 and oid not in open_order_ids:
+                    await self.db.update_pending_order(
+                        pid,
+                        status="CLOSED_UNFILLED",
+                        order_id=oid,
+                        note=f"reconciled_zero_fill (status={recon.status})",
+                    )
+                    continue
+
+            # No order_id (e.g. network timeout during POST /order): cross-check open orders & on-chain position
+            tok_open_on_clob = any(
+                isinstance(o, dict) and str(o.get("asset_id") or o.get("token_id") or "") == tok
+                for o in open_orders
+            )
+            if tok_open_on_clob:
+                for o in open_orders:
+                    if isinstance(o, dict) and str(o.get("asset_id") or o.get("token_id") or "") == tok:
+                        found_oid = str(o.get("id") or o.get("orderID") or o.get("order_id") or "")
+                        if found_oid:
+                            await self.executor.cancel_order(found_oid)
+                continue
+
+            if side == "BUY" and tok in onchain_active_by_tok:
+                # Token exists on-chain; check whether DB already tracks it
+                db_open = await self.db.get_open_positions(self.cfg.bot_id)
+                if not any(p.token_id == tok for p in db_open):
+                    unresolved_alerts.append(row)
+                else:
+                    await self.db.update_pending_order(
+                        pid,
+                        status="COMMITTED",
+                        note="reconciled_present_in_db",
+                    )
+            else:
+                await self.db.update_pending_order(
+                    pid,
+                    status="CLOSED_UNFILLED",
+                    note="reconciled_absent_onchain_and_open_orders",
+                )
+        return unresolved_alerts
+
+    async def reconcile_onchain_state(
+        self,
+        *,
+        allow_resolve_catchup: bool = True,
+    ) -> dict[str, Any]:
+        """Compare live CLOB pUSD + Data API `/v2/positions` against `live_copy.db` (P1-2 + P0-2).
+
+        Triggers `CRITICAL` + `kill_switch: reconcile_drift` on:
+        - Any ghost on-chain position (`current_size >= 0.01`, `redeemable=False`) absent in DB `OPEN`.
+        - Cash drift `|(pUSD + redeemable_usd) - DB cash| > max($1.00, 1% of equity)`.
+        - Any unresolved `COMMIT_FAILED` live fill in `pending_orders`.
+        """
+        if not self._is_micro_live or self.executor is None:
+            return {"ok": True, "skipped": True, "reason": "not_micro_live"}
+
+        if self._in_flight_txs or self._critical_order_tasks:
+            return {"ok": True, "skipped": True, "reason": "in_flight_orders"}
+
+        funder = (
+            self.executor.credentials.funder_address or self.executor.credentials.wallet_address
+        ).strip().lower()
+        if not funder:
+            return {"ok": False, "skipped": True, "reason": "missing_funder_address"}
+
+        dust_floor = max(float(getattr(self.cfg, "reconcile_dust_shares", 0.01) or 0.01), 0.01)
+
+        async def _fetch_snapshot() -> tuple[float | None, list[dict[str, Any]], BotState | None, list[Position]]:
+            pusd = await self._get_live_usdc_balance(force=True, exact=True)
+            onchain_rows, _ = await self.api.get_user_positions(
+                user=funder,
+                status="OPEN",
+                limit=100,
+            )
+            async with self._trade_lock:
+                st = await self.db.get_bot_state(self.cfg.bot_id)
+                db_open = await self.db.get_open_positions(self.cfg.bot_id)
+            return pusd, onchain_rows, st, db_open
+
+        clob_pusd, onchain_rows, state, db_open = await _fetch_snapshot()
+        if state is None or clob_pusd is None:
+            logger.warning(
+                "reconcile_onchain_state пропущена: state=%s clob_pusd=%s",
+                state is not None,
+                clob_pusd,
+            )
+            return {"ok": False, "skipped": True, "reason": "missing_balance_or_state"}
+
+        # Abort check if a trade entered flight during network I/O
+        if self._in_flight_txs or self._critical_order_tasks:
+            return {"ok": True, "skipped": True, "reason": "in_flight_orders_during_fetch"}
+
+        def _partition_onchain(rows: list[dict[str, Any]]) -> tuple[dict[str, dict[str, Any]], float]:
+            active: dict[str, dict[str, Any]] = {}
+            redeem_val = 0.0
+            for p in rows:
+                if not isinstance(p, dict):
+                    continue
+                tok = str(p.get("token_id") or "").strip()
+                sz = float(p.get("current_size") or 0.0)
+                is_red = bool(p.get("redeemable", False)) or str(p.get("status") or "").upper() == "REDEEMABLE"
+                if is_red:
+                    val = float(p.get("current_value") or 0.0)
+                    if val > 0.0:
+                        redeem_val += val
+                    continue
+                if tok and sz >= dust_floor:
+                    active[tok] = p
+            return active, round(redeem_val, 6)
+
+        onchain_active, redeemable_usd = _partition_onchain(onchain_rows)
+
+        # If a market just resolved & auto-redeemed before resolution_loop caught it, run one catch-up pass!
+        db_by_tok = {p.token_id: p for p in db_open}
+        missing_onchain = [p for p in db_open if p.token_id not in onchain_active and p.shares >= dust_floor]
+        open_cost_usd = sum(p.cost_usd for p in db_open)
+        equity_est = max(state.cash_usd + open_cost_usd, clob_pusd)
+        drift_limit = max(
+            float(self.cfg.reconcile_cash_drift_min_usd),
+            equity_est * float(self.cfg.reconcile_cash_drift_pct),
+        )
+        raw_drift = (clob_pusd + redeemable_usd) - state.cash_usd
+
+        if allow_resolve_catchup and (missing_onchain or abs(raw_drift) > drift_limit):
+            resolved_now = await self.check_resolutions_once()
+            if resolved_now > 0:
+                clob_pusd, onchain_rows, state, db_open = await _fetch_snapshot()
+                if state is None or clob_pusd is None:
+                    return {"ok": False, "skipped": True, "reason": "post_resolve_fetch_failed"}
+                onchain_active, redeemable_usd = _partition_onchain(onchain_rows)
+                db_by_tok = {p.token_id: p for p in db_open}
+                open_cost_usd = sum(p.cost_usd for p in db_open)
+                equity_est = max(state.cash_usd + open_cost_usd, clob_pusd)
+                drift_limit = max(
+                    float(self.cfg.reconcile_cash_drift_min_usd),
+                    equity_est * float(self.cfg.reconcile_cash_drift_pct),
+                )
+                raw_drift = (clob_pusd + redeemable_usd) - state.cash_usd
+
+        # Reconcile pending_orders journal
+        unresolved_pending = await self._reconcile_pending_orders(onchain_active)
+
+        # Detect ghost on-chain positions (active on-chain >= 0.01 share, redeemable=False, NOT in DB OPEN)
+        ghost_positions: list[dict[str, Any]] = []
+        min_sellable_sh = float(self.cfg.min_sell_shares or 5.0)
+        for tok, p in onchain_active.items():
+            if tok not in db_by_tok:
+                cur_sz = float(p.get("current_size") or 0.0)
+                if cur_sz < min_sellable_sh:
+                    # Exclude verified unsellable sub-min_order_size dust left after a completed SELL
+                    cur_dust = await self.db.conn.execute(
+                        """
+                        SELECT 1 FROM trades_log
+                         WHERE bot_id = ? AND action = 'SELL' AND token_id = ?
+                           AND note LIKE '%dust_closed_rem=%'
+                         LIMIT 1
+                        """,
+                        (self.cfg.bot_id, tok),
+                    )
+                    if await cur_dust.fetchone() is not None:
+                        continue
+                ghost_positions.append(
+                    {
+                        "token_id": tok,
+                        "title": str(p.get("title") or "")[:50],
+                        "outcome": str(p.get("outcome") or ""),
+                        "current_size": cur_sz,
+                        "current_value": float(p.get("current_value") or 0.0),
+                    }
+                )
+
+        acct = await self.db.check_accounting_invariant(self.cfg.bot_id)
+        cash_drift_exceeded = abs(raw_drift) > drift_limit + 1e-9
+
+        problems: list[str] = []
+        if ghost_positions:
+            g_desc = ", ".join(
+                f"{g['title'][:28]}[{g['outcome']}]={g['current_size']:.2f}sh" for g in ghost_positions[:3]
+            )
+            problems.append(f"ghost_positions={len(ghost_positions)} ({g_desc})")
+        if cash_drift_exceeded:
+            problems.append(
+                f"cash_drift={raw_drift:+.2f}$ (pUSD=${clob_pusd:.2f}+red=${redeemable_usd:.2f} vs "
+                f"DB=${state.cash_usd:.2f}, limit=${drift_limit:.2f})"
+            )
+        if unresolved_pending:
+            problems.append(f"unresolved_pending_orders={len(unresolved_pending)}")
+
+        result = {
+            "ok": not problems,
+            "clob_pusd": clob_pusd,
+            "redeemable_usd": redeemable_usd,
+            "db_cash_usd": state.cash_usd,
+            "cash_drift_usd": round(raw_drift, 6),
+            "drift_limit_usd": round(drift_limit, 4),
+            "onchain_open_count": len(onchain_active),
+            "db_open_count": len(db_open),
+            "ghost_positions": ghost_positions,
+            "unresolved_pending": len(unresolved_pending),
+            "accounting": acct,
+            "problems": problems,
+        }
+
+        if problems:
+            detail = "; ".join(problems)
+            logger.critical(
+                "RECONCILE_DRIFT [%s]: %s | onchain_open=%d db_open=%d accounting_ok=%s (diff=%+.4f$)",
+                self.cfg.bot_id,
+                detail,
+                len(onchain_active),
+                len(db_open),
+                acct.get("accounting_ok"),
+                float(acct.get("diff_usd") or 0.0),
+            )
+            if state.is_active:
+                await self._trigger_kill_switch(f"kill_switch: reconcile_drift ({detail})")
+            return result
+
+        logger.info(
+            "RECONCILE_OK [%s]: pUSD=$%.2f + redeemable=$%.2f vs DB_cash=$%.2f (delta=%+.4f$, limit=$%.2f) | "
+            "open_pos: onchain=%d db=%d (ghosts=0) | accounting_ok=%s (diff=%+.4f$)",
+            self.cfg.bot_id,
+            clob_pusd,
+            redeemable_usd,
+            state.cash_usd,
+            raw_drift,
+            drift_limit,
+            len(onchain_active),
+            len(db_open),
+            acct.get("accounting_ok"),
+            float(acct.get("diff_usd") or 0.0),
+        )
+        return result
 
     # ------------------------------------------------------------------
     # Loop 4: Daily 22:00 Summary Report

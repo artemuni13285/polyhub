@@ -257,6 +257,7 @@ class PolymarketClient:
         self._client: httpx.AsyncClient | None = None
         self._end_date_cache: dict[str, tuple[float, str | None]] = {}
         self._event_meta_cache: dict[str, tuple[float, tuple[str, str]]] = {}
+        self._fee_schedule_cache: dict[str, tuple[float, tuple[float, float]]] = {}
 
     async def __aenter__(self) -> PolymarketClient:
         await self.start()
@@ -508,6 +509,8 @@ class PolymarketClient:
         end_date: str | None = None
         event_slug = ""
         neg_risk_id = ""
+        fee_rate = 0.01
+        fee_exp = 1.0
         if isinstance(market, dict):
             raw = market.get("endDate") or market.get("endDateIso") or market.get("end_date_iso")
             if raw:
@@ -523,8 +526,20 @@ class PolymarketClient:
             if not event_slug:
                 event_slug = str(market.get("eventSlug") or market.get("event_slug") or "").strip().lower()
             neg_risk_id = str(market.get("negRiskMarketID") or market.get("neg_risk_market_id") or "").strip().lower()
+            fs = market.get("feeSchedule")
+            if isinstance(fs, dict):
+                try:
+                    if fs.get("rate") is not None:
+                        fee_rate = max(0.0, float(fs["rate"]))
+                    if fs.get("exponent") is not None:
+                        fee_exp = max(0.5, float(fs["exponent"]))
+                except (TypeError, ValueError):
+                    pass
+            elif market.get("feesEnabled") is False:
+                fee_rate = 0.0
         self._end_date_cache[cid] = (now, end_date)
         self._event_meta_cache[cid] = (now, (event_slug, neg_risk_id))
+        self._fee_schedule_cache[cid] = (now, (fee_rate, fee_exp))
         return end_date
 
     async def get_market_event_meta(
@@ -543,6 +558,23 @@ class PolymarketClient:
         await self.get_market_end_date(condition_id, cache_ttl_sec=cache_ttl_sec)
         cached2 = self._event_meta_cache.get(cid)
         return cached2[1] if cached2 is not None else ("", "")
+
+    async def get_market_fee_schedule(
+        self,
+        condition_id: str,
+        cache_ttl_sec: float = 1800.0,
+    ) -> tuple[float, float]:
+        """Fetch and cache `(rate, exponent)` from Gamma `feeSchedule` (e.g. (0.01, 1.0) crypto, (0.05, 1.0) sports)."""
+        cid = (condition_id or "").strip().lower()
+        if not cid:
+            return 0.01, 1.0
+        now = time.monotonic()
+        cached = self._fee_schedule_cache.get(cid)
+        if cached is not None and (now - cached[0]) < cache_ttl_sec:
+            return cached[1]
+        await self.get_market_end_date(condition_id, cache_ttl_sec=cache_ttl_sec)
+        cached2 = self._fee_schedule_cache.get(cid)
+        return cached2[1] if cached2 is not None else (0.01, 1.0)
 
     async def get_active_markets(self, limit: int = 5) -> list[dict[str, Any]]:
         payload = await self._get_json(

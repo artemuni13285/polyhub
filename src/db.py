@@ -54,6 +54,7 @@ class Position:
     buy_count: int = 1
     event_slug: str = ""
     neg_risk_market_id: str = ""
+    entry_fee_usd: float = 0.0
 
 
 SCHEMA_SQL = """
@@ -92,7 +93,8 @@ CREATE TABLE IF NOT EXISTS positions (
     closed_at TEXT,
     buy_count INTEGER NOT NULL DEFAULT 1,
     event_slug TEXT NOT NULL DEFAULT '',
-    neg_risk_market_id TEXT NOT NULL DEFAULT ''
+    neg_risk_market_id TEXT NOT NULL DEFAULT '',
+    entry_fee_usd REAL NOT NULL DEFAULT 0.0
 );
 
 CREATE INDEX IF NOT EXISTS idx_positions_bot_status
@@ -129,6 +131,33 @@ CREATE INDEX IF NOT EXISTS idx_trades_log_bot_ts
 
 CREATE INDEX IF NOT EXISTS idx_trades_log_bot_action
     ON trades_log (bot_id, action);
+
+CREATE TABLE IF NOT EXISTS pending_orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bot_id TEXT NOT NULL,
+    tx_hash TEXT NOT NULL,
+    source_wallet TEXT NOT NULL,
+    condition_id TEXT NOT NULL,
+    token_id TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    market_question TEXT NOT NULL,
+    side TEXT NOT NULL,
+    requested_usd REAL NOT NULL,
+    requested_shares REAL NOT NULL,
+    limit_price REAL NOT NULL,
+    order_type TEXT NOT NULL,
+    order_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'PENDING_RECONCILE',
+    filled_shares REAL NOT NULL DEFAULT 0.0,
+    filled_usd REAL NOT NULL DEFAULT 0.0,
+    fee_usd REAL NOT NULL DEFAULT 0.0,
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_pending_orders_bot_status
+    ON pending_orders (bot_id, status);
 """
 
 
@@ -188,6 +217,10 @@ class SimDatabase:
         if "neg_risk_market_id" not in pcols:
             await self._conn.execute(
                 "ALTER TABLE positions ADD COLUMN neg_risk_market_id TEXT NOT NULL DEFAULT '';"
+            )
+        if "entry_fee_usd" not in pcols:
+            await self._conn.execute(
+                "ALTER TABLE positions ADD COLUMN entry_fee_usd REAL NOT NULL DEFAULT 0.0;"
             )
         await self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_positions_bot_event_status ON positions (bot_id, event_slug, status);"
@@ -513,6 +546,7 @@ class SimDatabase:
         buy_cnt = int(row["buy_count"]) if "buy_count" in keys and row["buy_count"] is not None else 1
         ev_slug = str(row["event_slug"] or "") if "event_slug" in keys else ""
         nrm_id = str(row["neg_risk_market_id"] or "") if "neg_risk_market_id" in keys else ""
+        entry_fee = float(row["entry_fee_usd"] or 0.0) if "entry_fee_usd" in keys else 0.0
         return Position(
             id=int(row["id"]),
             bot_id=row["bot_id"],
@@ -530,6 +564,7 @@ class SimDatabase:
             buy_count=buy_cnt,
             event_slug=ev_slug,
             neg_risk_market_id=nrm_id,
+            entry_fee_usd=entry_fee,
         )
 
     async def get_open_positions(self, bot_id: str) -> list[Position]:
@@ -719,6 +754,170 @@ class SimDatabase:
         row = await cur.fetchone()
         return float(row["total"]) if row else 0.0
 
+    async def get_total_open_entry_fees(self, bot_id: str) -> float:
+        """Sum upfront CLOB entry fees paid on top of cost_usd for currently OPEN positions."""
+        cur = await self.conn.execute(
+            """
+            SELECT COALESCE(SUM(COALESCE(entry_fee_usd, 0.0)), 0.0) AS total
+              FROM positions
+             WHERE bot_id = ? AND status = 'OPEN'
+            """,
+            (bot_id,),
+        )
+        row = await cur.fetchone()
+        return float(row["total"]) if row else 0.0
+
+    async def check_accounting_invariant(
+        self,
+        bot_id: str,
+        *,
+        tolerance: float = 0.02,
+    ) -> dict[str, Any]:
+        """Verify exact accounting invariant:
+        ``initial_balance_usd + realized_net_usd == cash_usd + open_cost_usd + open_entry_fees_usd``.
+        """
+        state = await self.get_bot_state(bot_id)
+        if state is None:
+            return {
+                "accounting_ok": False,
+                "reason": "missing_bot_state",
+                "diff_usd": 0.0,
+            }
+        open_cost = await self.get_total_open_cost(bot_id)
+        open_entry_fees = await self.get_total_open_entry_fees(bot_id)
+        cur = await self.conn.execute(
+            """
+            SELECT COALESCE(SUM(pnl_usd), 0.0) AS realized_net
+              FROM trades_log
+             WHERE bot_id = ? AND action IN ('SELL', 'RESOLVE')
+            """,
+            (bot_id,),
+        )
+        row = await cur.fetchone()
+        realized_net = float(row["realized_net"] or 0.0) if row else 0.0
+        lhs = state.initial_balance_usd + realized_net
+        rhs = state.cash_usd + open_cost + open_entry_fees
+        diff = rhs - lhs
+        return {
+            "accounting_ok": abs(diff) <= float(tolerance),
+            "initial_balance_usd": state.initial_balance_usd,
+            "realized_net_usd": round(realized_net, 6),
+            "cash_usd": round(state.cash_usd, 6),
+            "open_cost_usd": round(open_cost, 6),
+            "open_entry_fees_usd": round(open_entry_fees, 6),
+            "lhs_usd": round(lhs, 6),
+            "rhs_usd": round(rhs, 6),
+            "diff_usd": round(diff, 6),
+        }
+
+    # ------------------------------------------------------------------
+    # pending_orders (P0-2 intent journal written BEFORE POST /order)
+    # ------------------------------------------------------------------
+    async def create_pending_order(
+        self,
+        *,
+        bot_id: str,
+        tx_hash: str,
+        source_wallet: str,
+        condition_id: str,
+        token_id: str,
+        outcome: str,
+        market_question: str,
+        side: str,
+        requested_usd: float,
+        requested_shares: float,
+        limit_price: float,
+        order_type: str,
+        note: str = "",
+    ) -> int:
+        now = utc_now_iso()
+        cur = await self.conn.execute(
+            """
+            INSERT INTO pending_orders (
+                bot_id, tx_hash, source_wallet, condition_id, token_id,
+                outcome, market_question, side, requested_usd, requested_shares,
+                limit_price, order_type, order_id, status,
+                filled_shares, filled_usd, fee_usd, note, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'PENDING_RECONCILE', 0.0, 0.0, 0.0, ?, ?, ?)
+            """,
+            (
+                bot_id,
+                tx_hash,
+                source_wallet.strip().lower(),
+                condition_id,
+                str(token_id),
+                outcome,
+                market_question,
+                side.upper(),
+                float(requested_usd),
+                float(requested_shares),
+                float(limit_price),
+                order_type.upper(),
+                note,
+                now,
+                now,
+            ),
+        )
+        await self.conn.commit()
+        return int(cur.lastrowid or 0)
+
+    async def update_pending_order(
+        self,
+        pending_id: int,
+        *,
+        status: str,
+        order_id: str = "",
+        filled_shares: float = 0.0,
+        filled_usd: float = 0.0,
+        fee_usd: float = 0.0,
+        note: str = "",
+    ) -> None:
+        now = utc_now_iso()
+        await self.conn.execute(
+            """
+            UPDATE pending_orders
+               SET status = ?,
+                   order_id = CASE WHEN ? != '' THEN ? ELSE order_id END,
+                   filled_shares = ?,
+                   filled_usd = ?,
+                   fee_usd = ?,
+                   note = CASE WHEN ? != '' THEN ? ELSE note END,
+                   updated_at = ?
+             WHERE id = ?
+            """,
+            (
+                status,
+                order_id,
+                order_id,
+                float(filled_shares),
+                float(filled_usd),
+                float(fee_usd),
+                note,
+                note,
+                now,
+                int(pending_id),
+            ),
+        )
+        await self.conn.commit()
+
+    async def get_pending_orders(
+        self,
+        bot_id: str,
+        statuses: tuple[str, ...] = ("PENDING_RECONCILE", "COMMIT_FAILED"),
+    ) -> list[dict[str, Any]]:
+        if not statuses:
+            return []
+        placeholders = ",".join("?" for _ in statuses)
+        cur = await self.conn.execute(
+            f"""
+            SELECT * FROM pending_orders
+             WHERE bot_id = ? AND status IN ({placeholders})
+             ORDER BY id ASC
+            """,
+            (bot_id, *statuses),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
     # ------------------------------------------------------------------
     # trades_log & atomic commits
     # ------------------------------------------------------------------
@@ -797,15 +996,21 @@ class SimDatabase:
         execution_status: str = "paper",
         event_slug: str = "",
         neg_risk_market_id: str = "",
+        deduct_fee_from_cash: bool = False,
     ) -> tuple[bool, float]:
         """Atomically record BUY trade, deduct cash, and create/add to OPEN position.
 
+        In live mode (`deduct_fee_from_cash=True`), Polymarket charges taker fee on top of
+        filled notional (`gross_usd + fee_usd` debited from pUSD), so `cash_usd` decreases by
+        `gross_usd + fee_usd` and `positions.entry_fee_usd` tracks the upfront entry fee.
         Returns (committed, new_cash_usd).
         """
         now = utc_now_iso()
         wallet_norm = source_wallet.lower()
         slug_norm = (event_slug or "").strip().lower()
         nrm_norm = (neg_risk_market_id or "").strip().lower()
+        extra_entry_fee = max(0.0, float(fee_usd)) if deduct_fee_from_cash else 0.0
+        cash_debit = float(gross_usd) + extra_entry_fee
         try:
             await self.conn.execute("BEGIN IMMEDIATE;")
             cur = await self.conn.execute(
@@ -847,12 +1052,12 @@ class SimDatabase:
                        updated_at = ?
                  WHERE bot_id = ?
                 """,
-                (gross_usd, now, bot_id),
+                (cash_debit, now, bot_id),
             )
 
             pos_cur = await self.conn.execute(
                 """
-                SELECT id, shares, avg_entry_price, cost_usd
+                SELECT id, shares, avg_entry_price, cost_usd, COALESCE(entry_fee_usd, 0.0) AS entry_fee_usd
                   FROM positions
                  WHERE bot_id = ?
                    AND LOWER(source_wallet) = ?
@@ -868,8 +1073,10 @@ class SimDatabase:
                 old_shares = float(existing["shares"])
                 old_avg = float(existing["avg_entry_price"])
                 old_cost = float(existing["cost_usd"])
+                old_fee = float(existing["entry_fee_usd"] or 0.0)
                 new_shares = old_shares + shares
                 new_cost = old_cost + gross_usd
+                new_fee = old_fee + extra_entry_fee
                 new_avg = ((old_shares * old_avg) + (shares * sim_price)) / new_shares
                 await self.conn.execute(
                     """
@@ -877,12 +1084,13 @@ class SimDatabase:
                        SET shares = ?,
                            avg_entry_price = ?,
                            cost_usd = ?,
+                           entry_fee_usd = ?,
                            buy_count = COALESCE(buy_count, 1) + 1,
                            event_slug = CASE WHEN COALESCE(event_slug, '') = '' THEN ? ELSE event_slug END,
                            neg_risk_market_id = CASE WHEN COALESCE(neg_risk_market_id, '') = '' THEN ? ELSE neg_risk_market_id END
                      WHERE id = ?
                     """,
-                    (new_shares, new_avg, new_cost, slug_norm, nrm_norm, existing["id"]),
+                    (new_shares, new_avg, new_cost, new_fee, slug_norm, nrm_norm, existing["id"]),
                 )
             else:
                 await self.conn.execute(
@@ -891,8 +1099,8 @@ class SimDatabase:
                         bot_id, condition_id, market_question, token_id, outcome,
                         shares, avg_entry_price, cost_usd, source_wallet,
                         status, opened_at, closed_at, buy_count, execution_status,
-                        event_slug, neg_risk_market_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, NULL, 1, ?, ?, ?)
+                        event_slug, neg_risk_market_id, entry_fee_usd
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, NULL, 1, ?, ?, ?, ?)
                     """,
                     (
                         bot_id,
@@ -908,6 +1116,7 @@ class SimDatabase:
                         execution_status,
                         slug_norm,
                         nrm_norm,
+                        extra_entry_fee,
                     ),
                 )
 
@@ -953,6 +1162,7 @@ class SimDatabase:
         event_slug: str = "",
         neg_risk_market_id: str = "",
         max_event_exposure_usd: float = 0.0,
+        deduct_fee_from_cash: bool = False,
     ) -> tuple[bool, float, str | None, str]:
         """Atomically verify all market/event/dedup/cash guards and commit BUY inside BEGIN IMMEDIATE.
 
@@ -964,6 +1174,8 @@ class SimDatabase:
         wallet_norm = source_wallet.strip().lower()
         slug_norm = (event_slug or "").strip().lower()
         nrm_norm = (neg_risk_market_id or "").strip().lower()
+        extra_entry_fee = max(0.0, float(fee_usd)) if deduct_fee_from_cash else 0.0
+        cash_debit = float(gross_usd) + extra_entry_fee
         try:
             await self.conn.execute("BEGIN IMMEDIATE;")
 
@@ -1138,12 +1350,12 @@ class SimDatabase:
                        updated_at = ?
                  WHERE bot_id = ?
                 """,
-                (gross_usd, now, bot_id),
+                (cash_debit, now, bot_id),
             )
 
             pos_cur = await self.conn.execute(
                 """
-                SELECT id, shares, avg_entry_price, cost_usd
+                SELECT id, shares, avg_entry_price, cost_usd, COALESCE(entry_fee_usd, 0.0) AS entry_fee_usd
                   FROM positions
                  WHERE bot_id = ?
                    AND LOWER(source_wallet) = ?
@@ -1159,8 +1371,10 @@ class SimDatabase:
                 old_shares = float(existing["shares"])
                 old_avg = float(existing["avg_entry_price"])
                 old_cost = float(existing["cost_usd"])
+                old_fee = float(existing["entry_fee_usd"] or 0.0)
                 new_shares = old_shares + shares
                 new_cost = old_cost + gross_usd
+                new_fee = old_fee + extra_entry_fee
                 new_avg = ((old_shares * old_avg) + (shares * sim_price)) / new_shares
                 await self.conn.execute(
                     """
@@ -1168,12 +1382,13 @@ class SimDatabase:
                        SET shares = ?,
                            avg_entry_price = ?,
                            cost_usd = ?,
+                           entry_fee_usd = ?,
                            buy_count = COALESCE(buy_count, 1) + 1,
                            event_slug = CASE WHEN COALESCE(event_slug, '') = '' THEN ? ELSE event_slug END,
                            neg_risk_market_id = CASE WHEN COALESCE(neg_risk_market_id, '') = '' THEN ? ELSE neg_risk_market_id END
                      WHERE id = ?
                     """,
-                    (new_shares, new_avg, new_cost, slug_norm, nrm_norm, existing["id"]),
+                    (new_shares, new_avg, new_cost, new_fee, slug_norm, nrm_norm, existing["id"]),
                 )
             else:
                 await self.conn.execute(
@@ -1182,8 +1397,8 @@ class SimDatabase:
                         bot_id, condition_id, market_question, token_id, outcome,
                         shares, avg_entry_price, cost_usd, source_wallet,
                         status, opened_at, closed_at, buy_count, execution_status,
-                        event_slug, neg_risk_market_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, NULL, 1, ?, ?, ?)
+                        event_slug, neg_risk_market_id, entry_fee_usd
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, NULL, 1, ?, ?, ?, ?)
                     """,
                     (
                         bot_id,
@@ -1199,6 +1414,7 @@ class SimDatabase:
                         execution_status,
                         slug_norm,
                         nrm_norm,
+                        extra_entry_fee,
                     ),
                 )
 
@@ -1244,9 +1460,23 @@ class SimDatabase:
         Returns (committed, pnl_usd, new_cash_usd).
         """
         now = utc_now_iso()
-        pnl_usd = net_proceeds_usd - cost_basis_sold
         try:
             await self.conn.execute("BEGIN IMMEDIATE;")
+            pcur = await self.conn.execute(
+                "SELECT shares, COALESCE(entry_fee_usd, 0.0) AS entry_fee_usd FROM positions WHERE id = ?",
+                (position_id,),
+            )
+            prow = await pcur.fetchone()
+            pos_entry_fee = float(prow["entry_fee_usd"] or 0.0) if prow is not None else 0.0
+            pos_shares_cur = float(prow["shares"] or 0.0) if prow is not None else 0.0
+            if close_completely:
+                entry_fee_sold = pos_entry_fee
+            elif pos_shares_cur > 1e-9:
+                entry_fee_sold = pos_entry_fee * min(1.0, max(0.0, float(shares_sold) / pos_shares_cur))
+            else:
+                entry_fee_sold = 0.0
+
+            pnl_usd = net_proceeds_usd - cost_basis_sold - entry_fee_sold
             await self.conn.execute(
                 """
                 INSERT INTO trades_log (
@@ -1292,6 +1522,7 @@ class SimDatabase:
                     UPDATE positions
                        SET shares = 0.0,
                            cost_usd = 0.0,
+                           entry_fee_usd = 0.0,
                            status = 'CLOSED',
                            closed_at = ?
                      WHERE id = ?
@@ -1303,10 +1534,11 @@ class SimDatabase:
                     """
                     UPDATE positions
                        SET shares = MAX(0.0, shares - ?),
-                           cost_usd = MAX(0.0, cost_usd - ?)
+                           cost_usd = MAX(0.0, cost_usd - ?),
+                           entry_fee_usd = MAX(0.0, COALESCE(entry_fee_usd, 0.0) - ?)
                      WHERE id = ?
                     """,
-                    (shares_sold, cost_basis_sold, position_id),
+                    (shares_sold, cost_basis_sold, entry_fee_sold, position_id),
                 )
 
             cash_cur = await self.conn.execute(
@@ -1338,13 +1570,12 @@ class SimDatabase:
         """
         now = utc_now_iso()
         payout_usd = position.shares * settlement_price
-        pnl_usd = payout_usd - position.cost_usd
         resolve_tx_key = f"resolve:{bot_id}:{position.id}"
         try:
             await self.conn.execute("BEGIN IMMEDIATE;")
-            # Re-verify still OPEN inside transaction
+            # Re-verify still OPEN inside transaction and read actual entry_fee_usd
             cur = await self.conn.execute(
-                "SELECT status FROM positions WHERE id = ?",
+                "SELECT status, COALESCE(entry_fee_usd, 0.0) AS entry_fee_usd FROM positions WHERE id = ?",
                 (position.id,),
             )
             row = await cur.fetchone()
@@ -1352,6 +1583,9 @@ class SimDatabase:
                 await self.conn.execute("ROLLBACK;")
                 state = await self.get_bot_state(bot_id)
                 return False, 0.0, 0.0, state.cash_usd if state else 0.0
+
+            entry_fee = float(row["entry_fee_usd"] or 0.0)
+            pnl_usd = payout_usd - position.cost_usd - entry_fee
 
             await self.conn.execute(
                 """
