@@ -111,6 +111,12 @@ def calc_relative_spread(
     return (best_ask - best_bid) / mid
 
 
+def schedule_fee_per_share(price: float, rate: float, exponent: float = 1.0) -> float:
+    """Polymarket CLOB V2/V3 taker fee per share: `rate * (p * (1 - p)) ** exponent` (Gamma `feeSchedule`)."""
+    p = max(0.0, min(1.0, float(price)))
+    return max(0.0, float(rate)) * (p * (1.0 - p)) ** max(0.0, float(exponent))
+
+
 def simulate_buy_from_book(
     book: Mapping[str, Any],
     order_usd: float,
@@ -123,12 +129,17 @@ def simulate_buy_from_book(
     max_exec_price: float | None = None,
     max_negative_slippage_pct: float | None = None,
     max_relative_spread_pct: float | None = None,
+    fee_schedule_rate: float | None = None,
+    fee_schedule_exponent: float = 1.0,
 ) -> BuySimulationResult:
     """Walk CLOB asks from lowest (best) price upwards to compute realistic VWAP & enforce entry guards.
 
     Fee model: `order_usd` (e.g. $60) is debited from cash; `fee_usd = order_usd * fee_rate`
     is deducted from the entry budget, and `net_usd = order_usd - fee_usd` buys shares
     at the live orderbook VWAP. Liquidity is verified against the full `order_usd` depth.
+    When `fee_schedule_rate` is given (Paper parity with Live), the fee follows the real
+    CLOB V2/V3 formula `rate * (p*(1-p))**exp * shares` at the full-order VWAP instead of
+    the flat `fee_rate`.
 
     Entry guards (P0-1 / P1-6, optional for backwards compatibility with unit callers):
     - `max_relative_spread_pct`: reject if `best_bid <= 0` or `(best_ask - best_bid)/mid > max` (`SKIP_WIDE_SPREAD`).
@@ -246,7 +257,14 @@ def simulate_buy_from_book(
             skip_action="SKIP_SLIPPAGE",
         )
 
-    fee_usd = order_usd * fee_rate
+    if fee_schedule_rate is not None and check_shares > 0.0:
+        # Real V2/V3 fee: per-share fee f(p) at full-order VWAP p; order_usd = net + fee with
+        # fee = shares * f(p) and shares = net / p  ->  fee = order_usd * (f/p) / (1 + f/p)
+        p_est = order_usd / check_shares
+        frac = schedule_fee_per_share(p_est, fee_schedule_rate, fee_schedule_exponent) / p_est if p_est > 0 else 0.0
+        fee_usd = order_usd * frac / (1.0 + frac)
+    else:
+        fee_usd = order_usd * fee_rate
     net_usd = order_usd - fee_usd
 
     # Walk asks for exact shares obtained with net_usd
@@ -394,6 +412,9 @@ def simulate_sell_from_book(
     shares_to_sell: float,
     wallet_price: float,
     fee_rate: float,
+    *,
+    fee_schedule_rate: float | None = None,
+    fee_schedule_exponent: float = 1.0,
 ) -> SellSimulationResult:
     """Walk CLOB bids from highest (best) price downwards to compute realistic sell VWAP."""
     bids = parse_levels(book.get("bids", []), ascending=False)
@@ -446,7 +467,10 @@ def simulate_sell_from_book(
         )
 
     vwap_price = gross_usd / sold_shares
-    fee_usd = gross_usd * fee_rate
+    if fee_schedule_rate is not None:
+        fee_usd = schedule_fee_per_share(vwap_price, fee_schedule_rate, fee_schedule_exponent) * sold_shares
+    else:
+        fee_usd = gross_usd * fee_rate
     net_usd = gross_usd - fee_usd
     # Positive slippage_pct on SELL means we received a lower price than the whale
     slippage_pct = ((wallet_price - vwap_price) / wallet_price) * 100.0 if wallet_price > 0 else 0.0

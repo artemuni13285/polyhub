@@ -511,6 +511,26 @@ class PolyCopyBot:
                 logger.debug("Fee schedule lookup failed for %s: %s", condition_id[:16], exc)
         return None, 1.0
 
+    async def _paper_fee_schedule(self, condition_id: str) -> tuple[float | None, float]:
+        """Pure PAPER only: real Gamma feeSchedule for V2/V3 fee parity with Live (None -> flat fee_rate).
+
+        LIVE_DRY_RUN / MICRO_LIVE keep the flat-fee pre-trade simulation untouched; their real fee
+        comes from the CLOB executor / on-chain reconciliation.
+        """
+        if self.executor is not None:
+            return None, 1.0
+        return await self._resolve_fee_schedule(condition_id)
+
+    def _wallet_ignores_sells(self, address: str) -> bool:
+        """Hot-reloaded per-wallet `ignore_whale_sells` (hold copy positions to official resolution)."""
+        checker = getattr(self.cfg, "wallet_ignores_sells", None)
+        if callable(checker):
+            try:
+                return bool(checker(address))
+            except Exception:  # pragma: no cover - defensive
+                return False
+        return False
+
     @property
     def _execution_status_label(self) -> str:
         if self.cfg.execution_mode == "LIVE_DRY_RUN":
@@ -633,6 +653,19 @@ class PolyCopyBot:
         if not wallets:
             logger.warning(
                 "Список tracked_wallets пуст! Добавьте 3-5 кошельков в config.json или через --add-wallet."
+            )
+        else:
+            active_desc = ", ".join(
+                f"{w.label}(ignore_whale_sells={'true' if self._wallet_ignores_sells(w.address) else 'false'})"
+                for w in wallets
+                if w.is_active
+            )
+            logger.info(
+                "Активные киты: %d/%d -> %s | paper_fee=%s",
+                sum(1 for w in wallets if w.is_active),
+                len(wallets),
+                active_desc or "-",
+                "gamma_v2v3" if self.executor is None else "executor",
             )
 
         # Geoblock check at startup
@@ -2101,6 +2134,7 @@ class PolyCopyBot:
                 logger.info("SKIP_SLIPPAGE (404 стакан): %s [%s]", question[:50], outcome)
                 return
 
+            paper_fee_rate, paper_fee_exp = await self._paper_fee_schedule(condition_id)
             sim = simulate_buy_from_book(
                 book=book,
                 order_usd=order_usd,
@@ -2112,6 +2146,8 @@ class PolyCopyBot:
                 max_exec_price=self.cfg.max_whale_price,
                 max_negative_slippage_pct=self.cfg.max_negative_slippage_pct,
                 max_relative_spread_pct=self.cfg.max_relative_spread_pct,
+                fee_schedule_rate=paper_fee_rate,
+                fee_schedule_exponent=paper_fee_exp,
             )
 
             if not sim.ok or sim.vwap_price is None or sim.slippage_pct is None:
@@ -2387,9 +2423,12 @@ class PolyCopyBot:
                 )
                 conv_meta = f";conv={sizing.conviction_mult:.2f}x" if sizing.conviction_mult < 0.999 else ""
                 ev_meta = f";event={event_slug[:40]}" if event_slug else ""
+                fee_meta = (
+                    f";fee_src=gamma_v2v3(rate={paper_fee_rate:g})" if paper_fee_rate is not None else ""
+                )
                 exec_note = (
                     f"eq=${sizing.effective_equity_usd:.2f};pct={stake_pct_actual:.2f}%;"
-                    f"levels={sim.levels_used}, whale_usd={whale_usdc:.2f}{conv_meta}{ev_meta}"
+                    f"levels={sim.levels_used}, whale_usd={whale_usdc:.2f}{conv_meta}{ev_meta}{fee_meta}"
                 )
 
                 executed_live_fill = False
@@ -2714,6 +2753,37 @@ class PolyCopyBot:
         if pos is None:
             return
 
+        if self._wallet_ignores_sells(wallet.address):
+            # Hold-to-resolve (quant audit #3): whale exits are NOT copied; RESOLVE / manual /
+            # emergency closes keep working through their own paths.
+            await self.db.record_skip(
+                bot_id=self.cfg.bot_id,
+                action="SKIP_HOLD_TO_RESOLVE",
+                source_wallet=wallet.address,
+                tx_hash=tx_hash,
+                market_question=pos.market_question,
+                token_id=token_id,
+                outcome=pos.outcome,
+                wallet_price=wallet_price,
+                sim_price=None,
+                slippage_pct=None,
+                size_usd=round(whale_sold_shares * wallet_price, 6),
+                note=(
+                    f"ignore_whale_sells ({wallet.label}): whale sold {whale_sold_shares:.2f} sh "
+                    f"@ ${wallet_price:.4f}; holding {pos.shares:.4f} sh to resolution"
+                ),
+            )
+            logger.info(
+                "SKIP_HOLD_TO_RESOLVE [%s] %s [%s]: кит продал %.2f @ $%.4f — держим %.4f акций до резолва",
+                wallet.label,
+                pos.market_question[:55],
+                pos.outcome,
+                whale_sold_shares,
+                wallet_price,
+                pos.shares,
+            )
+            return
+
         self._in_flight_txs.add(tx_hash)
         sell_delay_txt = (
             f"ждём {self.cfg.reaction_delay_sec:.1f} сек..."
@@ -2872,6 +2942,14 @@ class PolyCopyBot:
                 await self._sleep_cancelable(self.cfg.reaction_delay_sec)
             if self.stop_event.is_set():
                 return
+            if self._wallet_ignores_sells(wallet.address):
+                logger.info(
+                    "SELL отменён (ignore_whale_sells включён после постановки) [%s] %s [%s]",
+                    wallet.label,
+                    question[:50],
+                    outcome,
+                )
+                return
 
             sell_ratio = await self._estimate_whale_sell_ratio(
                 wallet_address=wallet.address,
@@ -2956,11 +3034,14 @@ class PolyCopyBot:
                     return
 
                 shares_to_sell = sell_plan.shares_to_sell
+                paper_sell_fee_rate, paper_sell_fee_exp = await self._paper_fee_schedule(condition_id)
                 sim = simulate_sell_from_book(
                     book=book,
                     shares_to_sell=shares_to_sell,
                     wallet_price=wallet_price,
                     fee_rate=self.cfg.fee_rate,
+                    fee_schedule_rate=paper_sell_fee_rate,
+                    fee_schedule_exponent=paper_sell_fee_exp,
                 )
                 if not sim.ok or sim.vwap_price is None or sim.slippage_pct is None:
                     logger.warning(

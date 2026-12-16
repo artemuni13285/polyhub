@@ -33,6 +33,9 @@ class WalletConfig:
     is_active: bool = True
     category: str = ""
     is_market_maker: bool = False
+    # Hold-to-resolve: when True, whale SELL signals never close our copy position
+    # (logged as SKIP_HOLD_TO_RESOLVE). None -> inherit BotConfig.ignore_whale_sells.
+    ignore_whale_sells: bool | None = None
 
 
 @dataclass(slots=True)
@@ -119,8 +122,21 @@ class BotConfig:
     daily_report_hour: int = 22
     daily_report_minute: int = 0
 
+    # Global default for per-wallet `ignore_whale_sells` (hold copy positions to resolution)
+    ignore_whale_sells: bool = False
+
     # Wallets configured in config.json / TRACKED_WALLETS env
     tracked_wallets: list[WalletConfig] = field(default_factory=list)
+
+    def wallet_ignores_sells(self, address: str) -> bool:
+        """Return True when whale SELL signals for `address` must be ignored (hold to resolution)."""
+        addr = (address or "").strip().lower()
+        for w in self.tracked_wallets:
+            if w.address == addr:
+                if w.ignore_whale_sells is not None:
+                    return bool(w.ignore_whale_sells)
+                break
+        return bool(self.ignore_whale_sells)
 
     @property
     def effective_max_usd_per_market(self) -> float:
@@ -156,6 +172,13 @@ def _env_bool(name: str, default: bool) -> bool:
     return default
 
 
+def _coerce_bool(raw: Any) -> bool:
+    """Strictly coerce JSON/env truthy values (\"false\" string must be False, unlike bool(\"false\"))."""
+    if isinstance(raw, str):
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    return bool(raw)
+
+
 def _parse_wallets_json(raw_wallets: Any) -> list[WalletConfig]:
     result: list[WalletConfig] = []
     if not isinstance(raw_wallets, list):
@@ -172,6 +195,8 @@ def _parse_wallets_json(raw_wallets: Any) -> list[WalletConfig]:
                 is_active = bool(item.get("is_active", True))
                 category = str(item.get("category", "")).strip()
                 is_mm = bool(item.get("is_market_maker", False))
+                raw_ignore = item.get("ignore_whale_sells")
+                ignore_sells = None if raw_ignore is None else _coerce_bool(raw_ignore)
                 result.append(
                     WalletConfig(
                         address=addr,
@@ -179,6 +204,7 @@ def _parse_wallets_json(raw_wallets: Any) -> list[WalletConfig]:
                         is_active=is_active,
                         category=category,
                         is_market_maker=is_mm,
+                        ignore_whale_sells=ignore_sells,
                     )
                 )
     return result
@@ -486,6 +512,9 @@ def load_config(config_path: str | None = None) -> BotConfig:
         ),
         daily_report_minute=_env_int(
             "DAILY_REPORT_MINUTE", int(raw_cfg.get("daily_report_minute", 0))
+        ),
+        ignore_whale_sells=_env_bool(
+            "IGNORE_WHALE_SELLS", _coerce_bool(raw_cfg.get("ignore_whale_sells", False))
         ),
         tracked_wallets=wallets,
     )

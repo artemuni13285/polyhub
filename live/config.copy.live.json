@@ -14,26 +14,18 @@
   "min_order_usd": 5.0,
   "min_order_max_equity_pct": 0.05,
   "hard_max_order_usd": null,
-  "max_total_open_pct": 0.60,
-  "min_cash_reserve_pct": 0.40,
+  "max_total_open_pct": 0.6,
+  "min_cash_reserve_pct": 0.4,
   "market_dedup_cooldown_sec": 90,
   "max_open_positions_per_whale": 4,
   "whale_cap_log_throttle_sec": 1200,
   "min_whale_trade_usd": 200.0,
-  "min_whale_price": 0.20,
-  "max_whale_price": 0.82,
+  "min_whale_price": 0.4,
+  "max_whale_price": 0.65,
   "max_days_to_resolution": 2,
   "reaction_delay_sec": 0.0,
   "max_slippage_pct": 4.0,
   "max_slippage_abs": 0.03,
-  "max_negative_slippage_pct": 0.25,
-  "max_relative_spread_pct": 0.08,
-  "mm_window_sec": 60,
-  "mm_cooldown_sec": 900,
-  "mm_wallet_cooldown_sec": 300,
-  "max_event_exposure_pct": 0.06,
-  "enable_whale_conviction_sizing": true,
-  "whale_conviction_dust_ratio": 0.25,
   "min_sell_shares": 5.0,
   "max_sell_slippage_pct": 5.0,
   "block_sell_on_high_slippage": false,
@@ -42,11 +34,6 @@
   "wallet_poll_delay_sec": 0.4,
   "resolution_check_interval_sec": 180.0,
   "kill_switch_check_interval_sec": 60.0,
-  "reconcile_interval_sec": 300.0,
-  "reconcile_cash_drift_min_usd": 1.0,
-  "reconcile_cash_drift_pct": 0.01,
-  "reconcile_dust_shares": 0.01,
-  "sell_retry_max_attempts": 4,
   "daily_loss_limit_pct": 15.0,
   "max_drawdown_pct": 20.0,
   "max_consecutive_api_errors": 5,
@@ -59,31 +46,34 @@
       "address": "0x934a375567da25fb5b8989b870d62087fd4ca684",
       "label": "Richidd · Спорт/Кибер",
       "category": "Спорт/Кибер",
-      "is_active": true
+      "is_active": true,
+      "ignore_whale_sells": true
     },
     {
       "address": "0x52d93dcf81444f793dda7fedc370f7a35101fb1a",
       "label": "LuckyLoo · Спорт",
       "category": "Спорт",
-      "is_active": true
+      "is_active": false
     },
     {
       "address": "0x32bb3f0f842da76d3c3bba7d6d76376334733c1a",
       "label": "Limousin · Спорт",
       "category": "Спорт",
-      "is_active": true
+      "is_active": true,
+      "ignore_whale_sells": true
     },
     {
       "address": "0xa1637e689a20a163ff07daab425c610c5ea44dd3",
       "label": "cornboy · Крипта-короткая",
       "category": "Крипта-короткая",
-      "is_active": true
+      "is_active": false
     },
     {
       "address": "0x79ae097215202b5d01f98e4479fb219102469a4a",
       "label": "CORGII · Киберспорт",
       "category": "Киберспорт",
-      "is_active": true
+      "is_active": true,
+      "ignore_whale_sells": true
     },
     {
       "address": "0x018d6c652ca2f1d428a1186faafcf03b537eac8a",
@@ -127,5 +117,22 @@
       "category": "Микс",
       "is_active": false
     }
-  ]
+  ],
+  "max_negative_slippage_pct": 0.25,
+  "max_relative_spread_pct": 0.08,
+  "mm_window_sec": 60,
+  "mm_cooldown_sec": 900,
+  "mm_wallet_cooldown_sec": 300,
+  "max_event_exposure_pct": 0.06,
+  "enable_whale_conviction_sizing": true,
+  "whale_conviction_min_samples": 5,
+  "whale_conviction_window": 40,
+  "whale_conviction_min_mult": 0.5,
+  "whale_conviction_max_mult": 1.0,
+  "whale_conviction_dust_ratio": 0.25,
+  "reconcile_interval_sec": 300.0,
+  "reconcile_cash_drift_min_usd": 1.0,
+  "reconcile_cash_drift_pct": 0.01,
+  "reconcile_dust_shares": 0.01,
+  "sell_retry_max_attempts": 4
 }

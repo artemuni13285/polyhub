@@ -8,13 +8,13 @@
   "min_order_usd": 5.0,
   "min_order_max_equity_pct": 0.05,
   "hard_max_order_usd": null,
-  "max_total_open_pct": 0.70,
-  "min_cash_reserve_pct": 0.30,
+  "max_total_open_pct": 0.7,
+  "min_cash_reserve_pct": 0.3,
   "market_dedup_cooldown_sec": 90,
   "whale_cap_log_throttle_sec": 1200,
   "min_whale_trade_usd": 200.0,
-  "min_whale_price": 0.1,
-  "max_whale_price": 0.88,
+  "min_whale_price": 0.2,
+  "max_whale_price": 0.82,
   "max_days_to_resolution": 30,
   "reaction_delay_sec": 8.0,
   "max_slippage_pct": 4.0,
@@ -71,7 +71,7 @@
       "address": "0xde6ac29d109206b9cec30e930115e912028b80dc",
       "label": "sange772 · Киберспорт",
       "category": "Киберспорт",
-      "is_active": true
+      "is_active": false
     },
     {
       "address": "0x16c11e81ae63ae5e8f90c0008fe692e3c4fd2cb5",
@@ -83,7 +83,7 @@
       "address": "0x3cc379741b2ab96d61aab5942a1a711a89f1fb0b",
       "label": "Samael-of-Rome · События",
       "category": "События",
-      "is_active": true
+      "is_active": false
     },
     {
       "address": "0x853c37a959a5791b849e3f3225c7f5963746bd03",
@@ -95,7 +95,7 @@
       "address": "0xa1637e689a20a163ff07daab425c610c5ea44dd3",
       "label": "cornboy · Крипта-короткая",
       "category": "Крипта-короткая",
-      "is_active": true
+      "is_active": false
     },
     {
       "address": "0x48185887c8dc95de60ee89722f1d0ee7894cbf0b",
@@ -107,7 +107,7 @@
       "address": "0x2b9487bc9acdee20c214f966bfd5375f39489000",
       "label": "rowdymoose7215 · Спорт",
       "category": "Спорт",
-      "is_active": true
+      "is_active": false
     },
     {
       "address": "0x313706f2b891d29c023ea1f75a3bbe81523d723f",
@@ -119,19 +119,19 @@
       "address": "0x4892c821a5b14fff5972f7e509d2db2f752f5661",
       "label": "0to200k · Киберспорт",
       "category": "Киберспорт",
-      "is_active": true
+      "is_active": false
     },
     {
       "address": "0x74b75e8436613e36fac0e007a01dfd33753d8b0b",
       "label": "RNGUzi · Киберспорт",
       "category": "Киберспорт",
-      "is_active": true
+      "is_active": false
     },
     {
       "address": "0x6332d3594bdc70fe73196997e9e0c638473b4378",
       "label": "monohydrate · Крипта-короткая",
       "category": "Крипта-короткая",
-      "is_active": true
+      "is_active": false
     },
     {
       "address": "0xa813c68ff7ee4852d46b5f4e7565e741be9404fb",
@@ -149,7 +149,7 @@
       "address": "0x4f90a3eafe60584418cb3fc9134785cbe2bf517d",
       "label": "Sdfghji · События",
       "category": "События",
-      "is_active": true
+      "is_active": false
     }
   ],
   "max_open_positions_per_whale": 5,
