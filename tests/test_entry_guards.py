@@ -8,7 +8,7 @@ Covers:
    (`SKIP_WIDE_SPREAD`).
 3. Bilateral market-maker detector (`mm_window_sec = 60s`) across single poll batch,
    sequential signals, and static `is_market_maker` config flag (`SKIP_MARKET_MAKER`).
-4. Correlated event exposure cap (`max_event_exposure_pct = 6%` on `event_slug` / `negRiskMarketID`),
+4. Correlated event exposure cap (`max_event_exposure_pct` = 6% in fixtures, 7% = 2x3.5% stakes in live config, on `event_slug` / `negRiskMarketID`),
    safe non-destructive SQLite schema migration, startup Gamma backfill, and atomic commit check
    (`SKIP_EVENT_CAP`).
 5. Soft whale conviction sizing (`clamp(whale_usd / median_fill, 0.5, 1.0)`), strict `<= 1.0x`
@@ -789,7 +789,15 @@ class TestEndToEndCopyEntryGuards(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(cfg.max_negative_slippage_pct, 0.25)
         self.assertAlmostEqual(cfg.max_relative_spread_pct, 0.08)
         self.assertAlmostEqual(cfg.mm_window_sec, 60.0)
-        self.assertAlmostEqual(cfg.max_event_exposure_pct, 0.06)
+        # Scale-up: 3.5% stakes -> event cap 7% = exactly 2 stakes per correlated match/event
+        self.assertAlmostEqual(cfg.max_event_exposure_pct, 0.07)
+        self.assertAlmostEqual(cfg.trade_size_pct, 0.035)
+        self.assertEqual(cfg.max_days_to_resolution, 7.0)
+        self.assertEqual(cfg.max_open_positions_per_whale, 5)
+        self.assertAlmostEqual(cfg.max_total_open_pct, 0.75)
+        self.assertAlmostEqual(cfg.min_cash_reserve_pct, 0.25)
+        self.assertLessEqual(2 * cfg.trade_size_pct, cfg.max_event_exposure_pct + 1e-9)
+        self.assertGreater(3 * cfg.trade_size_pct, cfg.max_event_exposure_pct)
         self.assertTrue(cfg.enable_whale_conviction_sizing)
         self.assertAlmostEqual(cfg.whale_conviction_dust_ratio, 0.25)
 

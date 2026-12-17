@@ -508,24 +508,32 @@ class TestWeatherCityTotalExposureCap(unittest.TestCase):
         self.assertEqual(raw["kill_switch"]["max_daily_loss_pct"], 0.15)
         self.assertEqual(raw["kill_switch"]["max_drawdown_pct"], 0.20)
 
-        # Verify live_poly_copy config guardrails ($396.06 bank, 3% auto-compounding, no USD ceiling, 5 active whales)
+        # Verify live_poly_copy scale-up guardrails ($396.06 bank, 3.5% auto-compounding, no USD ceiling,
+        # 75% max open / 25% cash reserve, 7-day horizon, 4 active hold-to-resolve whales)
         copy_cfg_path = REPO_ROOT / "live" / "config.copy.live.json"
         copy_raw = json.loads(copy_cfg_path.read_text(encoding="utf-8"))
         self.assertEqual(copy_raw["execution_mode"], "LIVE_DRY_RUN")
         self.assertEqual(copy_raw["live_order_type"], "FOK")
         self.assertAlmostEqual(copy_raw["initial_balance_usd"], 396.06)
         self.assertEqual(copy_raw["sizing_mode"], "percent")
-        self.assertAlmostEqual(copy_raw["trade_size_pct"], 0.03)
-        self.assertAlmostEqual(copy_raw["max_usd_per_market_pct"], 0.03)
+        self.assertAlmostEqual(copy_raw["trade_size_pct"], 0.035)
+        self.assertAlmostEqual(copy_raw["max_usd_per_market_pct"], 0.035)
         self.assertEqual(copy_raw["max_buys_per_market"], 1)
-        self.assertEqual(copy_raw["max_open_positions_per_whale"], 4)
+        self.assertEqual(copy_raw["max_open_positions_per_whale"], 5)
         self.assertEqual(copy_raw["min_order_usd"], 5.0)
         self.assertIsNone(copy_raw["hard_max_order_usd"])
-        self.assertAlmostEqual(copy_raw["max_total_open_pct"], 0.60)
-        self.assertAlmostEqual(copy_raw["min_cash_reserve_pct"], 0.40)
-        self.assertEqual(copy_raw["max_days_to_resolution"], 2)
+        self.assertAlmostEqual(copy_raw["max_total_open_pct"], 0.75)
+        self.assertAlmostEqual(copy_raw["min_cash_reserve_pct"], 0.25)
+        self.assertAlmostEqual(copy_raw["max_total_open_pct"] + copy_raw["min_cash_reserve_pct"], 1.0)
+        self.assertEqual(copy_raw["max_days_to_resolution"], 7)
         self.assertEqual(copy_raw["min_whale_price"], 0.40)
         self.assertEqual(copy_raw["max_whale_price"], 0.65)
+        self.assertEqual(copy_raw["min_whale_trade_usd"], 200.0)
+        # One correlated event/match can never absorb more than 2 full stakes
+        ev_pct = copy_raw["max_event_exposure_pct"]
+        self.assertGreaterEqual(ev_pct, 0.06)
+        self.assertLessEqual(ev_pct, 0.07)
+        self.assertLess(ev_pct, 3 * copy_raw["trade_size_pct"])
         self.assertEqual(copy_raw["daily_loss_limit_pct"], 15.0)
         self.assertEqual(copy_raw["max_drawdown_pct"], 20.0)
         active_labels = {
@@ -533,9 +541,21 @@ class TestWeatherCityTotalExposureCap(unittest.TestCase):
             for w in copy_raw["tracked_wallets"]
             if w.get("is_active")
         }
-        self.assertEqual(active_labels, {"Richidd", "Limousin", "CORGII"})
-        gets = next(w for w in copy_raw["tracked_wallets"] if "GetsOnBase" in w["label"])
-        self.assertFalse(gets["is_active"])
+        self.assertEqual(active_labels, {"Richidd", "Limousin", "CORGII", "Liquidifier"})
+        for w in copy_raw["tracked_wallets"]:
+            if w.get("is_active"):
+                self.assertIs(w.get("ignore_whale_sells"), True, w["label"])
+        for off_name in ("GetsOnBase", "LuckyLoo", "cornboy"):
+            off_w = next(w for w in copy_raw["tracked_wallets"] if off_name in w["label"])
+            self.assertFalse(off_w["is_active"], off_name)
+        # Liquidifier address/metadata must mirror the Paper (sim_poly_copy) root config.json
+        paper_raw = json.loads((REPO_ROOT / "config.json").read_text(encoding="utf-8"))
+        liq_paper = next(w for w in paper_raw["tracked_wallets"] if w["label"].startswith("Liquidifier"))
+        liq_live = next(w for w in copy_raw["tracked_wallets"] if w["label"].startswith("Liquidifier"))
+        self.assertEqual(liq_live["address"].lower(), liq_paper["address"].lower())
+        self.assertEqual(liq_live["address"].lower(), "0x48185887c8dc95de60ee89722f1d0ee7894cbf0b")
+        self.assertEqual(liq_live["label"], liq_paper["label"])
+        self.assertEqual(liq_live["category"], liq_paper["category"])
 
         # Worst-case upper bound price 0.82 with $5-$6 stake at $200 MUST still satisfy Polymarket CLOB >= 5 shares
         cfg = WeatherBotConfig(
@@ -1216,7 +1236,7 @@ class TestSetupLiveWalletCli(unittest.TestCase):
         self.assertAlmostEqual(float(live_cfg["min_whale_price"]), 0.40)
         self.assertAlmostEqual(float(live_cfg["max_whale_price"]), 0.65)
         active_wallets = [w for w in live_cfg["tracked_wallets"] if w.get("is_active")]
-        self.assertEqual(len(active_wallets), 3)
+        self.assertEqual(len(active_wallets), 4)
 
         # Verify low lottery prices ($0.05 / $0.19) are rejected while $0.20..$0.82 pass
         with tempfile.TemporaryDirectory() as td_px:
