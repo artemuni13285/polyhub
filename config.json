@@ -150,6 +150,55 @@
       "label": "Sdfghji · События",
       "category": "События",
       "is_active": false
+    },
+    {
+      "address": "0x9ee49c02ae1ade698bf9e06d4ca271f236b8697b",
+      "label": "cosmicxbt · Спорт",
+      "category": "Спорт",
+      "is_active": true,
+      "ignore_whale_sells": true
+    },
+    {
+      "address": "0x8a260ebadf8ef07e693dd1b0be120b3330dd73c3",
+      "label": "sinasinner · Спорт",
+      "category": "Спорт",
+      "is_active": true,
+      "ignore_whale_sells": true
+    },
+    {
+      "address": "0x44c58184f89a5c2f699dc8943009cb3d75a08d45",
+      "label": "JhonAlexanderHinestroza · Спорт",
+      "category": "Спорт",
+      "is_active": true,
+      "ignore_whale_sells": true
+    },
+    {
+      "address": "0x349606c1b77f3ba668879cbc9347f15a44cf8fc4",
+      "label": "skk1ch · Спорт",
+      "category": "Спорт",
+      "is_active": true,
+      "ignore_whale_sells": true
+    },
+    {
+      "address": "0x13d95965cda650390fce572d53da417368b49d81",
+      "label": "fg383dgjdflk2 · Киберспорт",
+      "category": "Киберспорт",
+      "is_active": true,
+      "ignore_whale_sells": true
+    },
+    {
+      "address": "0xb14d2301f9efb07805f82c7348c1f38721395b38",
+      "label": "0xb14d_nba · Спорт",
+      "category": "Спорт",
+      "is_active": true,
+      "ignore_whale_sells": true
+    },
+    {
+      "address": "0xe4b9359975e07a89fa8ada61d2848624c0da4d3a",
+      "label": "PeruvianPuffPepper · События",
+      "category": "События",
+      "is_active": true,
+      "ignore_whale_sells": true
     }
   ],
   "max_open_positions_per_whale": 5,

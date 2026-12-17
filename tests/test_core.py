@@ -211,7 +211,7 @@ class TestSQLiteAccounting(unittest.IsolatedAsyncioTestCase):
         from src.config import load_config
 
         cfg = load_config("config.json")
-        self.assertEqual(len(cfg.tracked_wallets), 20)
+        self.assertEqual(len(cfg.tracked_wallets), 27)
         self.assertEqual(cfg.sizing_mode, "percent")
         self.assertAlmostEqual(cfg.trade_size_pct, 0.03)
         self.assertIsNone(cfg.hard_max_order_usd)
@@ -242,10 +242,26 @@ class TestSQLiteAccounting(unittest.IsolatedAsyncioTestCase):
                 "iagoWFLD · Крипта-короткая",
                 "clazzy1 · События",
                 "Sdfghji · События",
+                "cosmicxbt · Спорт",
+                "sinasinner · Спорт",
+                "JhonAlexanderHinestroza · Спорт",
+                "skk1ch · Спорт",
+                "fg383dgjdflk2 · Киберспорт",
+                "0xb14d_nba · Спорт",
+                "PeruvianPuffPepper · События",
             ],
         )
         self.assertTrue(all(w.category for w in cfg.tracked_wallets))
-        self.assertEqual(sum(1 for w in cfg.tracked_wallets if w.is_active), 11)
+        self.assertEqual(sum(1 for w in cfg.tracked_wallets if w.is_active), 18)
+        # Whale audit 2026-12-17: 7 new Paper-only whales hold copies to resolution (ignore_whale_sells)
+        new_whales = cfg.tracked_wallets[20:]
+        self.assertEqual(len(new_whales), 7)
+        self.assertTrue(all(w.is_active and w.ignore_whale_sells is True for w in new_whales))
+        self.assertTrue(all(cfg.wallet_ignores_sells(w.address) for w in new_whales))
+        self.assertTrue(all(w.ignore_whale_sells is None for w in cfg.tracked_wallets[:20]))
+        self.assertFalse(cfg.wallet_ignores_sells(cfg.tracked_wallets[3].address))  # Limousin unchanged
+        self.assertEqual(len({w.address.lower() for w in cfg.tracked_wallets}), 27)
+        self.assertTrue(all(len(w.address) == 42 and w.address.startswith("0x") for w in new_whales))
         tickle = next(w for w in cfg.tracked_wallets if "Ticklepickles4444" in w.label)
         self.assertFalse(tickle.is_active)
         limousin = next(w for w in cfg.tracked_wallets if "Limousin" in w.label)
@@ -315,13 +331,13 @@ class TestSQLiteAccounting(unittest.IsolatedAsyncioTestCase):
                 cfg.tracked_wallets + [_WC(address="0xdead00000000000000000000000000000000beef", label="Dormant")],
                 now_ts=1797000005,
             )
-            self.assertEqual(len(await db.get_active_wallets()), 12)
+            self.assertEqual(len(await db.get_active_wallets()), 19)
             active_after_prune = await db.sync_tracked_wallets(cfg.tracked_wallets, now_ts=1797000010)
-            self.assertEqual(len(active_after_prune), 11)
+            self.assertEqual(len(active_after_prune), 18)
 
             wstats = await db.get_wallet_stats("poly_copy")
-            # All 11 active tracked wallets appear, sorted by realized PnL desc
-            self.assertEqual(len(wstats), 11)
+            # All 18 active tracked wallets appear, sorted by realized PnL desc
+            self.assertEqual(len(wstats), 18)
             self.assertEqual(wstats[0]["label"], "COMEONDUDE · Спорт")
             self.assertAlmostEqual(wstats[0]["realized_pnl_usd"], 58.5, places=4)
             self.assertEqual(wstats[0]["skip_slippage"], 1)
