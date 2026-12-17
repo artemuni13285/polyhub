@@ -197,11 +197,14 @@ export interface PositionItem {
   token_id: string;
   shares: number;
   entry_vwap: number;
+  entry_price?: number | null;
+  current_price?: number | null;
   effective_price?: number;
   model_prob?: number;
   adjusted_prob?: number;
   edge_at_entry?: number;
   cost_usd: number;
+  potential_payout_usd?: number | null;
   fee_usd?: number;
   mtm_price?: number;
   mtm_source?: 'clob_mid' | 'entry_fallback';

@@ -16,7 +16,6 @@ import {
   type ChartPeriod,
 } from '../utils/charts';
 import {
-  fmtCompactSignedUsd,
   fmtSignedPct,
   fmtSignedUsd,
   fmtUsd,
@@ -28,12 +27,20 @@ import {
   filterPositionsByFeedTab,
   fmtClosedFeedTime,
   fmtCountdown,
+  fmtWinChancePct,
+  getClosedFeedPayoutBox,
   getClosedFeedStatusMeta,
+  getEntryWinChancePct,
   getLivePhase,
+  getOpenFeedPayoutBox,
   getPositionMtmPnl,
+  getPositionWinChancePct,
   getSecondsToEnd,
   isSettlementDelayed,
+  payoutBoxClasses,
   RECENT_CLOSED_FEED_LIMIT,
+  resolveOutcomeHint,
+  winChanceColorClass,
   type FeedFilter,
 } from '../utils/settlement';
 import {
@@ -567,8 +574,10 @@ export const MobilePortfolioScreen: React.FC<MobilePortfolioScreenProps> = ({
                     ? `${pos.city} · ${pos.bucket_label}`
                     : pos.market_question || pos.question || pos.market_label;
                 const closedTime = fmtClosedFeedTime(pos.closed_at, locale, timezone);
-                const hasPayout = row.payoutUsd !== null;
-                const positivePayout = hasPayout && (row.payoutUsd ?? 0) > 0.004;
+                const entryChancePct = getEntryWinChancePct(pos);
+                const entryChanceLabel = fmtWinChancePct(entryChancePct, 'integer');
+                const payoutBox = getClosedFeedPayoutBox(row);
+                const boxCls = payoutBoxClasses(payoutBox.tone);
 
                 return (
                   <React.Fragment key={`m-cl-${pos.bot_id}-${pos.id}-${pos.closed_at || ''}`}>
@@ -607,34 +616,61 @@ export const MobilePortfolioScreen: React.FC<MobilePortfolioScreenProps> = ({
                         )}
                       </div>
 
-                      {/* Line 3: Net PnL + status pill + entry->payout */}
-                      <div className="flex items-center justify-between gap-2 pt-0.5">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span
-                            className={`text-[13.5px] font-bold shrink-0 ${
-                              (row.realizedPnlUsd ?? 0) > 0.004
-                                ? 'm-text-pos'
-                                : (row.realizedPnlUsd ?? 0) < -0.004
-                                  ? 'm-text-neg'
-                                  : 'm-text-muted'
-                            }`}
-                          >
-                            {row.realizedPnlUsd !== null ? fmtSignedUsd(row.realizedPnlUsd) : '—'}
-                          </span>
-                          <span
-                            className={`px-1.5 py-0.5 rounded-full text-[9.5px] font-bold truncate ${statusMeta.mobileClass}`}
-                          >
-                            {statusMeta.label}
-                          </span>
+                      {/* Bottom row: Status + entry chance left | Colored PnL + Payout box right */}
+                      <div className="flex items-end justify-between gap-2.5 pt-0.5">
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span
+                              className={`px-1.5 py-0.5 rounded-full text-[9.5px] font-bold truncate ${statusMeta.mobileClass}`}
+                            >
+                              {statusMeta.label}
+                            </span>
+                            {row.roiPct !== null && (
+                              <span className="text-[10.5px] m-text-muted shrink-0">
+                                {fmtSignedPct(row.roiPct)}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[10.5px] m-text-muted truncate">
+                            {entryChanceLabel ? (
+                              <>
+                                <span className="font-medium m-text-sec">
+                                  {fmtUsd(row.costUsd, 2)}
+                                </span>
+                                {' · '}
+                                <span data-testid="mobile-feed-closed-entry-chance">
+                                  {ms.portfolio.entryShort} {entryChanceLabel}
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                {ms.portfolio.entryShort}{' '}
+                                <span className="font-medium m-text-sec">
+                                  {fmtUsd(row.costUsd, 2)}
+                                </span>
+                              </>
+                            )}
+                          </div>
                         </div>
-                        <span className="text-[10.5px] m-text-muted shrink-0">
-                          {ms.portfolio.entryShort} {fmtUsd(row.costUsd)}
-                          {hasPayout
-                            ? ` → ${positivePayout ? `${ms.portfolio.payoutShort} ` : ''}${fmtUsd(
-                                row.payoutUsd
-                              )}`
-                            : ''}
-                        </span>
+
+                        <div
+                          data-testid="mobile-feed-closed-payout-box"
+                          data-tone={payoutBox.tone}
+                          className={`inline-flex flex-col items-end px-2.5 py-1 rounded-xl border leading-tight shrink-0 ${boxCls.container}`}
+                        >
+                          <span
+                            className={`text-[12.5px] font-bold whitespace-nowrap ${boxCls.amount}`}
+                          >
+                            {payoutBox.amountUsd !== null
+                              ? fmtSignedUsd(payoutBox.amountUsd, 2)
+                              : '—'}
+                          </span>
+                          {payoutBox.payoutUsd !== null && (
+                            <span className="text-[10px] m-text-muted whitespace-nowrap mt-0.5">
+                              {ms.portfolio.revenueShort} {fmtUsd(payoutBox.payoutUsd, 2)}
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </button>
                   </React.Fragment>
@@ -658,79 +694,128 @@ export const MobilePortfolioScreen: React.FC<MobilePortfolioScreenProps> = ({
               const delayed = isSettlementDelayed(pos.settlement, countdownNowMs);
               const secToEnd = getSecondsToEnd(pos.settlement, countdownNowMs);
               const mtmPnl = getPositionMtmPnl(pos);
-              const winNet = pos.win_potential?.net_profit_usd ?? 0;
+              const hint = resolveOutcomeHint(pos);
+              const winChancePct = getPositionWinChancePct(pos);
+              const winChanceLabel = fmtWinChancePct(winChancePct, 'precise');
+              const payoutBox = getOpenFeedPayoutBox(pos);
+              const boxCls = payoutBoxClasses(payoutBox.tone);
               const titleText =
                 pos.city && pos.bucket_label
                   ? `${pos.city} · ${pos.bucket_label}`
                   : pos.market_question || pos.question || pos.market_label;
+
+              const hintMeta =
+                hint === 'likely_win'
+                  ? { label: t.status.likelyWin, cls: 'm-pill-pos' }
+                  : hint === 'likely_loss'
+                    ? { label: t.status.likelyLoss, cls: 'm-pill-neg' }
+                    : { label: t.status.inPlay, cls: 'm-pill-neutral' };
 
               return (
                 <React.Fragment key={`m-up-${pos.bot_id}-${pos.id}`}>
                   {idx > 0 && <div className="m-divider mx-4" />}
                   <button
                     type="button"
+                    data-testid="mobile-feed-open-card"
                     onClick={() => onSelectBot(pos.bot_id)}
-                    className="m-row-tap w-full px-4 py-3 flex items-center justify-between gap-3 text-left"
+                    className="m-row-tap w-full px-4 py-3 text-left space-y-1.5 tabular-nums"
                   >
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <span className="text-[13px] font-semibold truncate leading-snug">
-                          {titleText}
-                        </span>
+                    {/* Line 1: Strategy dot + name | countdown */}
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="inline-flex items-center gap-1.5 font-medium m-text-sec truncate">
                         <span
-                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${outcomeBadgeClass(
-                            pos.outcome
-                          )}`}
+                          className="h-1.5 w-1.5 rounded-full shrink-0"
+                          style={{ backgroundColor: pos.bot_color }}
+                        />
+                        <span className="truncate">{botName(pos.bot_id, pos.bot_name)}</span>
+                      </span>
+
+                      {phase === 'awaiting_oracle' && delayed ? (
+                        <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold m-text-neg shrink-0">
+                          <AlertTriangle size={10} />
+                          {t.status.settlingDelayed}
+                        </span>
+                      ) : phase === 'awaiting_oracle' ? (
+                        <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-amber-500 shrink-0">
+                          <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
+                          {t.status.settling}
+                        </span>
+                      ) : (
+                        <span
+                          className="inline-flex items-center gap-1 text-[10.5px] font-semibold shrink-0"
+                          style={{ color: 'var(--m-accent)' }}
                         >
-                          {pos.outcome}
+                          <Clock size={10} />
+                          {fmtCountdown(secToEnd, t)}
                         </span>
-                      </div>
-
-                      <div className="flex items-center gap-2 text-[11px] m-text-muted tabular-nums flex-wrap">
-                        <span className="inline-flex items-center gap-1 truncate max-w-[130px]">
-                          <span
-                            className="h-1.5 w-1.5 rounded-full shrink-0"
-                            style={{ backgroundColor: pos.bot_color }}
-                          />
-                          <span className="truncate">{botName(pos.bot_id, pos.bot_name)}</span>
-                        </span>
-
-                        {phase === 'awaiting_oracle' && delayed ? (
-                          <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold m-text-neg">
-                            <AlertTriangle size={10} />
-                            {t.status.settlingDelayed}
-                          </span>
-                        ) : phase === 'awaiting_oracle' ? (
-                          <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-amber-500">
-                            <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
-                            {t.status.settling}
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold" style={{ color: 'var(--m-accent)' }}>
-                            <Clock size={10} />
-                            {fmtCountdown(secToEnd, t)}
-                          </span>
-                        )}
-                      </div>
+                      )}
                     </div>
 
-                    <div className="text-right shrink-0 tabular-nums">
-                      <div
-                        className={`text-[13.5px] font-bold leading-snug ${
-                          mtmPnl > 0.004
-                            ? 'm-text-pos'
-                            : mtmPnl < -0.004
-                              ? 'm-text-neg'
-                              : 'm-text-muted'
-                        }`}
+                    {/* Line 2: Market title + outcome */}
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[13px] font-semibold truncate leading-snug">
+                        {titleText}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${outcomeBadgeClass(
+                          pos.outcome
+                        )}`}
                       >
-                        {fmtSignedUsd(mtmPnl)}
+                        {pos.outcome}
+                      </span>
+                    </div>
+
+                    {/* Bottom row: MTM + Status + Win chance left | Colored Profit & Payout box right */}
+                    <div className="flex items-end justify-between gap-2.5 pt-0.5">
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span
+                            className={`text-[13px] font-bold shrink-0 ${
+                              mtmPnl > 0.004
+                                ? 'm-text-pos'
+                                : mtmPnl < -0.004
+                                  ? 'm-text-neg'
+                                  : 'm-text-muted'
+                            }`}
+                          >
+                            {fmtSignedUsd(mtmPnl, 2)}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded-full text-[9.5px] font-semibold truncate ${hintMeta.cls}`}
+                          >
+                            {hintMeta.label}
+                          </span>
+                        </div>
+                        {winChanceLabel && winChancePct !== null && (
+                          <div
+                            data-testid="mobile-feed-win-chance"
+                            className="text-[10.5px] m-text-muted truncate"
+                          >
+                            {ms.portfolio.winChance}{' '}
+                            <span className={`font-semibold ${winChanceColorClass(winChancePct)}`}>
+                              {winChanceLabel}
+                            </span>
+                          </div>
+                        )}
                       </div>
-                      <div className="text-[10.5px] m-text-muted mt-0.5">
-                        {ms.portfolio.ifWon}{' '}
-                        <span className="font-semibold m-text-sec">
-                          {fmtCompactSignedUsd(winNet)}
+
+                      <div
+                        data-testid="mobile-feed-payout-box"
+                        data-tone={payoutBox.tone}
+                        className={`inline-flex flex-col items-end px-2.5 py-1 rounded-xl border leading-tight shrink-0 ${boxCls.container}`}
+                      >
+                        <span
+                          className={`text-[12.5px] font-bold whitespace-nowrap ${boxCls.amount}`}
+                        >
+                          {payoutBox.amountUsd !== null
+                            ? fmtSignedUsd(payoutBox.amountUsd, 2)
+                            : '—'}
                         </span>
+                        {payoutBox.payoutUsd !== null && (
+                          <span className="text-[10px] m-text-muted whitespace-nowrap mt-0.5">
+                            {ms.portfolio.revenueShort} {fmtUsd(payoutBox.payoutUsd, 2)}
+                          </span>
+                        )}
                       </div>
                     </div>
                   </button>

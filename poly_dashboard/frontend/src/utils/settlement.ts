@@ -339,10 +339,198 @@ export function fmtBotNextSettlement(
 
 export function resolveOutcomeHint(pos: PositionItem): OutcomeHint {
   if (pos.outcome_hint) return pos.outcome_hint;
-  if (pos.mtm_source !== 'clob_mid' || pos.mtm_price === undefined) return 'in_play';
-  if (pos.mtm_price >= 0.85) return 'likely_win';
-  if (pos.mtm_price <= 0.15) return 'likely_loss';
+  const livePrice =
+    typeof pos.current_price === 'number' && Number.isFinite(pos.current_price)
+      ? pos.current_price
+      : pos.mtm_source === 'clob_mid' &&
+          typeof pos.mtm_price === 'number' &&
+          Number.isFinite(pos.mtm_price)
+        ? pos.mtm_price
+        : null;
+  if (livePrice === null) return 'in_play';
+  if (livePrice >= 0.85) return 'likely_win';
+  if (livePrice <= 0.15) return 'likely_loss';
   return 'in_play';
+}
+
+export type WinChanceTone = 'high' | 'mid' | 'low';
+
+function toFiniteNumber(value: number | null | undefined): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  return value;
+}
+
+function clamp01(value: number): number {
+  return Math.min(1, Math.max(0, value));
+}
+
+/**
+ * Computes current market win probability in percent [0..100]:
+ * prefers live `current_price` (or `clob_mid` `mtm_price`), falling back to `entry_price` / `entry_vwap`.
+ */
+export function getPositionWinChancePct(
+  pos: Pick<
+    PositionItem,
+    'current_price' | 'mtm_price' | 'mtm_source' | 'entry_price' | 'entry_vwap' | 'effective_price'
+  >
+): number | null {
+  const cur = toFiniteNumber(pos.current_price);
+  if (cur !== null) {
+    return Number((clamp01(cur) * 100).toFixed(1));
+  }
+  const mtm = toFiniteNumber(pos.mtm_price);
+  if (mtm !== null && (pos.mtm_source === 'clob_mid' || pos.mtm_source !== 'entry_fallback')) {
+    return Number((clamp01(mtm) * 100).toFixed(1));
+  }
+  return getEntryWinChancePct(pos);
+}
+
+/**
+ * Computes entry win probability in percent [0..100] from entry price (used on Closed deal cards).
+ */
+export function getEntryWinChancePct(
+  pos: Pick<PositionItem, 'entry_price' | 'entry_vwap' | 'effective_price'>
+): number | null {
+  const candidates = [
+    toFiniteNumber(pos.entry_price),
+    toFiniteNumber(pos.entry_vwap),
+    toFiniteNumber(pos.effective_price),
+  ];
+  for (const c of candidates) {
+    if (c !== null && c > 0) {
+      return Number((clamp01(c) * 100).toFixed(1));
+    }
+  }
+  return null;
+}
+
+/**
+ * Formats win chance percent:
+ * - 'precise': "50.5%", "44.5%", "61.5%", with clean integer "0%" and "100%" at endpoints.
+ * - 'integer': rounded integer percent ("44%") for compact closed-deal metadata.
+ */
+export function fmtWinChancePct(
+  pct: number | null | undefined,
+  mode: 'precise' | 'integer' = 'precise'
+): string | null {
+  const n = toFiniteNumber(pct);
+  if (n === null) return null;
+  const clamped = Math.min(100, Math.max(0, n));
+  if (mode === 'integer') {
+    return `${Math.round(clamped)}%`;
+  }
+  const rounded = Math.round(clamped * 10) / 10;
+  if (rounded <= 0) return '0%';
+  if (rounded >= 100) return '100%';
+  return `${rounded.toFixed(1)}%`;
+}
+
+/**
+ * Color tone for current win chance:
+ * - >= 65% => 'high' (green)
+ * - 35%..65% => 'mid' (neutral/sky)
+ * - < 35% => 'low' (red)
+ */
+export function getWinChanceTone(pct: number): WinChanceTone {
+  if (pct >= 65) return 'high';
+  if (pct < 35) return 'low';
+  return 'mid';
+}
+
+export function winChanceColorClass(pct: number): string {
+  const tone = getWinChanceTone(pct);
+  if (tone === 'high') return 'text-emerald-600 dark:text-emerald-400';
+  if (tone === 'low') return 'text-rose-600 dark:text-rose-400';
+  return 'text-sky-600 dark:text-sky-300';
+}
+
+export type PayoutBoxTone = 'win' | 'loss' | 'neutral';
+
+export interface FeedPayoutBoxData {
+  tone: PayoutBoxTone;
+  amountUsd: number | null;
+  payoutUsd: number | null;
+}
+
+/**
+ * Resolves the green/red Profit + Payout box for Open and Settling Trade Feed cards:
+ * - `likely_loss` => red box with expected loss (`-cost_usd`) and `$0.00` payout.
+ * - `in_play` / `likely_win` => green box with exact net win profit and potential payout.
+ */
+export function getOpenFeedPayoutBox(pos: PositionItem): FeedPayoutBoxData {
+  const hint = resolveOutcomeHint(pos);
+  const cost = Math.max(0, toFiniteNumber(pos.cost_usd) ?? 0);
+  if (hint === 'likely_loss') {
+    const lossAmount =
+      cost > 0.004 ? Number((-Math.abs(cost)).toFixed(2)) : getPositionMtmPnl(pos);
+    return {
+      tone: 'loss',
+      amountUsd: lossAmount,
+      payoutUsd: 0,
+    };
+  }
+  const potPayout =
+    toFiniteNumber(pos.potential_payout_usd) ??
+    toFiniteNumber(pos.win_potential?.payout_usd) ??
+    toFiniteNumber(pos.shares) ??
+    0;
+  const winNet =
+    toFiniteNumber(pos.win_potential?.net_profit_usd) ?? Number((potPayout - cost).toFixed(2));
+  return {
+    tone: 'win',
+    amountUsd: Number(winNet.toFixed(2)),
+    payoutUsd: Number(Math.max(0, potPayout).toFixed(2)),
+  };
+}
+
+/**
+ * Resolves the green/red Profit + Payout box for Closed Trade Feed cards:
+ * - `PnL >= 0` => green box with booked profit and actual payout.
+ * - `PnL < 0` => red box with booked loss and actual payout (`$0.00` on binary loss, or sale proceeds).
+ */
+export function getClosedFeedPayoutBox(
+  row: Pick<ResolvedClosedPosition, 'realizedPnlUsd' | 'payoutUsd' | 'costUsd'>
+): FeedPayoutBoxData {
+  const pnl = toFiniteNumber(row.realizedPnlUsd);
+  const rawPayout = toFiniteNumber(row.payoutUsd);
+  if (pnl === null) {
+    return {
+      tone: 'neutral',
+      amountUsd: null,
+      payoutUsd: rawPayout !== null ? Number(Math.max(0, rawPayout).toFixed(2)) : null,
+    };
+  }
+  const payout =
+    rawPayout !== null
+      ? Number(Math.max(0, rawPayout).toFixed(2))
+      : Number(Math.max(0, (toFiniteNumber(row.costUsd) ?? 0) + pnl).toFixed(2));
+  return {
+    tone: pnl < -0.004 ? 'loss' : 'win',
+    amountUsd: Number(pnl.toFixed(2)),
+    payoutUsd: payout,
+  };
+}
+
+export function payoutBoxClasses(tone: PayoutBoxTone): {
+  container: string;
+  amount: string;
+} {
+  if (tone === 'win') {
+    return {
+      container: 'bg-emerald-500/15 border-emerald-400/25',
+      amount: 'text-emerald-700 dark:text-emerald-300',
+    };
+  }
+  if (tone === 'loss') {
+    return {
+      container: 'bg-rose-500/15 border-rose-400/30',
+      amount: 'text-rose-700 dark:text-rose-300',
+    };
+  }
+  return {
+    container: 'bg-slate-200/60 dark:bg-white/[0.05] border-slate-300/60 dark:border-white/10',
+    amount: 'text-slate-600 dark:text-slate-300',
+  };
 }
 
 export function comparePositionsBySettlement(

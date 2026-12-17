@@ -36,6 +36,8 @@ export interface MobileStrings {
     feedTabClosed: string;
     entryShort: string;
     payoutShort: string;
+    winChance: string;
+    revenueShort: string;
     ifWon: string;
     deposit: string;
     realized: string;
@@ -200,6 +202,8 @@ const RU_MOBILE: MobileStrings = {
     feedTabClosed: 'Закрытые',
     entryShort: 'вход',
     payoutShort: 'выплата',
+    winChance: 'Шанс',
+    revenueShort: 'выручка',
     ifWon: 'при победе',
     deposit: 'Депозит',
     realized: 'Зафикс.',
@@ -376,6 +380,8 @@ const EN_MOBILE: MobileStrings = {
     feedTabClosed: 'Closed',
     entryShort: 'entry',
     payoutShort: 'payout',
+    winChance: 'Win chance',
+    revenueShort: 'payout',
     ifWon: 'if won',
     deposit: 'Deposit',
     realized: 'Realized',

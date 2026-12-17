@@ -682,3 +682,131 @@ def test_api_mtm_wallet_and_assistant_exclude_hidden_weather_in_paper_and_live(
     assert "weather_analytics" not in clean_facts
     assert clean_facts["portfolio"]["initial_deposit_usd"] == 2000.0
     assert clean_facts["portfolio"]["realized_pnl_usd"] == 100.0
+
+
+def test_collector_and_telemetry_expose_feed_price_and_payout_fields(tmp_path: Path, monkeypatch) -> None:
+    """Backend snapshot guarantees current_price, entry_price, cost_usd, potential_payout_usd, shares in Paper & Live."""
+    copy_db = tmp_path / "copy.db"
+    _create_bot_db(
+        copy_db,
+        bot_id="poly_copy",
+        initial_balance=2000.0,
+        cash_usd=1980.0,
+        open_positions=[
+            {
+                "id": 1,
+                "market_question": "Pacers vs Knicks",
+                "outcome": "Pacers",
+                "token_id": "tok_live_mid",
+                "shares": 20.2826,
+                "entry_price": 0.46,
+                "cost_usd": 9.33,
+                "status": "OPEN",
+            },
+            {
+                "id": 2,
+                "market_question": "Nuggets vs Heat",
+                "outcome": "Nuggets",
+                "token_id": "tok_no_mid",
+                "shares": 14.7143,
+                "entry_price": 0.63,
+                "cost_usd": 9.27,
+                "status": "OPEN",
+            },
+        ],
+        closed_positions=[
+            {
+                "id": 10,
+                "market_question": "Lakers Over 220.5",
+                "outcome": "Over",
+                "token_id": "tok_closed_1",
+                "shares": 22.6939,
+                "entry_price": 0.49,
+                "cost_usd": 11.12,
+                "status": "CLOSED",
+                "closed_at": "2026-12-17T14:30:00Z",
+                "pnl_usd": 11.29,
+                "payout_usd": 22.41,
+            },
+        ],
+    )
+
+    monkeypatch.setattr(hub_collector, "collect_system_metrics", lambda no_network=False: {"containers": []})
+    monkeypatch.setattr(
+        hub_collector,
+        "fetch_clob_midpoints",
+        lambda token_ids, no_network=False: {"tok_live_mid": 0.445},
+    )
+
+    bots_cfg = [
+        {
+            "id": "poly_copy",
+            "name": "Копитрейдер",
+            "module_type": "poly_copy",
+            "container_name": "sim_poly_copy",
+            "db_path": str(copy_db),
+            "accent_color": "#38bdf8",
+            "env": "paper",
+        }
+    ]
+    snap = hub_collector.collect_snapshot(bots_cfg, no_network=True, hidden_bots="poly_weather")
+    open_by_tok = {p["token_id"]: p for p in snap["open_positions"]}
+
+    # Live CLOB mid present => current_price = 0.445, entry_price = 0.46, exact potential_payout_usd = 20.28
+    p_mid = open_by_tok["tok_live_mid"]
+    assert p_mid["current_price"] == 0.445
+    assert p_mid["entry_price"] == 0.46
+    assert p_mid["cost_usd"] == 9.33
+    assert p_mid["shares"] == 20.2826
+    assert p_mid["potential_payout_usd"] == 20.28
+    assert p_mid["win_potential"]["net_profit_usd"] == 10.95
+
+    # CLOB mid missing => current_price is None (explicit fallback to entry_price on frontend)
+    p_fb = open_by_tok["tok_no_mid"]
+    assert p_fb["current_price"] is None
+    assert p_fb["entry_price"] == 0.63
+    assert p_fb["cost_usd"] == 9.27
+    assert p_fb["shares"] == 14.7143
+    assert p_fb["potential_payout_usd"] == 14.71
+
+    # Closed item carries entry_price, cost_usd, shares, payout_usd, potential_payout_usd
+    assert len(snap["recent_closed"]) == 1
+    rc = snap["recent_closed"][0]
+    assert rc["entry_price"] == 0.49
+    assert rc["cost_usd"] == 11.12
+    assert rc["shares"] == 22.6939
+    assert rc["potential_payout_usd"] == 22.69
+
+    # TelemetryManager defensive normalizer fills missing aliases on legacy/mock snapshots
+    mock_snap = {
+        "open_positions": [
+            {
+                "id": 99,
+                "bot_id": "live_poly_copy",
+                "entry_vwap": 0.47,
+                "mtm_price": 0.505,
+                "mtm_source": "clob_mid",
+                "cost_usd": 7.55,
+                "shares": 16.0638,
+                "win_potential": {"payout_usd": 16.06, "net_profit_usd": 8.51, "roi_pct": 112.77},
+            }
+        ],
+        "recent_closed": [
+            {
+                "id": 100,
+                "bot_id": "live_poly_copy",
+                "entry_vwap": 0.44,
+                "cost_usd": 8.0,
+                "shares": 18.1818,
+                "exit_price": 0.0,
+            }
+        ],
+        "bots": [],
+    }
+    TelemetryManager._ensure_feed_position_fields(mock_snap)
+    assert mock_snap["open_positions"][0]["current_price"] == 0.505
+    assert mock_snap["open_positions"][0]["entry_price"] == 0.47
+    assert mock_snap["open_positions"][0]["potential_payout_usd"] == 16.06
+    assert mock_snap["recent_closed"][0]["entry_price"] == 0.44
+    assert mock_snap["recent_closed"][0]["current_price"] == 0.0
+    assert mock_snap["recent_closed"][0]["potential_payout_usd"] == 18.18

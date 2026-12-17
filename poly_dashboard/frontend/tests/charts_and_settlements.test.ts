@@ -20,12 +20,20 @@ import {
   filterPositionsByFeedTab,
   fmtClosedFeedTime,
   fmtFeedSettlementTime,
+  fmtWinChancePct,
+  getClosedFeedPayoutBox,
   getClosedFeedStatusMeta,
+  getEntryWinChancePct,
+  getOpenFeedPayoutBox,
   getPositionMtmPnl,
+  getPositionWinChancePct,
   getSettlementSortGroup,
+  getWinChanceTone,
   isSettlementDelayed,
+  payoutBoxClasses,
   RECENT_CLOSED_FEED_LIMIT,
   shouldShowFeedSummary,
+  winChanceColorClass,
 } from '../src/utils/settlement.ts';
 import {
   computeStrategyFinancialMetrics,
@@ -36,7 +44,7 @@ import {
   humanSkipDescription,
   humanizeEventNote,
 } from '../src/utils/humanLabels.ts';
-import { fmtCompactSignedUsd } from '../src/utils/format.ts';
+import { fmtCompactSignedUsd, fmtSignedUsd, fmtUsd } from '../src/utils/format.ts';
 import { buildScopedChartSnapshot } from '../src/utils/liveScope.ts';
 import { getMobileStrings } from '../src/mobile/mobileI18n.ts';
 import { ru } from '../src/i18n/ru.ts';
@@ -1900,4 +1908,148 @@ test('Trade Feed supports Open / Settling / Closed tabs, closed card status badg
   assert.equal(mRu.portfolio.feedTabSettling, 'Расчёт');
   assert.equal(mRu.portfolio.feedTabClosed, 'Закрытые');
   assert.equal(mRu.portfolio.noSettlingDeals, 'Нет сделок на расчёте');
+});
+
+test('Trade Feed cards compute win chance %, exact cent formatting, and green/red Profit & Payout boxes', () => {
+  // 1. Current win chance % from live price + clamping + fallback to entry_price
+  assert.equal(
+    getPositionWinChancePct({ current_price: 0.505, entry_price: 0.47, entry_vwap: 0.47 }),
+    50.5
+  );
+  assert.equal(
+    getPositionWinChancePct({ current_price: 0.445, entry_price: 0.46, entry_vwap: 0.46 }),
+    44.5
+  );
+  assert.equal(
+    getPositionWinChancePct({ current_price: 0.615, entry_price: 0.63, entry_vwap: 0.63 }),
+    61.5
+  );
+  // Explicit 0.0 live price must NOT fall back to entry_price
+  assert.equal(
+    getPositionWinChancePct({ current_price: 0, entry_price: 0.5, entry_vwap: 0.5 }),
+    0
+  );
+  // Missing current_price + entry_fallback falls back cleanly to entry_price
+  assert.equal(
+    getPositionWinChancePct({
+      current_price: null,
+      mtm_price: 0.44,
+      mtm_source: 'entry_fallback',
+      entry_price: 0.44,
+      entry_vwap: 0.44,
+    }),
+    44
+  );
+  // Clamping out-of-range prices
+  assert.equal(getPositionWinChancePct({ current_price: 1.2, entry_vwap: 0.5 }), 100);
+  assert.equal(getPositionWinChancePct({ current_price: -0.1, entry_vwap: 0.5 }), 0);
+
+  // Formatting: 0.0% in middle, integer 0% / 100% at endpoints, integer mode for closed deals
+  assert.equal(fmtWinChancePct(50.5), '50.5%');
+  assert.equal(fmtWinChancePct(44.5), '44.5%');
+  assert.equal(fmtWinChancePct(61.5), '61.5%');
+  assert.equal(fmtWinChancePct(0), '0%');
+  assert.equal(fmtWinChancePct(100), '100%');
+  assert.equal(fmtWinChancePct(getEntryWinChancePct({ entry_price: 0.44, entry_vwap: 0.44 }), 'integer'), '44%');
+
+  // Win chance color coding: >=65% green, 35-65% sky/neutral, <35% red
+  assert.equal(getWinChanceTone(65), 'high');
+  assert.equal(getWinChanceTone(82.4), 'high');
+  assert.ok(winChanceColorClass(72).includes('emerald'));
+  assert.equal(getWinChanceTone(64.9), 'mid');
+  assert.equal(getWinChanceTone(50.5), 'mid');
+  assert.equal(getWinChanceTone(35), 'mid');
+  assert.ok(winChanceColorClass(50.5).includes('sky'));
+  assert.equal(getWinChanceTone(34.9), 'low');
+  assert.equal(getWinChanceTone(12), 'low');
+  assert.ok(winChanceColorClass(15.5).includes('rose'));
+
+  // 2. Open/Settling colored box: exact 2-decimal cents (NEVER round +$10.95 to +$11)
+  const inPlayPacers: PositionItem = {
+    ...makePos(1, 'Pacers vs Knicks', {
+      phase: 'in_progress',
+      source: 'gamma_api',
+      market_end_utc: '2026-12-18T03:00:00Z',
+    }),
+    outcome: 'Pacers',
+    entry_vwap: 0.46,
+    entry_price: 0.46,
+    current_price: 0.445,
+    mtm_price: 0.445,
+    mtm_source: 'clob_mid',
+    cost_usd: 9.33,
+    shares: 20.2826,
+    potential_payout_usd: 20.28,
+    unrealized_pnl_usd: -0.3,
+    outcome_hint: 'in_play',
+    win_potential: { payout_usd: 20.28, net_profit_usd: 10.95, roi_pct: 117.39 },
+  };
+  const openWinBox = getOpenFeedPayoutBox(inPlayPacers);
+  assert.equal(openWinBox.tone, 'win');
+  assert.equal(openWinBox.amountUsd, 10.95);
+  assert.equal(openWinBox.payoutUsd, 20.28);
+  assert.equal(fmtSignedUsd(openWinBox.amountUsd, 2), '+$10.95');
+  assert.equal(fmtUsd(openWinBox.payoutUsd, 2), '$20.28');
+  assert.ok(payoutBoxClasses(openWinBox.tone).container.includes('emerald'));
+
+  // Likely loss on Open/Settling => RED box with -cost_usd and $0.00 payout
+  const likelyLossPos: PositionItem = {
+    ...inPlayPacers,
+    id: 2,
+    current_price: 0.02,
+    mtm_price: 0.02,
+    mtm_source: 'clob_mid',
+    cost_usd: 9.33,
+    unrealized_pnl_usd: -8.92,
+    outcome_hint: 'likely_loss',
+  };
+  const openLossBox = getOpenFeedPayoutBox(likelyLossPos);
+  assert.equal(openLossBox.tone, 'loss');
+  assert.equal(openLossBox.amountUsd, -9.33);
+  assert.equal(openLossBox.payoutUsd, 0);
+  assert.equal(fmtSignedUsd(openLossBox.amountUsd, 2), '-$9.33');
+  assert.equal(fmtUsd(openLossBox.payoutUsd, 2), '$0.00');
+  assert.ok(payoutBoxClasses(openLossBox.tone).container.includes('rose'));
+
+  // 3. Closed deal colored box: green for PnL >= 0, red for PnL < 0
+  const closedWinBox = getClosedFeedPayoutBox({
+    costUsd: 11.12,
+    payoutUsd: 22.41,
+    realizedPnlUsd: 11.29,
+  });
+  assert.equal(closedWinBox.tone, 'win');
+  assert.equal(fmtSignedUsd(closedWinBox.amountUsd, 2), '+$11.29');
+  assert.equal(fmtUsd(closedWinBox.payoutUsd, 2), '$22.41');
+
+  const closedLossBox = getClosedFeedPayoutBox({
+    costUsd: 8.0,
+    payoutUsd: 0.0,
+    realizedPnlUsd: -8.0,
+  });
+  assert.equal(closedLossBox.tone, 'loss');
+  assert.equal(fmtSignedUsd(closedLossBox.amountUsd, 2), '-$8.00');
+  assert.equal(fmtUsd(closedLossBox.payoutUsd, 2), '$0.00');
+
+  const closedEarlySellLossBox = getClosedFeedPayoutBox({
+    costUsd: 133.91,
+    payoutUsd: 94.31,
+    realizedPnlUsd: -39.6,
+  });
+  assert.equal(closedEarlySellLossBox.tone, 'loss');
+  assert.equal(fmtSignedUsd(closedEarlySellLossBox.amountUsd, 2), '-$39.60');
+  assert.equal(fmtUsd(closedEarlySellLossBox.payoutUsd, 2), '$94.31');
+
+  // 4. Localization keys across ru / en / fr / vi and mobile
+  assert.equal(ru.feed.winChanceLabel, 'Шанс');
+  assert.equal(ru.feed.revenueLabel, 'выручка');
+  assert.equal(en.feed.winChanceLabel, 'Win chance');
+  assert.equal(en.feed.revenueLabel, 'payout');
+  for (const dict of [ru, en, fr, vi]) {
+    assert.ok(dict.feed.winChanceLabel.length > 0);
+    assert.ok(dict.feed.revenueLabel.length > 0);
+  }
+  assert.equal(getMobileStrings('ru').portfolio.winChance, 'Шанс');
+  assert.equal(getMobileStrings('ru').portfolio.revenueShort, 'выручка');
+  assert.equal(getMobileStrings('en').portfolio.winChance, 'Win chance');
+  assert.equal(getMobileStrings('en').portfolio.revenueShort, 'payout');
 });

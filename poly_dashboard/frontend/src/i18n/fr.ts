@@ -196,6 +196,8 @@ export const fr: TranslationDict = {
     ifWonLabel: 'Si gagné',
     ifWonPrefix: 'si gagné',
     onSuccess: 'Si gagné',
+    winChanceLabel: 'Chance',
+    revenueLabel: 'revenu',
     entryShort: 'mise',
     payoutShort: 'paiement',
     closedWin: 'Gagné',

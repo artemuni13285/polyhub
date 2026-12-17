@@ -217,6 +217,49 @@ def is_bot_hidden(
     )
 
 
+def _attach_feed_position_fields(item: dict[str, Any], *, is_open: bool) -> dict[str, Any]:
+    """Guarantee Trade Feed fields (`current_price`, `entry_price`, `cost_usd`, `potential_payout_usd`, `shares`)."""
+    entry_p = safe_float(item.get("entry_price"))
+    if entry_p <= 0.0:
+        entry_p = safe_float(item.get("entry_vwap"))
+    if entry_p <= 0.0:
+        entry_p = safe_float(item.get("effective_price"))
+    shares = safe_float(item.get("shares"))
+    cost = safe_float(item.get("cost_usd"))
+    if cost <= 0.0 and item.get("entry_cost_usd") is not None:
+        cost = safe_float(item.get("entry_cost_usd"))
+    win_pot = item.get("win_potential") if isinstance(item.get("win_potential"), dict) else None
+    pot_payout = (
+        safe_float(win_pot.get("payout_usd"))
+        if (win_pot is not None and win_pot.get("payout_usd") is not None)
+        else shares
+    )
+
+    item["entry_price"] = round(entry_p, 4) if entry_p > 0.0 else None
+    item["cost_usd"] = round(cost, 2)
+    item["shares"] = round(shares, 4)
+    item["potential_payout_usd"] = round(max(0.0, pot_payout), 2)
+
+    if is_open:
+        mtm_src = str(item.get("mtm_source") or "")
+        if item.get("current_price") is not None:
+            item["current_price"] = round(safe_float(item.get("current_price")), 4)
+        elif mtm_src == "clob_mid" and item.get("mtm_price") is not None:
+            item["current_price"] = round(safe_float(item.get("mtm_price")), 4)
+        elif mtm_src != "entry_fallback" and item.get("mtm_price") is not None:
+            item["current_price"] = round(safe_float(item.get("mtm_price")), 4)
+        else:
+            item["current_price"] = None
+    else:
+        if item.get("current_price") is not None:
+            item["current_price"] = round(safe_float(item.get("current_price")), 4)
+        elif item.get("exit_price") is not None:
+            item["current_price"] = round(safe_float(item.get("exit_price")), 4)
+        else:
+            item["current_price"] = None
+    return item
+
+
 def build_recent_closed(
     bots_output: list[dict[str, Any]],
     limit: int = RECENT_CLOSED_LIMIT,
@@ -239,6 +282,7 @@ def build_recent_closed(
             item.setdefault("bot_color", bcolor)
             if mtype:
                 item.setdefault("module_type", mtype)
+            _attach_feed_position_fields(item, is_open=False)
             all_closed.append(item)
 
     def _closed_sort_key(pos: dict[str, Any]) -> tuple[float, int]:
@@ -562,14 +606,41 @@ def enrich_closed_positions_from_trades_log(
         if not final_closed_at and matched_closes:
             final_closed_at = matched_closes[-1].get("timestamp")
 
+        recovered_entry_price = safe_float(pos.get("entry_price")) or safe_float(pos.get("entry_vwap"))
+        if recovered_entry_price <= 0.0 and matched_buys:
+            w_num = 0.0
+            w_den = 0.0
+            for br in matched_buys:
+                bp = safe_float(br.get("price")) or safe_float(br.get("effective_price"))
+                bs = safe_float(br.get("size_usd"))
+                if 0.0 < bp <= 1.0:
+                    weight = bs if bs > 0.0 else 1.0
+                    w_num += bp * weight
+                    w_den += weight
+            if w_den > 0.0:
+                recovered_entry_price = w_num / w_den
+        if recovered_entry_price <= 0.0:
+            sh = safe_float(pos.get("shares"))
+            if sh > 0.0 and entry_cost > 0.0:
+                implied = entry_cost / sh
+                if 0.0 < implied <= 1.0:
+                    recovered_entry_price = implied
+
         pos["entry_cost_usd"] = round(entry_cost, 2)
         pos["cost_usd"] = round(entry_cost, 2)
+        if recovered_entry_price > 0.0:
+            pos["entry_price"] = round(recovered_entry_price, 4)
+            if safe_float(pos.get("entry_vwap")) <= 0.0:
+                pos["entry_vwap"] = round(recovered_entry_price, 4)
+        else:
+            pos["entry_price"] = None
         pos["payout_usd"] = round(max(0.0, payout), 2) if payout is not None else None
         pos["realized_pnl_usd"] = round(realized_pnl, 2) if realized_pnl is not None else None
         pos["pnl_usd"] = pos["realized_pnl_usd"]
         pos["roi_pct"] = roi_pct
         pos["close_status"] = close_status
         pos["closed_at"] = final_closed_at
+        _attach_feed_position_fields(pos, is_open=False)
 
 
 def fetch_split_trades_log(
@@ -2952,7 +3023,14 @@ def collect_snapshot(
             mtm_val = shares * mtm_p
             unreal = mtm_val - cost
             unreal_pct = (unreal / cost * 100.0) if cost > 0 else 0.0
+            win_pot = p.get("win_potential") or calc_win_potential(shares, cost)
+            p["win_potential"] = win_pot
             p["mtm_price"] = round(mtm_p, 4)
+            p["current_price"] = round(mtm_p, 4) if mtm_src == "clob_mid" else None
+            p["entry_price"] = round(entry_p, 4) if entry_p > 0.0 else None
+            p["cost_usd"] = round(cost, 2)
+            p["shares"] = round(shares, 4)
+            p["potential_payout_usd"] = round(max(0.0, safe_float(win_pot.get("payout_usd"))), 2)
             p["mtm_source"] = mtm_src
             p["mtm_value_usd"] = round(mtm_val, 2)
             p["unrealized_pnl_usd"] = round(unreal, 2)
@@ -2961,7 +3039,7 @@ def collect_snapshot(
                 mtm_price=mtm_p if mtm_src == "clob_mid" else None,
                 mtm_source=mtm_src,
                 cost_usd=cost,
-                win_potential=p.get("win_potential") or calc_win_potential(shares, cost),
+                win_potential=win_pot,
                 unrealized_pnl_usd=unreal,
                 mtm_value_usd=mtm_val,
             )

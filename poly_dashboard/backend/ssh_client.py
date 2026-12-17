@@ -384,6 +384,76 @@ class TelemetryManager:
         }
         return summary_update, analytics_update
 
+    @staticmethod
+    def _normalize_feed_position(pos: dict[str, Any], *, is_open: bool) -> dict[str, Any]:
+        """Guarantee `current_price`, `entry_price`, `cost_usd`, `potential_payout_usd`, `shares` on feed items."""
+        def _opt_float(val: Any) -> float | None:
+            if val is None or val == "":
+                return None
+            try:
+                num = float(val)
+                return num if (num == num and abs(num) != float("inf")) else None
+            except (TypeError, ValueError):
+                return None
+
+        entry_p = _opt_float(pos.get("entry_price"))
+        if entry_p is None or entry_p <= 0.0:
+            vwap = _opt_float(pos.get("entry_vwap"))
+            eff = _opt_float(pos.get("effective_price"))
+            entry_p = vwap if (vwap is not None and vwap > 0.0) else (eff if (eff is not None and eff > 0.0) else None)
+        pos["entry_price"] = round(entry_p, 4) if entry_p is not None else None
+
+        shares = _opt_float(pos.get("shares")) or 0.0
+        cost = _opt_float(pos.get("cost_usd"))
+        if cost is None or cost <= 0.0:
+            ec = _opt_float(pos.get("entry_cost_usd"))
+            cost = ec if (ec is not None and ec > 0.0) else (cost or 0.0)
+        pos["shares"] = round(shares, 4)
+        pos["cost_usd"] = round(cost, 2)
+
+        win_pot = pos.get("win_potential") if isinstance(pos.get("win_potential"), dict) else None
+        pot_payout = _opt_float(pos.get("potential_payout_usd"))
+        if pot_payout is None:
+            if win_pot is not None and win_pot.get("payout_usd") is not None:
+                pot_payout = _opt_float(win_pot.get("payout_usd")) or 0.0
+            else:
+                pot_payout = shares
+        pos["potential_payout_usd"] = round(max(0.0, pot_payout), 2)
+
+        if is_open:
+            cur_p = _opt_float(pos.get("current_price"))
+            if cur_p is None:
+                mtm_src = str(pos.get("mtm_source") or "")
+                mtm_p = _opt_float(pos.get("mtm_price"))
+                if mtm_p is not None and (mtm_src == "clob_mid" or mtm_src != "entry_fallback"):
+                    cur_p = mtm_p
+            pos["current_price"] = round(cur_p, 4) if cur_p is not None else None
+        else:
+            cur_p = _opt_float(pos.get("current_price"))
+            if cur_p is None:
+                cur_p = _opt_float(pos.get("exit_price"))
+            pos["current_price"] = round(cur_p, 4) if cur_p is not None else None
+        return pos
+
+    @classmethod
+    def _ensure_feed_position_fields(cls, snapshot: dict[str, Any]) -> None:
+        """Ensure open and closed feed items across snapshot and bots carry normalized price/payout fields."""
+        for pos in snapshot.get("open_positions") or []:
+            if isinstance(pos, dict):
+                cls._normalize_feed_position(pos, is_open=True)
+        for pos in snapshot.get("recent_closed") or []:
+            if isinstance(pos, dict):
+                cls._normalize_feed_position(pos, is_open=False)
+        for bot in snapshot.get("bots") or []:
+            if not isinstance(bot, dict):
+                continue
+            for pos in bot.get("open_positions") or []:
+                if isinstance(pos, dict):
+                    cls._normalize_feed_position(pos, is_open=True)
+            for pos in bot.get("closed_positions") or []:
+                if isinstance(pos, dict):
+                    cls._normalize_feed_position(pos, is_open=False)
+
     @classmethod
     def _ensure_recent_closed(cls, snapshot: dict[str, Any], limit: int = RECENT_CLOSED_LIMIT) -> None:
         """Ensure snapshot carries `recent_closed` (newest-first, up to `limit`) across visible bots."""
@@ -658,6 +728,7 @@ class TelemetryManager:
                 res = dict(existing)
                 self._apply_hidden_bots_filter(res)
                 self._ensure_recent_closed(res)
+                self._ensure_feed_position_fields(res)
                 await self._attach_mtm_history(res, env_key)
                 res["env"] = env_key
                 res["ssh"] = self.get_ssh_meta(env_key)
@@ -692,6 +763,7 @@ class TelemetryManager:
                         await self._settlement_cache.enrich_snapshot(parsed)
                         self._apply_live_bot_modes(parsed, env_key)
                         self._ensure_recent_closed(parsed)
+                        self._ensure_feed_position_fields(parsed)
                         self._snapshots[env_key] = parsed
                         self._last_success_ts_by_env[env_key] = time.time()
                         self._last_success_at_by_env[env_key] = utc_now_iso()
@@ -708,6 +780,7 @@ class TelemetryManager:
                 res = dict(self._snapshots[env_key])
                 self._apply_hidden_bots_filter(res)
                 self._ensure_recent_closed(res)
+                self._ensure_feed_position_fields(res)
                 await self._attach_mtm_history(res, env_key)
                 res["env"] = env_key
                 res["ssh"] = self.get_ssh_meta(env_key)

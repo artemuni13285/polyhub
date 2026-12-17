@@ -196,6 +196,8 @@ export const ru: TranslationDict = {
     ifWonLabel: 'При победе',
     ifWonPrefix: 'при победе',
     onSuccess: 'При победе',
+    winChanceLabel: 'Шанс',
+    revenueLabel: 'выручка',
     entryShort: 'вход',
     payoutShort: 'выплата',
     closedWin: 'Победа',

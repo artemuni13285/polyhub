@@ -216,6 +216,11 @@ test('Desktop and Mobile Trade Feed components render Open/Settling/Closed tabs 
   assert.ok(feedSrc.includes("key: 'closed'"));
   assert.ok(!feedSrc.includes("key: '24h'"));
   assert.ok(feedSrc.includes('feed-closed-card'));
+  assert.ok(feedSrc.includes('feed-card-win-chance'));
+  assert.ok(feedSrc.includes('feed-card-payout-box'));
+  assert.ok(feedSrc.includes('feed-closed-payout-box'));
+  assert.ok(!feedSrc.includes('fmtCompactSignedUsd'));
+  assert.ok(!feedSrc.includes('t.feed.ifWonPrefix'));
 
   const mobilePortSrc = fs.readFileSync(
     path.resolve(__dirname, '../src/mobile/MobilePortfolioScreen.tsx'),
@@ -226,6 +231,10 @@ test('Desktop and Mobile Trade Feed components render Open/Settling/Closed tabs 
   assert.ok(mobilePortSrc.includes("key: 'settling'"));
   assert.ok(mobilePortSrc.includes("key: 'closed'"));
   assert.ok(mobilePortSrc.includes('mobile-feed-closed-card'));
+  assert.ok(mobilePortSrc.includes('mobile-feed-win-chance'));
+  assert.ok(mobilePortSrc.includes('mobile-feed-payout-box'));
+  assert.ok(mobilePortSrc.includes('mobile-feed-closed-payout-box'));
+  assert.ok(!mobilePortSrc.includes('fmtCompactSignedUsd'));
 
   const walletSrc = fs.readFileSync(
     path.resolve(__dirname, '../src/components/WalletScreen.tsx'),

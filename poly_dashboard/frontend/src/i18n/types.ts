@@ -189,6 +189,8 @@ export interface TranslationDict {
     ifWonLabel: string;
     ifWonPrefix: string;
     onSuccess: string;
+    winChanceLabel: string;
+    revenueLabel: string;
     entryShort: string;
     payoutShort: string;
     closedWin: string;

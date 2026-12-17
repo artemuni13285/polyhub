@@ -4,7 +4,6 @@ import { useI18n } from '../i18n';
 import type { PositionItem } from '../types';
 import type { ResolvedClosedPosition } from '../utils/closedPositions';
 import {
-  fmtCompactSignedUsd,
   fmtSignedPct,
   fmtSignedUsd,
   fmtUsd,
@@ -19,13 +18,20 @@ import {
   fmtCountdown,
   fmtFeedSettlementTime,
   fmtSettlementTooltip,
+  fmtWinChancePct,
+  getClosedFeedPayoutBox,
   getClosedFeedStatusMeta,
+  getEntryWinChancePct,
   getLivePhase,
+  getOpenFeedPayoutBox,
   getPositionMtmPnl,
+  getPositionWinChancePct,
   getSecondsToEnd,
   isSettlementDelayed,
+  payoutBoxClasses,
   resolveOutcomeHint,
   shouldShowFeedSummary,
+  winChanceColorClass,
   type FeedFilter,
 } from '../utils/settlement';
 
@@ -186,7 +192,7 @@ export const UpcomingSettlementsFeed: React.FC<UpcomingSettlementsFeedProps> = (
                 data-testid="feed-summary-win"
                 className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 mt-0.5"
               >
-                {fmtCompactSignedUsd(summarySettling.winProfitUsd)}
+                {fmtSignedUsd(summarySettling.winProfitUsd, 2)}
               </div>
             </div>
           </div>
@@ -213,8 +219,10 @@ export const UpcomingSettlementsFeed: React.FC<UpcomingSettlementsFeedProps> = (
                   : pos.market_question || pos.question || pos.market_label;
               const displayBot = botName(pos.bot_id, pos.bot_name);
               const closedTimeLabel = fmtClosedFeedTime(pos.closed_at, locale, timezone);
-              const hasPayout = row.payoutUsd !== null;
-              const positivePayout = hasPayout && (row.payoutUsd ?? 0) > 0.004;
+              const entryChancePct = getEntryWinChancePct(pos);
+              const entryChanceLabel = fmtWinChancePct(entryChancePct, 'integer');
+              const payoutBox = getClosedFeedPayoutBox(row);
+              const boxCls = payoutBoxClasses(payoutBox.tone);
 
               return (
                 <button
@@ -257,46 +265,62 @@ export const UpcomingSettlementsFeed: React.FC<UpcomingSettlementsFeedProps> = (
                     )}
                   </div>
 
-                  {/* Line 3: Large Net PnL + Status badge + subtle ROI */}
-                  <div className="flex items-center justify-between gap-2 pt-0.5 tabular-nums">
-                    <div className="flex items-center gap-1.5 min-w-0">
+                  {/* Bottom row: Status + ROI + Entry chance left | Colored PnL + Payout box right */}
+                  <div className="flex items-end justify-between gap-2 pt-1 tabular-nums">
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          data-testid="feed-closed-status"
+                          className={`px-1.5 py-0.5 rounded-md text-[10px] font-semibold border truncate ${statusMeta.desktopClass}`}
+                        >
+                          {statusMeta.label}
+                        </span>
+                        {row.roiPct !== null && (
+                          <span className="text-[10.5px] font-medium text-slate-400 dark:text-slate-400 shrink-0">
+                            {fmtSignedPct(row.roiPct)}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1 text-[10.5px] text-slate-500 dark:text-slate-400 min-w-0 truncate">
+                        {entryChanceLabel ? (
+                          <>
+                            <span className="font-medium text-slate-600 dark:text-slate-300 shrink-0">
+                              {fmtUsd(row.costUsd, 2)}
+                            </span>
+                            <span className="shrink-0">·</span>
+                            <span data-testid="feed-closed-entry-chance" className="truncate">
+                              {t.feed.entryShort} {entryChanceLabel}
+                            </span>
+                          </>
+                        ) : (
+                          <span className="truncate">
+                            {t.feed.entryShort}{' '}
+                            <span className="font-medium text-slate-600 dark:text-slate-300">
+                              {fmtUsd(row.costUsd, 2)}
+                            </span>
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div
+                      data-testid="feed-closed-payout-box"
+                      data-tone={payoutBox.tone}
+                      className={`inline-flex flex-col items-end px-2.5 py-1 rounded-xl border leading-tight shrink-0 ${boxCls.container}`}
+                    >
                       <span
                         data-testid="feed-closed-pnl"
-                        className={`text-[13.5px] font-bold shrink-0 ${pnlColorClass(
-                          row.realizedPnlUsd
-                        )}`}
+                        className={`text-[12.5px] font-bold whitespace-nowrap ${boxCls.amount}`}
                       >
-                        {row.realizedPnlUsd !== null ? fmtSignedUsd(row.realizedPnlUsd) : '—'}
+                        {payoutBox.amountUsd !== null ? fmtSignedUsd(payoutBox.amountUsd, 2) : '—'}
                       </span>
-                      <span
-                        data-testid="feed-closed-status"
-                        className={`px-1.5 py-0.5 rounded-md text-[10px] font-semibold border truncate ${statusMeta.desktopClass}`}
-                      >
-                        {statusMeta.label}
-                      </span>
-                    </div>
-                    {row.roiPct !== null && (
-                      <span className="text-[10.5px] font-medium text-slate-400 dark:text-slate-400 shrink-0">
-                        {fmtSignedPct(row.roiPct)}
-                      </span>
-                    )}
-                  </div>
-
-                  {/* Line 4: Entry -> Payout sub-line */}
-                  <div className="text-[10.5px] text-slate-500 dark:text-slate-400 tabular-nums truncate">
-                    {t.feed.entryShort}{' '}
-                    <span className="font-medium text-slate-600 dark:text-slate-300">
-                      {fmtUsd(row.costUsd)}
-                    </span>
-                    {hasPayout && (
-                      <>
-                        {' → '}
-                        {positivePayout ? `${t.feed.payoutShort} ` : ''}
-                        <span className="font-medium text-slate-600 dark:text-slate-300">
-                          {fmtUsd(row.payoutUsd)}
+                      {payoutBox.payoutUsd !== null && (
+                        <span className="text-[10px] text-slate-500 dark:text-slate-400 whitespace-nowrap mt-0.5">
+                          {t.feed.revenueLabel} {fmtUsd(payoutBox.payoutUsd, 2)}
                         </span>
-                      </>
-                    )}
+                      )}
+                    </div>
                   </div>
                 </button>
               );
@@ -316,7 +340,10 @@ export const UpcomingSettlementsFeed: React.FC<UpcomingSettlementsFeedProps> = (
             const secToEnd = getSecondsToEnd(pos.settlement, nowMs);
             const hint = resolveOutcomeHint(pos);
             const mtmPnl = getPositionMtmPnl(pos);
-            const winNetProfit = pos.win_potential?.net_profit_usd ?? 0;
+            const winChancePct = getPositionWinChancePct(pos);
+            const winChanceLabel = fmtWinChancePct(winChancePct, 'precise');
+            const payoutBox = getOpenFeedPayoutBox(pos);
+            const boxCls = payoutBoxClasses(payoutBox.tone);
 
             const tooltip = fmtSettlementTooltip(
               pos.settlement,
@@ -410,44 +437,68 @@ export const UpcomingSettlementsFeed: React.FC<UpcomingSettlementsFeedProps> = (
                   </span>
                 </div>
 
-                {/* Line 3: Prominent Honest Current MTM + Outcome Hint */}
-                <div className="flex items-center justify-between gap-2 pt-0.5 tabular-nums">
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <span
-                      data-testid="feed-card-mtm"
-                      className={`text-[13px] font-bold shrink-0 ${pnlColorClass(mtmPnl)}`}
-                    >
-                      {fmtSignedUsd(mtmPnl)}
-                    </span>
-                    <span
-                      className={`px-1.5 py-0.5 rounded-md text-[10px] font-medium border truncate ${statusClass}`}
-                    >
-                      {statusLabel}
-                    </span>
+                {/* Bottom row: Left (MTM + Status + Win chance) | Right (Colored Profit & Payout Box) */}
+                <div className="flex items-end justify-between gap-2 pt-1 tabular-nums">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        data-testid="feed-card-mtm"
+                        className={`text-[13px] font-bold shrink-0 ${pnlColorClass(mtmPnl)}`}
+                      >
+                        {fmtSignedUsd(mtmPnl, 2)}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded-md text-[10px] font-medium border truncate ${statusClass}`}
+                      >
+                        {statusLabel}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 text-[10.5px] min-w-0">
+                      {winChanceLabel && winChancePct !== null && (
+                        <span
+                          data-testid="feed-card-win-chance"
+                          className="inline-flex items-center gap-1 shrink-0"
+                        >
+                          <span className="text-slate-500 dark:text-slate-400">
+                            {t.feed.winChanceLabel}
+                          </span>
+                          <span className={`font-semibold ${winChanceColorClass(winChancePct)}`}>
+                            {winChanceLabel}
+                          </span>
+                        </span>
+                      )}
+                      {timeLabel && (
+                        <span
+                          className={`truncate ${
+                            delayed
+                              ? 'text-rose-600/90 dark:text-rose-300/90 font-medium'
+                              : 'text-slate-400 dark:text-slate-400'
+                          }`}
+                        >
+                          {winChanceLabel ? `· ${timeLabel}` : timeLabel}
+                        </span>
+                      )}
+                    </div>
                   </div>
 
-                  {timeLabel && (
-                    <span
-                      className={`text-[10px] shrink-0 ${
-                        delayed
-                          ? 'text-rose-600/90 dark:text-rose-300/90 font-medium'
-                          : 'text-slate-400 dark:text-slate-400'
-                      }`}
-                    >
-                      {timeLabel}
-                    </span>
-                  )}
-                </div>
-
-                {/* Line 4: Subtle Secondary Ceiling Potential ("при победе +$37" or "+$0.48" below $10) */}
-                <div className="text-[10.5px] text-slate-500 dark:text-slate-400 tabular-nums">
-                  {t.feed.ifWonPrefix}{' '}
-                  <span
-                    data-testid="feed-card-win"
-                    className="font-medium text-slate-600 dark:text-slate-300"
+                  <div
+                    data-testid="feed-card-payout-box"
+                    data-tone={payoutBox.tone}
+                    className={`inline-flex flex-col items-end px-2.5 py-1 rounded-xl border leading-tight shrink-0 ${boxCls.container}`}
                   >
-                    {fmtCompactSignedUsd(winNetProfit)}
-                  </span>
+                    <span
+                      data-testid="feed-card-win"
+                      className={`text-[12.5px] font-bold whitespace-nowrap ${boxCls.amount}`}
+                    >
+                      {payoutBox.amountUsd !== null ? fmtSignedUsd(payoutBox.amountUsd, 2) : '—'}
+                    </span>
+                    {payoutBox.payoutUsd !== null && (
+                      <span className="text-[10px] text-slate-500 dark:text-slate-400 whitespace-nowrap mt-0.5">
+                        {t.feed.revenueLabel} {fmtUsd(payoutBox.payoutUsd, 2)}
+                      </span>
+                    )}
+                  </div>
                 </div>
               </button>
             );

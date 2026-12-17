@@ -5,7 +5,6 @@ import type { ContourEnv, DashboardSnapshot, PositionItem } from '../types';
 import { getLiveScope, isMicroLiveBot } from '../utils/liveScope';
 import { resolveClosedPositions, type ClosedOutcomeKind } from '../utils/closedPositions';
 import {
-  fmtCompactSignedUsd,
   fmtSignedPct,
   fmtSignedUsd,
   fmtUsd,
@@ -17,12 +16,19 @@ import {
   fmtClosedFeedTime,
   fmtCountdown,
   fmtFeedSettlementTime,
+  fmtWinChancePct,
+  getClosedFeedPayoutBox,
   getClosedFeedStatusMeta,
+  getEntryWinChancePct,
   getLivePhase,
+  getOpenFeedPayoutBox,
   getPositionMtmPnl,
+  getPositionWinChancePct,
   getSecondsToEnd,
   isSettlementDelayed,
+  payoutBoxClasses,
   resolveOutcomeHint,
+  winChanceColorClass,
 } from '../utils/settlement';
 import { getMobileStrings } from './mobileI18n';
 
@@ -185,8 +191,11 @@ export const MobileDealsScreen: React.FC<MobileDealsScreenProps> = ({
     const delayed = isSettlementDelayed(pos.settlement, countdownNowMs);
     const secToEnd = getSecondsToEnd(pos.settlement, countdownNowMs);
     const mtmPnl = getPositionMtmPnl(pos);
-    const winNet = pos.win_potential?.net_profit_usd ?? 0;
     const hint = resolveOutcomeHint(pos);
+    const winChancePct = getPositionWinChancePct(pos);
+    const winChanceLabel = fmtWinChancePct(winChancePct, 'precise');
+    const payoutBox = getOpenFeedPayoutBox(pos);
+    const boxCls = payoutBoxClasses(payoutBox.tone);
     const timeLabel = fmtFeedSettlementTime(pos.settlement, countdownNowMs, t, locale, timezone);
 
     const titleText =
@@ -250,31 +259,53 @@ export const MobileDealsScreen: React.FC<MobileDealsScreenProps> = ({
           </span>
         </div>
 
-        {/* Line 3: Stake/Hint + MTM PnL + Win Potential */}
-        <div className="flex items-center justify-between gap-2 pt-0.5 text-xs">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <span className="m-text-muted">{fmtUsd(pos.cost_usd)}</span>
-            {showHint && (
-              <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold truncate ${hintMeta.cls}`}>
+        {/* Bottom row: MTM + Status + Win chance left | Colored Profit & Payout box right */}
+        <div className="flex items-end justify-between gap-2.5 pt-0.5">
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span
+                className={`text-[13px] font-bold shrink-0 ${
+                  mtmPnl > 0.004 ? 'm-text-pos' : mtmPnl < -0.004 ? 'm-text-neg' : 'm-text-muted'
+                }`}
+              >
+                {fmtSignedUsd(mtmPnl, 2)}
+              </span>
+              <span className={`px-2 py-0.5 rounded-full text-[9.5px] font-semibold truncate ${hintMeta.cls}`}>
                 {hintMeta.label}
               </span>
-            )}
-            {showHint && timeLabel && (
-              <span className="text-[10.5px] m-text-muted shrink-0">{timeLabel}</span>
-            )}
+            </div>
+            <div className="flex items-center gap-1.5 text-[10.5px] m-text-muted min-w-0 truncate">
+              {winChanceLabel && winChancePct !== null && (
+                <span className="shrink-0">
+                  {ms.portfolio.winChance}{' '}
+                  <span className={`font-semibold ${winChanceColorClass(winChancePct)}`}>
+                    {winChanceLabel}
+                  </span>
+                </span>
+              )}
+              {showHint && timeLabel ? (
+                <span className="truncate">{winChanceLabel ? `· ${timeLabel}` : timeLabel}</span>
+              ) : (
+                <span className="truncate">
+                  {winChanceLabel ? `· ${fmtUsd(pos.cost_usd, 2)}` : fmtUsd(pos.cost_usd, 2)}
+                </span>
+              )}
+            </div>
           </div>
 
-          <div className="text-right shrink-0">
-            <span
-              className={`font-bold ${
-                mtmPnl > 0.004 ? 'm-text-pos' : mtmPnl < -0.004 ? 'm-text-neg' : 'm-text-muted'
-              }`}
-            >
-              {fmtSignedUsd(mtmPnl)}
+          <div
+            data-testid="mobile-deals-payout-box"
+            data-tone={payoutBox.tone}
+            className={`inline-flex flex-col items-end px-2.5 py-1 rounded-xl border leading-tight shrink-0 ${boxCls.container}`}
+          >
+            <span className={`text-[12.5px] font-bold whitespace-nowrap ${boxCls.amount}`}>
+              {payoutBox.amountUsd !== null ? fmtSignedUsd(payoutBox.amountUsd, 2) : '—'}
             </span>
-            <span className="text-[11px] m-text-muted ml-1.5">
-              → {fmtCompactSignedUsd(winNet)}
-            </span>
+            {payoutBox.payoutUsd !== null && (
+              <span className="text-[10px] m-text-muted whitespace-nowrap mt-0.5">
+                {ms.portfolio.revenueShort} {fmtUsd(payoutBox.payoutUsd, 2)}
+              </span>
+            )}
           </div>
         </div>
       </button>
@@ -417,8 +448,10 @@ export const MobileDealsScreen: React.FC<MobileDealsScreenProps> = ({
                   ? `${pos.city} · ${pos.bucket_label}`
                   : pos.market_question || pos.question || pos.market_label;
               const closedTime = fmtClosedFeedTime(pos.closed_at, locale, timezone);
-              const hasPayout = row.payoutUsd !== null;
-              const positivePayout = hasPayout && (row.payoutUsd ?? 0) > 0.004;
+              const entryChancePct = getEntryWinChancePct(pos);
+              const entryChanceLabel = fmtWinChancePct(entryChancePct, 'integer');
+              const payoutBox = getClosedFeedPayoutBox(row);
+              const boxCls = payoutBoxClasses(payoutBox.tone);
 
               return (
                 <button
@@ -451,39 +484,52 @@ export const MobileDealsScreen: React.FC<MobileDealsScreenProps> = ({
                     </span>
                   </div>
 
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span
-                        className={`font-bold shrink-0 ${
-                          (row.realizedPnlUsd ?? 0) > 0.004
-                            ? 'm-text-pos'
-                            : (row.realizedPnlUsd ?? 0) < -0.004
-                              ? 'm-text-neg'
-                              : 'm-text-sec'
-                        }`}
-                      >
-                        {row.realizedPnlUsd !== null ? fmtSignedUsd(row.realizedPnlUsd) : '—'}
-                      </span>
-                      <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold truncate ${statusMeta.mobileClass}`}
-                      >
-                        {statusMeta.label}
-                      </span>
+                  <div className="flex items-end justify-between gap-2.5 pt-0.5">
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold truncate ${statusMeta.mobileClass}`}
+                        >
+                          {statusMeta.label}
+                        </span>
+                        {row.roiPct !== null && (
+                          <span className="text-[10.5px] m-text-muted shrink-0">
+                            {fmtSignedPct(row.roiPct)}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[10.5px] m-text-muted truncate">
+                        {entryChanceLabel ? (
+                          <>
+                            <span className="font-medium m-text-sec">{fmtUsd(row.costUsd, 2)}</span>
+                            {' · '}
+                            <span>
+                              {ms.portfolio.entryShort} {entryChanceLabel}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            {ms.portfolio.entryShort}{' '}
+                            <span className="font-medium m-text-sec">{fmtUsd(row.costUsd, 2)}</span>
+                          </>
+                        )}
+                      </div>
                     </div>
-                    {row.roiPct !== null && (
-                      <span className="text-[10.5px] m-text-muted shrink-0">
-                        {fmtSignedPct(row.roiPct)}
-                      </span>
-                    )}
-                  </div>
 
-                  <div className="text-[11px] m-text-muted truncate">
-                    {ms.portfolio.entryShort} {fmtUsd(row.costUsd)}
-                    {hasPayout
-                      ? ` → ${positivePayout ? `${ms.portfolio.payoutShort} ` : ''}${fmtUsd(
-                          row.payoutUsd
-                        )}`
-                      : ''}
+                    <div
+                      data-testid="mobile-deals-closed-payout-box"
+                      data-tone={payoutBox.tone}
+                      className={`inline-flex flex-col items-end px-2.5 py-1 rounded-xl border leading-tight shrink-0 ${boxCls.container}`}
+                    >
+                      <span className={`text-[12.5px] font-bold whitespace-nowrap ${boxCls.amount}`}>
+                        {payoutBox.amountUsd !== null ? fmtSignedUsd(payoutBox.amountUsd, 2) : '—'}
+                      </span>
+                      {payoutBox.payoutUsd !== null && (
+                        <span className="text-[10px] m-text-muted whitespace-nowrap mt-0.5">
+                          {ms.portfolio.revenueShort} {fmtUsd(payoutBox.payoutUsd, 2)}
+                        </span>
+                      )}
+                    </div>
                   </div>
                 </button>
               );

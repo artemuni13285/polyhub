@@ -196,6 +196,8 @@ export const vi: TranslationDict = {
     ifWonLabel: 'Nếu thắng',
     ifWonPrefix: 'nếu thắng',
     onSuccess: 'Nếu thắng',
+    winChanceLabel: 'Tỷ lệ thắng',
+    revenueLabel: 'thu về',
     entryShort: 'vào',
     payoutShort: 'trả',
     closedWin: 'Thắng',
