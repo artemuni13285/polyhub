@@ -12,11 +12,12 @@ from typing import Any, Callable
 
 from .control_bridge_client import DashboardControlBridgeClient
 from .mtm_history import MtmHistoryStore, parse_utc_iso
-from .registry import BOT_ID_RE, BotRegistry, normalize_env
+from .registry import BOT_ID_RE, BotRegistry, is_bot_hidden, normalize_env
 from .settlement import GammaSettlementCache
 from .wallet import DEFAULT_LIVE_ENV_PATH, read_live_bot_modes
 
 logger = logging.getLogger("poly_dashboard.ssh")
+RECENT_CLOSED_LIMIT = 30
 
 
 def utc_now_iso() -> str:
@@ -187,30 +188,13 @@ class TelemetryManager:
         mode = str(bot.get("execution_mode") or "").strip().upper()
         return mode in ("MICRO_LIVE", "LIVE")
 
-    @classmethod
-    def _recompute_hybrid_live_aggregates(cls, snapshot: dict[str, Any]) -> None:
-        """In hybrid Live mode (MICRO_LIVE + LIVE_DRY_RUN), aggregate summary & analytics strictly over MICRO_LIVE bots."""
-        bots_list = snapshot.get("bots")
-        summary = snapshot.get("summary")
-        if not isinstance(bots_list, list) or not isinstance(summary, dict):
-            return
-
-        dict_bots = [b for b in bots_list if isinstance(b, dict)]
-        real_bots = [b for b in dict_bots if cls._is_micro_live_bot(b)]
-        dry_bots = [b for b in dict_bots if not cls._is_micro_live_bot(b)]
-
-        if not real_bots:
-            summary["scope"] = "all"
-            summary["micro_live_bots_count"] = 0
-            summary["excluded_dry_run_count"] = 0
-            return
-
-        if not dry_bots:
-            summary["scope"] = "micro_live_only"
-            summary["micro_live_bots_count"] = len(real_bots)
-            summary["excluded_dry_run_count"] = 0
-            return
-
+    @staticmethod
+    def _compute_aggregates_for_bots(
+        scoped_bots: list[dict[str, Any]],
+        *,
+        all_visible_bots: list[dict[str, Any]] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Compute summary metrics & daily analytics strictly from `scoped_bots`."""
         def _f(val: Any) -> float:
             try:
                 return float(val or 0.0)
@@ -230,10 +214,11 @@ class TelemetryManager:
         total_realized_pnl = 0.0
         total_unrealized_pnl = 0.0
         total_open_count = 0
+        total_closed_count = 0
         total_win_payout = 0.0
         daily_agg: dict[str, dict[str, Any]] = {}
 
-        for bot in real_bots:
+        for bot in scoped_bots:
             m = bot.get("metrics") if isinstance(bot.get("metrics"), dict) else {}
             b_init = _f(m.get("initial_balance_usd"))
             b_cash = _f(m.get("cash_usd"))
@@ -250,6 +235,9 @@ class TelemetryManager:
             total_realized_pnl += b_realized
             total_unrealized_pnl += b_unreal
             total_open_count += b_open_cnt
+            closed_list = bot.get("closed_positions")
+            if isinstance(closed_list, list):
+                total_closed_count += len(closed_list)
 
             wp = m.get("win_potential") if isinstance(m.get("win_potential"), dict) else None
             if wp is not None and wp.get("payout_usd") is not None:
@@ -259,7 +247,9 @@ class TelemetryManager:
                     if not isinstance(pos, dict):
                         continue
                     p_wp = pos.get("win_potential") if isinstance(pos.get("win_potential"), dict) else {}
-                    total_win_payout += _f(p_wp.get("payout_usd") if p_wp.get("payout_usd") is not None else pos.get("shares"))
+                    total_win_payout += _f(
+                        p_wp.get("payout_usd") if p_wp.get("payout_usd") is not None else pos.get("shares")
+                    )
 
             bot_daily = bot.get("daily_stats")
             if not isinstance(bot_daily, list) or not bot_daily:
@@ -303,7 +293,7 @@ class TelemetryManager:
         win_roi = round((win_net / total_open_cost * 100.0), 1) if total_open_cost > 0 else 0.0
 
         allocation_segments: list[dict[str, Any]] = []
-        for bot in real_bots:
+        for bot in scoped_bots:
             m = bot.get("metrics") if isinstance(bot.get("metrics"), dict) else {}
             deployed = _f(m.get("open_cost_usd"))
             allocation_segments.append(
@@ -320,31 +310,32 @@ class TelemetryManager:
                 }
             )
 
-        summary.update(
-            {
-                "initial_balance_usd": round(total_initial, 2),
-                "realized_equity_usd": round(total_realized_equity, 2),
-                "mtm_equity_usd": round(total_mtm_equity, 2),
-                "cash_usd": round(total_cash, 2),
-                "open_cost_usd": round(total_open_cost, 2),
-                "open_mtm_value_usd": round(total_open_mtm, 2),
-                "utilization_pct": round(utilization_pct, 1),
-                "open_positions_count": total_open_count,
-                "realized_pnl_usd": round(total_realized_pnl, 2),
-                "realized_pnl_pct": round(total_realized_pnl_pct, 2),
-                "unrealized_pnl_usd": round(total_unrealized_pnl, 2),
-                "unrealized_pnl_pct": round(total_unrealized_pnl_pct, 2),
-                "win_potential": {
-                    "payout_usd": round(total_win_payout, 2),
-                    "net_profit_usd": win_net,
-                    "roi_pct": win_roi,
-                },
-                "allocation": allocation_segments,
-                "scope": "micro_live_only",
-                "micro_live_bots_count": len(real_bots),
-                "excluded_dry_run_count": len(dry_bots),
-            }
-        )
+        count_pool = all_visible_bots if all_visible_bots is not None else scoped_bots
+        summary_update: dict[str, Any] = {
+            "initial_balance_usd": round(total_initial, 2),
+            "realized_equity_usd": round(total_realized_equity, 2),
+            "mtm_equity_usd": round(total_mtm_equity, 2),
+            "cash_usd": round(total_cash, 2),
+            "open_cost_usd": round(total_open_cost, 2),
+            "open_mtm_value_usd": round(total_open_mtm, 2),
+            "utilization_pct": round(utilization_pct, 1),
+            "open_positions_count": total_open_count,
+            "closed_positions_count": total_closed_count,
+            "realized_pnl_usd": round(total_realized_pnl, 2),
+            "realized_pnl_pct": round(total_realized_pnl_pct, 2),
+            "unrealized_pnl_usd": round(total_unrealized_pnl, 2),
+            "unrealized_pnl_pct": round(total_unrealized_pnl_pct, 2),
+            "win_potential": {
+                "payout_usd": round(total_win_payout, 2),
+                "net_profit_usd": win_net,
+                "roi_pct": win_roi,
+            },
+            "active_bots": sum(
+                1 for b in count_pool if isinstance(b.get("state"), dict) and b["state"].get("is_active")
+            ),
+            "total_bots": len(count_pool),
+            "allocation": allocation_segments,
+        }
 
         sorted_days = sorted(daily_agg.values(), key=lambda x: x["date"])
         if not sorted_days:
@@ -387,15 +378,161 @@ class TelemetryManager:
                 }
             )
 
-        snapshot["analytics"] = {
+        analytics_update = {
             "pnl_series": pnl_series,
             "daily_activity": sorted_days,
         }
+        return summary_update, analytics_update
+
+    @classmethod
+    def _ensure_recent_closed(cls, snapshot: dict[str, Any], limit: int = RECENT_CLOSED_LIMIT) -> None:
+        """Ensure snapshot carries `recent_closed` (newest-first, up to `limit`) across visible bots."""
+        bots_list = snapshot.get("bots")
+        if not isinstance(bots_list, list):
+            snapshot["recent_closed"] = []
+            return
+        dict_bots = [b for b in bots_list if isinstance(b, dict)]
+        visible_ids = {str(b.get("id") or "") for b in dict_bots}
+
+        all_closed: list[dict[str, Any]] = []
+        for bot in dict_bots:
+            bid = str(bot.get("id") or "")
+            bname = str(bot.get("name") or bid)
+            bcolor = str(bot.get("accent_color") or "#6366f1")
+            mtype = str(bot.get("module_type") or "")
+            for pos in bot.get("closed_positions") or []:
+                if not isinstance(pos, dict):
+                    continue
+                item = dict(pos)
+                item.setdefault("bot_id", bid)
+                item.setdefault("bot_name", bname)
+                item.setdefault("bot_color", bcolor)
+                if mtype:
+                    item.setdefault("module_type", mtype)
+                all_closed.append(item)
+
+        if not all_closed and isinstance(snapshot.get("recent_closed"), list):
+            all_closed = [
+                dict(p)
+                for p in snapshot["recent_closed"]
+                if isinstance(p, dict) and str(p.get("bot_id") or "") in visible_ids
+            ]
+
+        def _sort_key(pos: dict[str, Any]) -> tuple[float, int]:
+            dt = parse_utc_iso(pos.get("closed_at")) or parse_utc_iso(pos.get("opened_at"))
+            ts = dt.timestamp() if dt is not None else 0.0
+            try:
+                pid = int(pos.get("id") or 0)
+            except (TypeError, ValueError):
+                pid = 0
+            return (ts, pid)
+
+        all_closed.sort(key=_sort_key, reverse=True)
+        snapshot["recent_closed"] = all_closed[: max(0, int(limit))]
+        summary = snapshot.get("summary")
+        if isinstance(summary, dict):
+            summary["closed_positions_count"] = len(all_closed)
+
+    def _apply_hidden_bots_filter(self, snapshot: dict[str, Any]) -> None:
+        """Defensively strip any bots matching DASHBOARD_HIDDEN_BOTS from snapshot and recompute KPIs."""
+        hidden = self.registry.get_hidden_bots()
+        if not hidden:
+            return
+        raw_bots = snapshot.get("bots")
+        bots_list = [b for b in raw_bots if isinstance(b, dict)] if isinstance(raw_bots, list) else []
+        visible_bots = [b for b in bots_list if not is_bot_hidden(b, hidden)]
+        removed_any = len(visible_bots) != len(bots_list)
+
+        visible_ids = {str(b.get("id") or "") for b in visible_bots}
+
+        raw_open = snapshot.get("open_positions")
+        if isinstance(raw_open, list):
+            filtered_open = [
+                p
+                for p in raw_open
+                if isinstance(p, dict)
+                and not is_bot_hidden(str(p.get("bot_id") or ""), hidden)
+                and (not visible_ids or str(p.get("bot_id") or "") in visible_ids)
+            ]
+            if len(filtered_open) != len(raw_open):
+                removed_any = True
+            snapshot["open_positions"] = filtered_open
+
+        raw_events = snapshot.get("events")
+        if isinstance(raw_events, list):
+            filtered_events = [
+                ev
+                for ev in raw_events
+                if isinstance(ev, dict)
+                and not is_bot_hidden(str(ev.get("bot_id") or ""), hidden)
+                and (not visible_ids or str(ev.get("bot_id") or "") in visible_ids)
+            ]
+            if len(filtered_events) != len(raw_events):
+                removed_any = True
+            snapshot["events"] = filtered_events
+
+        raw_closed = snapshot.get("recent_closed")
+        if isinstance(raw_closed, list):
+            snapshot["recent_closed"] = [
+                p
+                for p in raw_closed
+                if isinstance(p, dict)
+                and not is_bot_hidden(str(p.get("bot_id") or ""), hidden)
+                and (not visible_ids or str(p.get("bot_id") or "") in visible_ids)
+            ]
+
+        raw_archived = snapshot.get("archived_bots")
+        if isinstance(raw_archived, list):
+            snapshot["archived_bots"] = [
+                b for b in raw_archived if isinstance(b, dict) and not is_bot_hidden(b, hidden)
+            ]
+
+        if removed_any:
+            snapshot["bots"] = visible_bots
+            summary = dict(snapshot.get("summary") or {})
+            sum_upd, an_upd = self._compute_aggregates_for_bots(visible_bots, all_visible_bots=visible_bots)
+            summary.update(sum_upd)
+            snapshot["summary"] = summary
+            existing_an = dict(snapshot.get("analytics") or {})
+            existing_an.update(an_upd)
+            snapshot["analytics"] = existing_an
+
+    @classmethod
+    def _recompute_hybrid_live_aggregates(cls, snapshot: dict[str, Any]) -> None:
+        """In hybrid Live mode (MICRO_LIVE + LIVE_DRY_RUN), aggregate summary & analytics strictly over MICRO_LIVE bots."""
+        bots_list = snapshot.get("bots")
+        summary = snapshot.get("summary")
+        if not isinstance(bots_list, list) or not isinstance(summary, dict):
+            return
+
+        dict_bots = [b for b in bots_list if isinstance(b, dict)]
+        real_bots = [b for b in dict_bots if cls._is_micro_live_bot(b)]
+        dry_bots = [b for b in dict_bots if not cls._is_micro_live_bot(b)]
+
+        if not real_bots:
+            summary["scope"] = "all"
+            summary["micro_live_bots_count"] = 0
+            summary["excluded_dry_run_count"] = 0
+            return
+
+        if not dry_bots:
+            summary["scope"] = "micro_live_only"
+            summary["micro_live_bots_count"] = len(real_bots)
+            summary["excluded_dry_run_count"] = 0
+            return
+
+        sum_upd, an_upd = cls._compute_aggregates_for_bots(real_bots, all_visible_bots=dict_bots)
+        summary.update(sum_upd)
+        summary["scope"] = "micro_live_only"
+        summary["micro_live_bots_count"] = len(real_bots)
+        summary["excluded_dry_run_count"] = len(dry_bots)
+        snapshot["analytics"] = an_upd
 
     def _apply_live_bot_modes(self, snapshot: dict[str, Any], env_key: str) -> None:
         if env_key != "live":
             return
-        live_info = read_live_bot_modes(self._live_env_path)
+        hidden = self.registry.get_hidden_bots()
+        live_info = read_live_bot_modes(self._live_env_path, hidden_bots=hidden)
         if live_info.get("source") == "live_env":
             bot_modes = live_info.get("bots") or {}
             bots_list = snapshot.get("bots")
@@ -476,6 +613,7 @@ class TelemetryManager:
                     "open_mtm_value_usd": 0.0,
                     "utilization_pct": 0.0,
                     "open_positions_count": 0,
+                    "closed_positions_count": 0,
                     "realized_pnl_usd": 0.0,
                     "realized_pnl_pct": 0.0,
                     "unrealized_pnl_usd": 0.0,
@@ -490,6 +628,7 @@ class TelemetryManager:
                 "bots": [],
                 "archived_bots": [],
                 "open_positions": [],
+                "recent_closed": [],
                 "events": [],
                 "system": {"containers": [], "geoblock": {}, "cpu": {}, "ram": {}, "disk": {}, "swap": {}},
                 "ssh": self.get_ssh_meta(env_key),
@@ -499,8 +638,10 @@ class TelemetryManager:
             return fallback
 
         result = dict(snap)
+        self._apply_hidden_bots_filter(result)
         await self._settlement_cache.enrich_snapshot(result)
         self._apply_live_bot_modes(result, env_key)
+        self._ensure_recent_closed(result)
         await self._attach_mtm_history(result, env_key)
         result["env"] = env_key
         result["ssh"] = self.get_ssh_meta(env_key)
@@ -515,6 +656,8 @@ class TelemetryManager:
             last_ts = self._last_success_ts_by_env.get(env_key, 0.0)
             if not force and existing is not None and (now - last_ts) < max(5, interval - 2):
                 res = dict(existing)
+                self._apply_hidden_bots_filter(res)
+                self._ensure_recent_closed(res)
                 await self._attach_mtm_history(res, env_key)
                 res["env"] = env_key
                 res["ssh"] = self.get_ssh_meta(env_key)
@@ -545,8 +688,10 @@ class TelemetryManager:
                         self._last_error = err_msg
                     else:
                         parsed["env"] = env_key
+                        self._apply_hidden_bots_filter(parsed)
                         await self._settlement_cache.enrich_snapshot(parsed)
                         self._apply_live_bot_modes(parsed, env_key)
+                        self._ensure_recent_closed(parsed)
                         self._snapshots[env_key] = parsed
                         self._last_success_ts_by_env[env_key] = time.time()
                         self._last_success_at_by_env[env_key] = utc_now_iso()
@@ -561,6 +706,8 @@ class TelemetryManager:
 
             if env_key in self._snapshots:
                 res = dict(self._snapshots[env_key])
+                self._apply_hidden_bots_filter(res)
+                self._ensure_recent_closed(res)
                 await self._attach_mtm_history(res, env_key)
                 res["env"] = env_key
                 res["ssh"] = self.get_ssh_meta(env_key)

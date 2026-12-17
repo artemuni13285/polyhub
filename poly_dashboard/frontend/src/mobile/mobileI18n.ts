@@ -29,6 +29,13 @@ export interface MobileStrings {
     upcomingTitle: string;
     allSettlements: string;
     noSettlements: string;
+    noSettlingDeals: string;
+    noClosedDeals: string;
+    feedTabOpen: string;
+    feedTabSettling: string;
+    feedTabClosed: string;
+    entryShort: string;
+    payoutShort: string;
     ifWon: string;
     deposit: string;
     realized: string;
@@ -183,9 +190,16 @@ const RU_MOBILE: MobileStrings = {
     quickAi: 'AI-разбор',
     strategies: 'Стратегии',
     activeCount: 'активны',
-    upcomingTitle: 'Ближайшие расчёты',
-    allSettlements: 'Все расчёты',
-    noSettlements: 'Открытых расчётов пока нет',
+    upcomingTitle: 'Лента сделок',
+    allSettlements: 'Все сделки',
+    noSettlements: 'Открытых сделок пока нет',
+    noSettlingDeals: 'Нет сделок на расчёте',
+    noClosedDeals: 'Закрытых сделок пока нет',
+    feedTabOpen: 'Открытые',
+    feedTabSettling: 'Расчёт',
+    feedTabClosed: 'Закрытые',
+    entryShort: 'вход',
+    payoutShort: 'выплата',
     ifWon: 'при победе',
     deposit: 'Депозит',
     realized: 'Зафикс.',
@@ -247,12 +261,12 @@ const RU_MOBILE: MobileStrings = {
   deals: {
     filterOpen: 'Открытые',
     filterClosed: 'Закрытые',
-    filterUpcoming: 'Ближайшие',
+    filterUpcoming: 'Расчёт',
     allStrategies: 'Все',
     searchPlaceholder: 'Поиск по рынку…',
     emptyOpen: 'Открытых сделок нет — весь капитал свободен',
     emptyClosed: 'Закрытых сделок пока нет',
-    emptyUpcoming: 'Ближайших расчётов нет',
+    emptyUpcoming: 'Нет сделок на расчёте',
     upcomingAll: 'Все',
     upcoming24h: '24ч',
     upcomingSettling: 'Расчёт',
@@ -282,9 +296,9 @@ const RU_MOBILE: MobileStrings = {
     subtitlePaper: 'Vertex AI · Paper-контур',
     subtitleLive: 'Vertex AI · Live-контур',
     welcomePaper:
-      'Вижу все Paper-стратегии, открытые и закрытые сделки, китов и погодные рынки. Выберите быстрый вопрос или напишите свой.',
+      'Вижу все активные Paper-стратегии, открытые и закрытые сделки, рейтинг китов и фильтры рынков. Выберите быстрый вопрос или напишите свой.',
     welcomeLive:
-      'Контекст изолирован под Live-контур: вижу live-ботов, белый список китов, прокси и риск-лимиты. Чем помочь?',
+      'Контекст изолирован под Live-контур: вижу live-стратегии, белый список китов, прокси и риск-лимиты. Чем помочь?',
     placeholder: 'Спросите про портфель или стратегию…',
     clearHistory: 'Очистить',
     rateLimited: 'Слишком частые запросы. Подождите минуту.',
@@ -293,7 +307,7 @@ const RU_MOBILE: MobileStrings = {
     quickPaper: [
       'Итоги за 24ч',
       'Где сейчас убытки и почему?',
-      'Аудит городов и китов',
+      'Аудит китов и стратегий',
       'Что подкрутить до Micro-Live?',
     ],
     quickLive: [
@@ -352,9 +366,16 @@ const EN_MOBILE: MobileStrings = {
     quickAi: 'AI Review',
     strategies: 'Strategies',
     activeCount: 'active',
-    upcomingTitle: 'Upcoming settlements',
-    allSettlements: 'All settlements',
-    noSettlements: 'No open settlements yet',
+    upcomingTitle: 'Trade Feed',
+    allSettlements: 'All trades',
+    noSettlements: 'No open deals yet',
+    noSettlingDeals: 'No deals currently settling',
+    noClosedDeals: 'No closed deals yet',
+    feedTabOpen: 'Open',
+    feedTabSettling: 'Settling',
+    feedTabClosed: 'Closed',
+    entryShort: 'entry',
+    payoutShort: 'payout',
     ifWon: 'if won',
     deposit: 'Deposit',
     realized: 'Realized',
@@ -416,12 +437,12 @@ const EN_MOBILE: MobileStrings = {
   deals: {
     filterOpen: 'Open',
     filterClosed: 'Closed',
-    filterUpcoming: 'Upcoming',
+    filterUpcoming: 'Settling',
     allStrategies: 'All',
     searchPlaceholder: 'Search markets…',
     emptyOpen: 'No open trades — all capital is free',
     emptyClosed: 'No closed trades yet',
-    emptyUpcoming: 'No upcoming settlements',
+    emptyUpcoming: 'No deals currently settling',
     upcomingAll: 'All',
     upcoming24h: '24h',
     upcomingSettling: 'Settling',
@@ -451,9 +472,9 @@ const EN_MOBILE: MobileStrings = {
     subtitlePaper: 'Vertex AI · Paper contour',
     subtitleLive: 'Vertex AI · Live contour',
     welcomePaper:
-      'I see all Paper strategies, open/closed positions, whales, and weather markets. Pick a quick prompt or ask anything.',
+      'I see all active Paper strategies, open/closed positions, whale rankings, and market filters. Pick a quick prompt or ask anything.',
     welcomeLive:
-      'Context is scoped to the Live contour: live bots, whale whitelist, proxy, and risk limits. How can I help?',
+      'Context is scoped to the Live contour: live strategies, whale whitelist, proxy, and risk limits. How can I help?',
     placeholder: 'Ask about portfolio or strategy…',
     clearHistory: 'Clear',
     rateLimited: 'Rate limit reached. Please wait a minute.',
@@ -462,7 +483,7 @@ const EN_MOBILE: MobileStrings = {
     quickPaper: [
       '24h summary',
       'Where are losses right now?',
-      'Audit cities and whales',
+      'Audit whales and strategies',
       'What to tune before Micro-Live?',
     ],
     quickLive: [

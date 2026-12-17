@@ -15,15 +15,36 @@ import {
   type AssistantMessage,
   type AssistantStatus,
 } from '../api';
+import type { BotData } from '../types';
+import { fmtUsd } from '../utils/format';
 
 const MAX_CHARS = 800;
 
-const QUICK_PROMPTS = [
-  'Итоги за 24ч',
-  'Где сейчас убытки и почему?',
-  'Аудит городов и китов',
-  'Что подкрутить до Micro-Live?',
-] as const;
+function getQuickPrompts(env: 'paper' | 'live', hasWeather: boolean): readonly string[] {
+  if (env === 'live') {
+    return [
+      'Итоги Live за 24ч',
+      'Разбор открытых сделок Live',
+      'Проверка лимитов и прокси',
+      'Какие киты сейчас лучшие?',
+    ];
+  }
+  return [
+    'Итоги за 24ч',
+    'Где сейчас убытки и почему?',
+    hasWeather ? 'Аудит городов и китов' : 'Аудит китов и стратегий',
+    'Что подкрутить до Micro-Live?',
+  ];
+}
+
+function formatStrategiesCountRu(n: number): string {
+  const mod100 = n % 100;
+  const mod10 = n % 10;
+  if (mod100 >= 11 && mod100 <= 14) return `${n} стратегий`;
+  if (mod10 === 1) return `${n} стратегия`;
+  if (mod10 >= 2 && mod10 <= 4) return `${n} стратегии`;
+  return `${n} стратегий`;
+}
 
 function renderInlineMarkdown(line: string, keyPrefix: string): React.ReactNode[] {
   const parts: React.ReactNode[] = [];
@@ -112,7 +133,11 @@ const AssistantMessageBody: React.FC<{ text: string }> = ({ text }) => {
   return <div className="space-y-1.5 break-words">{blocks}</div>;
 };
 
-export const AssistantWidget: React.FC<{ env?: 'paper' | 'live' }> = ({ env = 'paper' }) => {
+export const AssistantWidget: React.FC<{
+  env?: 'paper' | 'live';
+  bots?: BotData[];
+  initialBalanceUsd?: number;
+}> = ({ env = 'paper', bots = [], initialBalanceUsd }) => {
   const [open, setOpen] = useState(false);
   const [messages, setMessages] = useState<AssistantMessage[]>([]);
   const [status, setStatus] = useState<AssistantStatus | null>(null);
@@ -219,6 +244,25 @@ export const AssistantWidget: React.FC<{ env?: 'paper' | 'live' }> = ({ env = 'p
   };
 
   const isOnline = status ? status.configured : true;
+  const hasWeather = bots.some(
+    (b) => b.module_type === 'poly_weather' || b.id === 'poly_weather' || b.id === 'live_poly_weather'
+  );
+  const quickPrompts = getQuickPrompts(env, hasWeather);
+  const stratCount = bots.length;
+  const stratNamesList = bots.map((b) => b.name || b.id).filter(Boolean).join(', ');
+  const depositLabel =
+    typeof initialBalanceUsd === 'number' && initialBalanceUsd > 0
+      ? ` (${fmtUsd(initialBalanceUsd, 0)})`
+      : '';
+  const statusSubtitle = !isOnline
+    ? 'Ожидает vertex_sa.json'
+    : env === 'live'
+      ? `Онлайн • Vertex AI · Live-контур${stratCount > 0 ? ` (${formatStrategiesCountRu(stratCount)})` : ''}`
+      : `Онлайн • Vertex AI · Paper${stratCount > 0 ? ` (${formatStrategiesCountRu(stratCount)})` : ''}`;
+  const welcomeCopy =
+    env === 'live'
+      ? `Контекст изолирован под Live-контур${depositLabel}: вижу ${stratNamesList || 'активные Live-стратегии'}, белый список китов и статус прокси poly-riga.`
+      : `Вижу живые цифры по активным Paper-стратегиям${depositLabel}${stratNamesList ? ` (${stratNamesList})` : ''}, рейтингу китов и фильтрам рынков. Задайте вопрос или выберите готовый разбор:`;
 
   return (
     <>
@@ -257,11 +301,7 @@ export const AssistantWidget: React.FC<{ env?: 'paper' | 'live' }> = ({ env = 'p
                     }`}
                   />
                   <span className="truncate">
-                    {isOnline
-                      ? env === 'live'
-                        ? 'Онлайн • Vertex AI · Live-контур (2 стратегии)'
-                        : 'Онлайн • Vertex AI · Paper (4 стратегии)'
-                      : 'Ожидает vertex_sa.json'}
+                    {statusSubtitle}
                   </span>
                 </div>
               </div>
@@ -305,15 +345,11 @@ export const AssistantWidget: React.FC<{ env?: 'paper' | 'live' }> = ({ env = 'p
                     <Sparkles size={13} className="text-sky-500 dark:text-sky-400" />
                     <span>Read-Only аналитик портфеля</span>
                   </div>
-                  <p>
-                    {env === 'live'
-                      ? 'Контекст изолирован под Live-контур ($400): вижу live_poly_copy, live_poly_weather, белый список 5 китов и статус прокси poly-riga.'
-                      : 'Вижу живые цифры по всем 4 Paper-стратегиям ($8,000), городам Погоды v2, китам Копитрейдера и фильтрам Крипто/Спорта. Задайте вопрос или выберите готовый разбор:'}
-                  </p>
+                  <p>{welcomeCopy}</p>
                 </div>
 
                 <div className="space-y-2">
-                  {QUICK_PROMPTS.map((prompt) => (
+                  {quickPrompts.map((prompt) => (
                     <button
                       key={prompt}
                       type="button"

@@ -12,7 +12,7 @@ import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .registry import BASE_DIR, normalize_env
@@ -364,12 +364,21 @@ class MtmHistoryStore:
         env_key: str,
         *,
         scope: str = "all",
+        allowed_bot_ids: Sequence[str] | None = None,
         since_utc: str | None = None,
         compact: bool = False,
         now_utc: datetime | None = None,
     ) -> list[dict[str, Any]]:
         clauses = ["env = ?"]
         params: list[Any] = [env_key]
+
+        if allowed_bot_ids is not None:
+            clean_ids = [str(bid).strip() for bid in allowed_bot_ids if str(bid).strip()]
+            if not clean_ids:
+                return []
+            placeholders = ", ".join("?" for _ in clean_ids)
+            clauses.append(f"bot_id IN ({placeholders})")
+            params.extend(clean_ids)
 
         if env_key == "live" and scope == "micro_live_only":
             clauses.append("UPPER(execution_mode) IN ('MICRO_LIVE', 'LIVE')")
@@ -437,6 +446,7 @@ class MtmHistoryStore:
         env: str,
         *,
         scope: str = "all",
+        allowed_bot_ids: Sequence[str] | None = None,
         since_utc: str | None = None,
         compact: bool = False,
         now_utc: datetime | None = None,
@@ -449,6 +459,7 @@ class MtmHistoryStore:
                     conn,
                     env_key,
                     scope=scope,
+                    allowed_bot_ids=allowed_bot_ids,
                     since_utc=since_utc,
                     compact=compact,
                     now_utc=now_utc,
@@ -467,6 +478,7 @@ class MtmHistoryStore:
     ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
         """Read portfolio and per-bot MTM histories in a single SQLite read session."""
         env_key = normalize_env(env)
+        clean_bot_ids = [str(bid).strip() for bid in bot_ids if str(bid).strip()]
         with self._lock:
             conn = self._connect()
             try:
@@ -474,13 +486,12 @@ class MtmHistoryStore:
                     conn,
                     env_key,
                     scope=scope,
+                    allowed_bot_ids=clean_bot_ids,
                     compact=compact,
                     now_utc=now_utc,
                 )
                 per_bot: dict[str, list[dict[str, Any]]] = {}
-                for bid in bot_ids:
-                    if not bid:
-                        continue
+                for bid in clean_bot_ids:
                     per_bot[bid] = self._query_bot_history_conn(
                         conn,
                         env_key,

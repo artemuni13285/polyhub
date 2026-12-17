@@ -8,14 +8,14 @@ import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterable
 from urllib.parse import urlparse
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
 
 from .auth import DEFAULT_USERS_DB_PATH
-from .registry import BASE_DIR
+from .registry import BASE_DIR, is_bot_hidden, parse_hidden_bots
 
 logger = logging.getLogger("poly_dashboard.wallet")
 
@@ -167,9 +167,17 @@ def _parse_env_bool(raw: str | None, default: bool = True) -> bool:
     return default
 
 
-def read_live_bot_modes(env_path: Path | str | None = None) -> dict[str, Any]:
+def read_live_bot_modes(
+    env_path: Path | str | None = None,
+    hidden_bots: frozenset[str] | Iterable[str] | str | None = None,
+) -> dict[str, Any]:
     """Read-only parser for non-secret Live bot execution mode flags from /root/live_bots/.env."""
     path = Path(env_path) if env_path is not None else DEFAULT_LIVE_ENV_PATH
+    hidden_set = (
+        hidden_bots
+        if isinstance(hidden_bots, frozenset)
+        else parse_hidden_bots(hidden_bots)
+    )
     allowed_keys = {
         "COPY_EXECUTION_MODE",
         "COPY_LIVE_DRY_RUN",
@@ -206,17 +214,28 @@ def read_live_bot_modes(env_path: Path | str | None = None) -> dict[str, Any]:
     copy_mode, copy_dry = _resolve_bot_mode("COPY_EXECUTION_MODE", "COPY_LIVE_DRY_RUN")
     weather_mode, weather_dry = _resolve_bot_mode("WEATHER_EXECUTION_MODE", "WEATHER_LIVE_DRY_RUN")
 
-    bots_map = {
+    all_bots_map = {
         "live_poly_copy": {
             "bot_id": "live_poly_copy",
+            "module_type": "poly_copy",
             "execution_mode": copy_mode,
             "dry_run": copy_dry,
         },
         "live_poly_weather": {
             "bot_id": "live_poly_weather",
+            "module_type": "poly_weather",
             "execution_mode": weather_mode,
             "dry_run": weather_dry,
         },
+    }
+    bots_map = {
+        bid: {
+            "bot_id": item["bot_id"],
+            "execution_mode": item["execution_mode"],
+            "dry_run": item["dry_run"],
+        }
+        for bid, item in all_bots_map.items()
+        if not is_bot_hidden({"id": bid, "module_type": item["module_type"]}, hidden_set)
     }
     any_micro_live = any(not item["dry_run"] for item in bots_map.values())
     live_execution_mode = "MICRO_LIVE" if any_micro_live else "LIVE_DRY_RUN"

@@ -32,6 +32,8 @@ import { MobileStrategyDetailScreen } from './MobileStrategyDetailScreen';
 import { MobileWalletScreen } from './MobileWalletScreen';
 import { getMobileStrings } from './mobileI18n';
 import {
+  isMobilePath,
+  parseRequestedBotIdFromUrl,
   readStoredEnv,
   readStoredTheme,
   writeStoredEnv,
@@ -56,7 +58,16 @@ export const MobileApp: React.FC<MobileAppProps> = ({ onSwitchToDesktop }) => {
   const [activeEnv, setActiveEnv] = useState<ContourEnv>(() => readStoredEnv());
   const [activeTab, setActiveTab] = useState<MobileTab>('portfolio');
   const [dealsInitialFilter, setDealsInitialFilter] = useState<MobileDealsFilter>('open');
-  const [selectedBotId, setSelectedBotId] = useState<string | null>(null);
+  const [selectedBotId, setSelectedBotId] = useState<string | null>(() => {
+    if (typeof window !== 'undefined') {
+      return parseRequestedBotIdFromUrl(
+        window.location.pathname,
+        window.location.search,
+        window.location.hash
+      );
+    }
+    return null;
+  });
 
   const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
   const [walletStatus, setWalletStatus] = useState<WalletStatusData | null>(null);
@@ -229,6 +240,28 @@ export const MobileApp: React.FC<MobileAppProps> = ({ onSwitchToDesktop }) => {
     if (!selectedBotId || !snapshot) return null;
     return snapshot.bots.find((b) => b.id === selectedBotId) || null;
   }, [selectedBotId, snapshot]);
+
+  // Redirect cleanly to Mobile Overview (/m) if a direct strategy URL points to a hidden/missing bot
+  useEffect(() => {
+    if (!snapshot) return;
+    if (selectedBotId && !selectedBot) {
+      setSelectedBotId(null);
+      setActiveTab('portfolio');
+      if (typeof window !== 'undefined') {
+        const nextUrl = isMobilePath(window.location.pathname) ? '/m' : '/';
+        if (window.location.pathname !== nextUrl || window.location.search) {
+          window.history.replaceState(null, '', nextUrl);
+        }
+      }
+    } else if (
+      !selectedBotId &&
+      typeof window !== 'undefined' &&
+      isMobilePath(window.location.pathname) &&
+      window.location.pathname !== '/m'
+    ) {
+      window.history.replaceState(null, '', '/m');
+    }
+  }, [selectedBotId, selectedBot, snapshot]);
 
   const sshOk = snapshot?.ssh?.status === 'connected';
   const sshErr = snapshot?.ssh?.status === 'error';

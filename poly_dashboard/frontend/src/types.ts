@@ -55,6 +55,7 @@ export interface SummaryMetrics {
   open_mtm_value_usd: number;
   utilization_pct: number;
   open_positions_count: number;
+  closed_positions_count?: number;
   realized_pnl_usd: number;
   realized_pnl_pct: number;
   unrealized_pnl_usd: number;
@@ -154,6 +155,7 @@ export interface PositionItem {
   bot_id: string;
   bot_name: string;
   bot_color: string;
+  module_type?: string;
   condition_id?: string;
   event_slug?: string;
   market_label: string;
@@ -549,6 +551,7 @@ export interface DashboardSnapshot {
   bots: BotData[];
   archived_bots?: ArchivedBotSummary[];
   open_positions: PositionItem[];
+  recent_closed?: PositionItem[];
   events: UnifiedEvent[];
   system: SystemMetrics;
   ssh: SshMeta;

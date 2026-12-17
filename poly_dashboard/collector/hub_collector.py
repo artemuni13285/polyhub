@@ -25,7 +25,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 from zoneinfo import ZoneInfo
 
 
@@ -178,6 +178,76 @@ CLOB_MIDPOINT_URL = "https://clob.polymarket.com/midpoint?token_id={token_id}"
 GEOBLOCK_URL = "https://polymarket.com/api/geoblock"
 PROXY_ENV_PATH = os.getenv("POLY_PROXY_ENV_PATH", "/root/sim_bots/.proxy.env")
 USER_AGENT = "PolyHubCollector/1.0"
+RECENT_CLOSED_LIMIT = 30
+
+
+def parse_hidden_bots(raw: str | Iterable[str] | None = None) -> frozenset[str]:
+    """Parse DASHBOARD_HIDDEN_BOTS (comma-separated bot ids or module_types)."""
+    if raw is None:
+        raw = os.getenv("DASHBOARD_HIDDEN_BOTS", "")
+    if isinstance(raw, str):
+        items = raw.split(",")
+    else:
+        items = [str(item) for item in raw]
+    return frozenset(tok.strip().lower() for tok in items if str(tok).strip())
+
+
+def is_bot_hidden(
+    bot_or_id: dict[str, Any] | str | None,
+    hidden_bots: frozenset[str] | Iterable[str] | str | None = None,
+) -> bool:
+    hidden = (
+        hidden_bots
+        if isinstance(hidden_bots, frozenset)
+        else parse_hidden_bots(hidden_bots)
+    )
+    if not hidden or not bot_or_id:
+        return False
+    if isinstance(bot_or_id, dict):
+        bid = str(bot_or_id.get("id") or "").strip().lower()
+        mtype = str(bot_or_id.get("module_type") or "").strip().lower()
+    else:
+        bid = str(bot_or_id).strip().lower()
+        mtype = ""
+    base_id = bid[5:] if bid.startswith("live_") else bid
+    return bool(
+        (bid and bid in hidden)
+        or (mtype and mtype in hidden)
+        or (base_id and base_id in hidden)
+    )
+
+
+def build_recent_closed(
+    bots_output: list[dict[str, Any]],
+    limit: int = RECENT_CLOSED_LIMIT,
+) -> tuple[list[dict[str, Any]], int]:
+    """Aggregate closed positions across visible bots, sorted newest-first, capped at `limit`."""
+    all_closed: list[dict[str, Any]] = []
+    for bot in bots_output:
+        if not isinstance(bot, dict) or bot.get("error"):
+            continue
+        bid = str(bot.get("id") or "")
+        bname = str(bot.get("name") or bid)
+        bcolor = str(bot.get("accent_color") or "#6366f1")
+        mtype = str(bot.get("module_type") or "")
+        for pos in bot.get("closed_positions") or []:
+            if not isinstance(pos, dict):
+                continue
+            item = dict(pos)
+            item.setdefault("bot_id", bid)
+            item.setdefault("bot_name", bname)
+            item.setdefault("bot_color", bcolor)
+            if mtype:
+                item.setdefault("module_type", mtype)
+            all_closed.append(item)
+
+    def _closed_sort_key(pos: dict[str, Any]) -> tuple[float, int]:
+        dt = _parse_iso_utc(pos.get("closed_at")) or _parse_iso_utc(pos.get("opened_at"))
+        ts = dt.timestamp() if dt is not None else 0.0
+        return (ts, safe_int(pos.get("id")))
+
+    all_closed.sort(key=_closed_sort_key, reverse=True)
+    return all_closed[: max(0, int(limit))], len(all_closed)
 
 
 def mask_proxy_url(raw: str | None) -> str:
@@ -2740,9 +2810,15 @@ def collect_snapshot(
     bots_cfg: list[dict[str, Any]],
     no_network: bool = False,
     now_utc: datetime | None = None,
+    hidden_bots: frozenset[str] | Iterable[str] | str | None = None,
 ) -> dict[str, Any]:
     t0 = time.time()
     now = now_utc or datetime.now(timezone.utc)
+    hidden_set = (
+        hidden_bots
+        if isinstance(hidden_bots, frozenset)
+        else parse_hidden_bots(hidden_bots)
+    )
     system = collect_system_metrics(no_network=no_network)
     containers_by_name = {c["name"]: c for c in system.get("containers", [])}
 
@@ -2754,6 +2830,8 @@ def collect_snapshot(
 
     for bcfg in bots_cfg:
         if not bcfg.get("enabled", True):
+            continue
+        if is_bot_hidden(bcfg, hidden_set):
             continue
         if bcfg.get("archived", False):
             archived_bots_output.append(collect_archived_bot_summary(bcfg, containers_by_name))
@@ -3068,6 +3146,7 @@ def collect_snapshot(
     combined_events = exec_events[:600] + skip_events[:150]
     combined_events.sort(key=lambda e: str(e.get("timestamp") or ""), reverse=True)
     all_open_positions.sort(key=lambda p: str(p.get("opened_at") or ""), reverse=True)
+    recent_closed, total_closed_count = build_recent_closed(bots_output, limit=RECENT_CLOSED_LIMIT)
 
     duration_ms = int((time.time() - t0) * 1000)
     bot_envs = {str(b.get("env") or "paper").lower() for b in bots_output}
@@ -3099,6 +3178,7 @@ def collect_snapshot(
             "open_mtm_value_usd": round(total_open_mtm, 2),
             "utilization_pct": round(utilization_pct, 1),
             "open_positions_count": total_open_count,
+            "closed_positions_count": total_closed_count,
             "realized_pnl_usd": round(total_realized_pnl, 2),
             "realized_pnl_pct": round(total_realized_pnl_pct, 2),
             "unrealized_pnl_usd": round(total_unrealized_pnl, 2),
@@ -3116,6 +3196,7 @@ def collect_snapshot(
         "bots": bots_output,
         "archived_bots": archived_bots_output,
         "open_positions": all_open_positions,
+        "recent_closed": recent_closed,
         "events": combined_events,
         "system": system,
     }
@@ -3177,22 +3258,36 @@ def execute_bot_toggle(
 # ---------------------------------------------------------------------------
 
 
-def load_bots_from_args(args: argparse.Namespace) -> list[dict[str, Any]]:
+def load_registry_from_args(args: argparse.Namespace) -> tuple[list[dict[str, Any]], frozenset[str]]:
+    hidden_tokens: set[str] = set(parse_hidden_bots())
+    if getattr(args, "hidden_bots", None):
+        hidden_tokens.update(parse_hidden_bots(args.hidden_bots))
     if args.registry_stdin:
         raw = sys.stdin.read().strip()
         if raw:
             parsed = json.loads(raw)
-            if isinstance(parsed, dict) and isinstance(parsed.get("bots"), list):
-                return parsed["bots"]
+            if isinstance(parsed, dict):
+                if isinstance(parsed.get("hidden_bots"), (list, str)):
+                    hidden_tokens.update(parse_hidden_bots(parsed["hidden_bots"]))
+                if isinstance(parsed.get("bots"), list):
+                    return parsed["bots"], frozenset(hidden_tokens)
             if isinstance(parsed, list):
-                return parsed
+                return parsed, frozenset(hidden_tokens)
     if args.registry_file:
         data = read_json_file(args.registry_file)
-        if isinstance(data, dict) and isinstance(data.get("bots"), list):
-            return data["bots"]
+        if isinstance(data, dict):
+            if isinstance(data.get("hidden_bots"), (list, str)):
+                hidden_tokens.update(parse_hidden_bots(data["hidden_bots"]))
+            if isinstance(data.get("bots"), list):
+                return data["bots"], frozenset(hidden_tokens)
         if isinstance(data, list):
-            return data
-    return DEFAULT_BOTS
+            return data, frozenset(hidden_tokens)
+    return DEFAULT_BOTS, frozenset(hidden_tokens)
+
+
+def load_bots_from_args(args: argparse.Namespace) -> list[dict[str, Any]]:
+    bots, _hidden = load_registry_from_args(args)
+    return bots
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3208,6 +3303,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--registry-file", default=None, help="Path to bots registry JSON file")
     parser.add_argument("--proxy-stdin", action="store_true", help="Read optional proxy_url JSON from stdin for --action geoblock")
     parser.add_argument("--env", choices=("paper", "live"), default=None, help="Optional env filter (paper|live)")
+    parser.add_argument("--hidden-bots", default=None, help="Optional comma-separated hidden bot ids or module_types")
     parser.add_argument("--no-network", action="store_true", help="Skip outbound CLOB/geoblock HTTP requests")
     args = parser.parse_args(argv)
 
@@ -3224,17 +3320,17 @@ def main(argv: list[str] | None = None) -> int:
                             custom_proxy = val
             result = fetch_geoblock(no_network=args.no_network, proxy_url=custom_proxy, force=True)
         elif args.action in ("pause", "resume"):
-            bots_cfg = load_bots_from_args(args)
+            bots_cfg, _hidden = load_registry_from_args(args)
             if not args.bot_id:
                 raise ValueError("--bot <bot_id> is required for pause/resume")
             result = execute_bot_toggle(bots_cfg, args.bot_id, args.action)
         else:
-            bots_cfg = load_bots_from_args(args)
+            bots_cfg, hidden_set = load_registry_from_args(args)
             if args.env:
                 bots_cfg = [
                     b for b in bots_cfg if str(b.get("env") or "paper").strip().lower() == args.env
                 ]
-            result = collect_snapshot(bots_cfg, no_network=args.no_network)
+            result = collect_snapshot(bots_cfg, no_network=args.no_network, hidden_bots=hidden_set)
             if args.env:
                 result["env"] = args.env
         sys.stdout.write(json.dumps(result, ensure_ascii=False))

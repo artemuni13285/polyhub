@@ -8,25 +8,31 @@ import {
   fmtCompactSignedUsd,
   fmtSignedPct,
   fmtSignedUsd,
-  fmtTimestamp,
   fmtUsd,
   outcomeBadgeClass,
 } from '../utils/format';
 import {
   comparePositionsBySettlement,
   filterPositionsByFeedTab,
+  fmtClosedFeedTime,
   fmtCountdown,
   fmtFeedSettlementTime,
+  getClosedFeedStatusMeta,
   getLivePhase,
   getPositionMtmPnl,
   getSecondsToEnd,
   isSettlementDelayed,
   resolveOutcomeHint,
-  type FeedFilter,
 } from '../utils/settlement';
 import { getMobileStrings } from './mobileI18n';
 
-export type MobileDealsFilter = 'open' | 'closed' | 'upcoming';
+export type MobileDealsFilter = 'open' | 'settling' | 'closed' | 'upcoming';
+
+function normalizeMobileDealsFilter(raw: MobileDealsFilter): 'open' | 'settling' | 'closed' {
+  if (raw === 'upcoming' || raw === 'settling') return 'settling';
+  if (raw === 'closed') return 'closed';
+  return 'open';
+}
 
 interface MobileDealsScreenProps {
   snapshot: DashboardSnapshot;
@@ -49,18 +55,6 @@ interface AggregatedClosedRow {
   closedMs: number;
 }
 
-function closedBadge(kind: ClosedOutcomeKind, t: ReturnType<typeof useI18n>['t']): {
-  label: string;
-  cls: string;
-} {
-  if (kind === 'win') return { label: t.botDetail.closedWin, cls: 'm-pill-pos' };
-  if (kind === 'sold_profit') return { label: t.botDetail.closedSoldProfit, cls: 'm-pill-pos' };
-  if (kind === 'loss') return { label: t.botDetail.closedLoss, cls: 'm-pill-neg' };
-  if (kind === 'sold_loss') return { label: t.botDetail.closedSoldLoss, cls: 'm-pill-neg' };
-  if (kind === 'manual') return { label: t.botDetail.closedManual, cls: 'm-pill-amber' };
-  return { label: t.botDetail.closedNeutral, cls: 'm-pill-neutral' };
-}
-
 export const MobileDealsScreen: React.FC<MobileDealsScreenProps> = ({
   snapshot,
   activeEnv = 'paper',
@@ -71,18 +65,19 @@ export const MobileDealsScreen: React.FC<MobileDealsScreenProps> = ({
   const { lang, locale, timezone, t, botName } = useI18n();
   const ms = getMobileStrings(lang);
 
-  const [filter, setFilter] = useState<MobileDealsFilter>(initialFilter);
+  const [filter, setFilter] = useState<'open' | 'settling' | 'closed'>(() =>
+    normalizeMobileDealsFilter(initialFilter)
+  );
   const [selectedBotId, setSelectedBotId] = useState<string>('all');
   const [includeDryRun, setIncludeDryRun] = useState<boolean>(false);
-  const [upcomingSub, setUpcomingSub] = useState<FeedFilter>('all');
   const [query, setQuery] = useState<string>('');
 
   const liveScope = useMemo(() => getLiveScope(activeEnv, snapshot.bots || []), [activeEnv, snapshot.bots]);
   const { hasMixedLive, scopedBotIds, dryBotIds } = liveScope;
 
-  // Keep synced when navigated from "Все расчёты →"
+  // Keep synced when navigated from MobilePortfolioScreen Trade Feed
   React.useEffect(() => {
-    setFilter(initialFilter);
+    setFilter(normalizeMobileDealsFilter(initialFilter));
   }, [initialFilter]);
 
   // Reset bot filter if current contour doesn't contain selected bot
@@ -160,12 +155,17 @@ export const MobileDealsScreen: React.FC<MobileDealsScreenProps> = ({
     return hay.includes(needle);
   };
 
+  const allSettling = useMemo(
+    () => filterPositionsByFeedTab(allOpen, 'settling', countdownNowMs),
+    [allOpen, countdownNowMs]
+  );
+
   const filteredOpen = useMemo(() => allOpen.filter(matchesPos), [allOpen, selectedBotId, needle]);
 
-  const filteredUpcoming = useMemo(() => {
-    const sub = filterPositionsByFeedTab(allOpen, upcomingSub, countdownNowMs);
-    return sub.filter(matchesPos);
-  }, [allOpen, upcomingSub, countdownNowMs, selectedBotId, needle]);
+  const filteredSettling = useMemo(
+    () => allSettling.filter(matchesPos),
+    [allSettling, selectedBotId, needle]
+  );
 
   const filteredClosed = useMemo(() => {
     return allClosed.filter((row) => {
@@ -283,31 +283,31 @@ export const MobileDealsScreen: React.FC<MobileDealsScreenProps> = ({
 
   return (
     <div data-testid="mobile-deals-screen" className="space-y-3">
-      {/* Primary 3-way Segmented Filter */}
+      {/* Primary 3-way Segmented Filter: Open | Settling | Closed */}
       <div className="m-segment w-full grid grid-cols-3 text-xs tabular-nums">
         <button
           type="button"
           data-testid="mobile-deals-tab-open"
           onClick={() => setFilter('open')}
-          className={`m-segment-btn py-2 px-1 truncate ${filter === 'open' ? 'm-segment-btn-active' : ''}`}
+          className={`m-segment-btn py-2 px-1 whitespace-nowrap truncate ${filter === 'open' ? 'm-segment-btn-active' : ''}`}
         >
           {ms.deals.filterOpen} ({allOpen.length})
         </button>
         <button
           type="button"
-          data-testid="mobile-deals-tab-closed"
-          onClick={() => setFilter('closed')}
-          className={`m-segment-btn py-2 px-1 truncate ${filter === 'closed' ? 'm-segment-btn-active' : ''}`}
+          data-testid="mobile-deals-tab-settling"
+          onClick={() => setFilter('settling')}
+          className={`m-segment-btn py-2 px-1 whitespace-nowrap truncate ${filter === 'settling' ? 'm-segment-btn-active' : ''}`}
         >
-          {ms.deals.filterClosed} ({allClosed.length})
+          {ms.deals.filterUpcoming} ({allSettling.length})
         </button>
         <button
           type="button"
-          data-testid="mobile-deals-tab-upcoming"
-          onClick={() => setFilter('upcoming')}
-          className={`m-segment-btn py-2 px-1 truncate ${filter === 'upcoming' ? 'm-segment-btn-active' : ''}`}
+          data-testid="mobile-deals-tab-closed"
+          onClick={() => setFilter('closed')}
+          className={`m-segment-btn py-2 px-1 whitespace-nowrap truncate ${filter === 'closed' ? 'm-segment-btn-active' : ''}`}
         >
-          {ms.deals.filterUpcoming}
+          {ms.deals.filterClosed} ({allClosed.length})
         </button>
       </div>
 
@@ -363,30 +363,6 @@ export const MobileDealsScreen: React.FC<MobileDealsScreenProps> = ({
         )}
       </div>
 
-      {/* Upcoming sub-filter when on Ближайшие */}
-      {filter === 'upcoming' && (
-        <div className="flex items-center gap-1.5 text-xs">
-          {(
-            [
-              { key: 'all', label: ms.deals.upcomingAll },
-              { key: '24h', label: ms.deals.upcoming24h },
-              { key: 'settling', label: ms.deals.upcomingSettling },
-            ] as const
-          ).map((sub) => (
-            <button
-              key={sub.key}
-              type="button"
-              onClick={() => setUpcomingSub(sub.key)}
-              className={`px-3 py-1 rounded-full font-semibold ${
-                upcomingSub === sub.key ? 'm-pill-accent' : 'm-tile m-text-muted'
-              }`}
-            >
-              {sub.label}
-            </button>
-          ))}
-        </div>
-      )}
-
       {/* Search bar */}
       <div className="relative">
         <Search size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 m-text-muted pointer-events-none" />
@@ -418,12 +394,12 @@ export const MobileDealsScreen: React.FC<MobileDealsScreenProps> = ({
         )
       )}
 
-      {filter === 'upcoming' && (
-        filteredUpcoming.length === 0 ? (
+      {filter === 'settling' && (
+        filteredSettling.length === 0 ? (
           <div className="m-card p-8 text-center text-xs m-text-muted">{ms.deals.emptyUpcoming}</div>
         ) : (
           <div className="space-y-2.5">
-            {filteredUpcoming.map((p) => renderPositionCard(p, true))}
+            {filteredSettling.map((p) => renderPositionCard(p, true))}
           </div>
         )
       )}
@@ -435,11 +411,14 @@ export const MobileDealsScreen: React.FC<MobileDealsScreenProps> = ({
           <div className="space-y-2.5">
             {filteredClosed.slice(0, 80).map((row) => {
               const pos = row.position;
-              const badge = closedBadge(row.kind, t);
+              const statusMeta = getClosedFeedStatusMeta(row.kind, t);
               const titleText =
                 pos.city && pos.bucket_label
                   ? `${pos.city} · ${pos.bucket_label}`
                   : pos.market_question || pos.question || pos.market_label;
+              const closedTime = fmtClosedFeedTime(pos.closed_at, locale, timezone);
+              const hasPayout = row.payoutUsd !== null;
+              const positivePayout = hasPayout && (row.payoutUsd ?? 0) > 0.004;
 
               return (
                 <button
@@ -456,9 +435,7 @@ export const MobileDealsScreen: React.FC<MobileDealsScreenProps> = ({
                       />
                       <span className="truncate">{row.botName}</span>
                     </span>
-                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${badge.cls}`}>
-                      {badge.label}
-                    </span>
+                    <span className="text-[10.5px] m-text-muted shrink-0">{closedTime}</span>
                   </div>
 
                   <div className="flex items-start justify-between gap-2">
@@ -475,23 +452,38 @@ export const MobileDealsScreen: React.FC<MobileDealsScreenProps> = ({
                   </div>
 
                   <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="text-[11px] m-text-muted">
-                      {fmtUsd(row.costUsd)} →{' '}
-                      {row.payoutUsd !== null ? fmtUsd(row.payoutUsd) : '—'} ·{' '}
-                      {fmtTimestamp(pos.closed_at)}
-                    </span>
-                    <span
-                      className={`font-bold shrink-0 ${
-                        (row.realizedPnlUsd ?? 0) > 0.004
-                          ? 'm-text-pos'
-                          : (row.realizedPnlUsd ?? 0) < -0.004
-                            ? 'm-text-neg'
-                            : 'm-text-sec'
-                      }`}
-                    >
-                      {row.realizedPnlUsd !== null ? fmtSignedUsd(row.realizedPnlUsd) : '—'}
-                      {row.roiPct !== null ? ` (${fmtSignedPct(row.roiPct)})` : ''}
-                    </span>
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className={`font-bold shrink-0 ${
+                          (row.realizedPnlUsd ?? 0) > 0.004
+                            ? 'm-text-pos'
+                            : (row.realizedPnlUsd ?? 0) < -0.004
+                              ? 'm-text-neg'
+                              : 'm-text-sec'
+                        }`}
+                      >
+                        {row.realizedPnlUsd !== null ? fmtSignedUsd(row.realizedPnlUsd) : '—'}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold truncate ${statusMeta.mobileClass}`}
+                      >
+                        {statusMeta.label}
+                      </span>
+                    </div>
+                    {row.roiPct !== null && (
+                      <span className="text-[10.5px] m-text-muted shrink-0">
+                        {fmtSignedPct(row.roiPct)}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="text-[11px] m-text-muted truncate">
+                    {ms.portfolio.entryShort} {fmtUsd(row.costUsd)}
+                    {hasPayout
+                      ? ` → ${positivePayout ? `${ms.portfolio.payoutShort} ` : ''}${fmtUsd(
+                          row.payoutUsd
+                        )}`
+                      : ''}
                   </div>
                 </button>
               );

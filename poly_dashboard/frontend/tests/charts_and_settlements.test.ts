@@ -14,13 +14,17 @@ import {
   summarizeActivitySeries,
 } from '../src/utils/charts.ts';
 import {
+  collectRecentClosedPositions,
   comparePositionsBySettlement,
   computeSettlementFeedSummary,
   filterPositionsByFeedTab,
+  fmtClosedFeedTime,
   fmtFeedSettlementTime,
+  getClosedFeedStatusMeta,
   getPositionMtmPnl,
   getSettlementSortGroup,
   isSettlementDelayed,
+  RECENT_CLOSED_FEED_LIMIT,
   shouldShowFeedSummary,
 } from '../src/utils/settlement.ts';
 import {
@@ -1724,4 +1728,176 @@ test('Honest MTM curve: null before first_mtm_ts (no linear smearing), exact sha
   assert.equal(mRu.portfolio.chartMtmLegend, 'С учётом открытых (MTM)');
   assert.equal(mRu.portfolio.chartMtmNotRecorded, 'MTM-снимок не велся');
   assert.ok(mEn.portfolio.chartMtmNotRecorded.length > 0);
+});
+
+test('Trade Feed supports Open / Settling / Closed tabs, closed card status badges, and excludes hidden strategies', () => {
+  const nowMs = Date.parse('2026-12-17T15:00:00Z'); // 22:00 Tomsk (UTC+7)
+  const openPos: PositionItem[] = [
+    {
+      ...makePos(1, 'Knicks vs Pacers', {
+        phase: 'awaiting_oracle',
+        source: 'db_end_date',
+        market_end_utc: '2026-12-17T14:00:00Z',
+        resolve_start_utc: '2026-12-17T14:00:00Z',
+        resolve_end_utc: '2026-12-17T16:00:00Z',
+      }),
+      bot_id: 'poly_copy',
+      bot_name: 'Копитрейдер',
+      cost_usd: 15,
+      mtm_value_usd: 18,
+      unrealized_pnl_usd: 3,
+    },
+    {
+      ...makePos(2, 'BTC > $105k', {
+        phase: 'in_progress',
+        source: 'db_end_date',
+        market_end_utc: '2026-12-18T12:00:00Z',
+        resolve_start_utc: '2026-12-18T12:00:00Z',
+        resolve_end_utc: '2026-12-18T14:00:00Z',
+      }),
+      bot_id: 'poly_crypto',
+      bot_name: 'Крипто-опционы',
+      cost_usd: 20,
+      mtm_value_usd: 19,
+      unrealized_pnl_usd: -1,
+    },
+  ];
+
+  // Tab filtering: Open (2), Settling (1), Closed (0 from open_positions)
+  assert.equal(filterPositionsByFeedTab(openPos, 'open', nowMs).length, 2);
+  assert.equal(filterPositionsByFeedTab(openPos, 'settling', nowMs).length, 1);
+  assert.equal(filterPositionsByFeedTab(openPos, 'closed', nowMs).length, 0);
+  assert.equal(shouldShowFeedSummary('open'), false);
+  assert.equal(shouldShowFeedSummary('settling'), true);
+  assert.equal(shouldShowFeedSummary('closed'), false);
+
+  // Recent closed collector prefers snapshot.recent_closed, excludes bots missing from visible bots, caps at 30
+  const visibleCopyBot: BotData = {
+    ...makeSnapshot().bots[0],
+    id: 'live_poly_copy',
+    name: 'Копитрейдер [Live]',
+    module_type: 'poly_copy',
+    accent_color: '#0ea5e9',
+    closed_positions: [],
+  };
+  const recentFeedItems: PositionItem[] = [
+    {
+      id: 101,
+      bot_id: 'live_poly_copy',
+      bot_name: 'Копитрейдер [Live]',
+      bot_color: '#0ea5e9',
+      market_label: 'Lakers vs Heat O/U 221.5',
+      outcome: 'Over',
+      token_id: 't1',
+      shares: 22.41,
+      entry_vwap: 0.4962,
+      cost_usd: 11.12,
+      entry_cost_usd: 11.12,
+      payout_usd: 22.41,
+      realized_pnl_usd: 11.29,
+      roi_pct: 101.5,
+      close_status: 'win',
+      status: 'CLOSED',
+      opened_at: '2026-12-17T10:00:00Z',
+      closed_at: '2026-12-17T14:30:00Z',
+      win_potential: { payout_usd: 22.41, net_profit_usd: 11.29, roi_pct: 101.5 },
+    },
+    {
+      id: 102,
+      bot_id: 'live_poly_copy',
+      bot_name: 'Копитрейдер [Live]',
+      bot_color: '#0ea5e9',
+      market_label: 'Celtics vs Nets',
+      outcome: 'No',
+      token_id: 't2',
+      shares: 16,
+      entry_vwap: 0.5,
+      cost_usd: 8.0,
+      entry_cost_usd: 8.0,
+      payout_usd: 0.0,
+      realized_pnl_usd: -8.0,
+      roi_pct: -100.0,
+      close_status: 'loss',
+      status: 'CLOSED',
+      opened_at: '2026-12-17T08:00:00Z',
+      closed_at: '2026-12-17T12:15:00Z',
+      win_potential: { payout_usd: 16, net_profit_usd: 8, roi_pct: 100 },
+    },
+    // Hidden weather item must be stripped because live_poly_weather is NOT in visible bots
+    {
+      id: 999,
+      bot_id: 'live_poly_weather',
+      bot_name: 'Погода v2 [Live]',
+      bot_color: '#10b981',
+      market_label: 'Chicago · 42-43°F',
+      outcome: 'NO',
+      token_id: 't_w',
+      shares: 20,
+      entry_vwap: 0.5,
+      cost_usd: 10,
+      entry_cost_usd: 10,
+      payout_usd: 20,
+      realized_pnl_usd: 10,
+      close_status: 'win',
+      status: 'CLOSED',
+      opened_at: '2026-12-17T08:00:00Z',
+      closed_at: '2026-12-17T14:50:00Z',
+      win_potential: { payout_usd: 20, net_profit_usd: 10, roi_pct: 100 },
+    },
+  ];
+  const closedRows = collectRecentClosedPositions(
+    { bots: [visibleCopyBot], recent_closed: recentFeedItems },
+    null,
+    RECENT_CLOSED_FEED_LIMIT
+  );
+  assert.equal(closedRows.length, 2);
+  assert.ok(closedRows.every((r) => r.position.bot_id === 'live_poly_copy'));
+  assert.equal(closedRows[0].position.id, 101); // newest first
+  assert.equal(closedRows[0].realizedPnlUsd, 11.29);
+  assert.equal(closedRows[0].payoutUsd, 22.41);
+  assert.equal(closedRows[0].kind, 'win');
+  assert.equal(closedRows[1].position.id, 102);
+  assert.equal(closedRows[1].realizedPnlUsd, -8.0);
+  assert.equal(closedRows[1].payoutUsd, 0.0);
+  assert.equal(closedRows[1].kind, 'loss');
+
+  // Compact localized status badges (RU & EN)
+  assert.equal(getClosedFeedStatusMeta('win', ru).label, 'Победа');
+  assert.equal(getClosedFeedStatusMeta('loss', ru).label, 'Проигрыш');
+  assert.equal(getClosedFeedStatusMeta('sold_profit', ru).label, 'Фиксация');
+  assert.equal(getClosedFeedStatusMeta('sold_loss', ru).label, 'Продажа');
+  assert.equal(getClosedFeedStatusMeta('win', en).label, 'Win');
+  assert.equal(getClosedFeedStatusMeta('loss', en).label, 'Loss');
+  assert.equal(getClosedFeedStatusMeta('sold_profit', en).label, 'Take Profit');
+  assert.equal(getClosedFeedStatusMeta('sold_loss', en).label, 'Sold');
+
+  // Timezone-formatted closed timestamp (14:30Z -> 21:30 Asia/Tomsk)
+  const tsRu = fmtClosedFeedTime('2026-12-17T14:30:00Z', 'ru-RU', 'Asia/Tomsk');
+  assert.match(tsRu, /17.*21:30/);
+
+  // 4-language Trade Feed & Mobile i18n keys are compact and complete
+  assert.equal(ru.feed.title, 'Лента сделок');
+  assert.equal(en.feed.title, 'Trade Feed');
+  assert.equal(ru.feed.filterOpen, 'Открытые');
+  assert.equal(ru.feed.filterSettling, 'Расчёт');
+  assert.equal(ru.feed.filterClosed, 'Закрытые');
+  assert.equal(ru.feed.emptySettling, 'Нет сделок на расчёте');
+  for (const dict of [ru, en, fr, vi]) {
+    assert.ok(dict.feed.title.length > 0 && dict.feed.title.length <= 16);
+    assert.ok(dict.feed.filterOpen.length > 0);
+    assert.ok(dict.feed.filterSettling.length > 0);
+    assert.ok(dict.feed.filterClosed.length > 0);
+    assert.ok(dict.feed.entryShort.length > 0);
+    assert.ok(dict.feed.payoutShort.length > 0);
+    assert.ok(dict.feed.emptySettling.length > 0);
+    assert.ok(dict.feed.emptyClosed.length > 0);
+  }
+  const mRu = getMobileStrings('ru');
+  const mEn = getMobileStrings('en');
+  assert.equal(mRu.portfolio.upcomingTitle, 'Лента сделок');
+  assert.equal(mEn.portfolio.upcomingTitle, 'Trade Feed');
+  assert.equal(mRu.portfolio.feedTabOpen, 'Открытые');
+  assert.equal(mRu.portfolio.feedTabSettling, 'Расчёт');
+  assert.equal(mRu.portfolio.feedTabClosed, 'Закрытые');
+  assert.equal(mRu.portfolio.noSettlingDeals, 'Нет сделок на расчёте');
 });

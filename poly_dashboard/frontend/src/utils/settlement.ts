@@ -1,14 +1,21 @@
 import type { TranslationDict } from '../i18n/types';
 import type {
+  DashboardSnapshot,
   NextSettlementSummary,
   OutcomeHint,
   PositionItem,
   SettlementInfo,
   SettlementPhase,
 } from '../types';
+import {
+  resolveClosedPositions,
+  type ClosedOutcomeKind,
+  type ResolvedClosedPosition,
+} from './closedPositions.ts';
 
 export const DEFAULT_TIMEZONE = 'Asia/Tomsk';
 export const DELAYED_SETTLEMENT_GRACE_MS = 4 * 3600 * 1000;
+export const RECENT_CLOSED_FEED_LIMIT = 30;
 
 export function parseUtcMs(iso: string | null | undefined): number | null {
   if (!iso) return null;
@@ -371,9 +378,10 @@ export function comparePositionsBySettlement(
   return direction === 'asc' ? cmp : -cmp;
 }
 
-export type FeedFilter = 'all' | '24h' | 'settling';
+export type FeedFilter = 'open' | 'settling' | 'closed';
+export type LegacyFeedFilter = FeedFilter | 'all' | '24h';
 
-export function shouldShowFeedSummary(filter: FeedFilter): boolean {
+export function shouldShowFeedSummary(filter: LegacyFeedFilter): boolean {
   return filter === 'settling';
 }
 
@@ -403,10 +411,11 @@ export function getPositionMtmPnl(
 
 export function filterPositionsByFeedTab(
   positions: PositionItem[],
-  filter: FeedFilter,
+  filter: LegacyFeedFilter,
   nowMs: number
 ): PositionItem[] {
-  if (filter === 'all') return positions;
+  if (filter === 'open' || filter === 'all') return positions;
+  if (filter === 'closed') return [];
   return positions.filter((p) => {
     if (filter === 'settling') return getLivePhase(p.settlement, nowMs) === 'awaiting_oracle';
     return isWithin24Hours(p.settlement, nowMs);
@@ -415,7 +424,7 @@ export function filterPositionsByFeedTab(
 
 export function computeSettlementFeedSummary(
   positions: PositionItem[],
-  filter: FeedFilter,
+  filter: LegacyFeedFilter,
   nowMs: number
 ): SettlementFeedSummary {
   const subset = filterPositionsByFeedTab(positions, filter, nowMs);
@@ -430,4 +439,159 @@ export function computeSettlementFeedSummary(
     mtmPnlUsd: Number((mtmCents / 100).toFixed(2)),
     winProfitUsd: Number(winProfit.toFixed(2)),
   };
+}
+
+/**
+ * Formats closed deal timestamp cleanly in user's locale & timezone (e.g., "17 дек., 21:30").
+ */
+export function fmtClosedFeedTime(
+  iso: string | null | undefined,
+  locale: string,
+  timeZone: string = DEFAULT_TIMEZONE
+): string {
+  const ms = parseUtcMs(iso);
+  if (ms === null) return '—';
+  const opts: Intl.DateTimeFormatOptions = {
+    timeZone,
+    day: 'numeric',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  };
+  try {
+    return new Intl.DateTimeFormat(locale, opts).format(new Date(ms));
+  } catch {
+    return new Intl.DateTimeFormat(locale, { ...opts, timeZone: DEFAULT_TIMEZONE }).format(
+      new Date(ms)
+    );
+  }
+}
+
+export function getClosedFeedStatusMeta(
+  kind: ClosedOutcomeKind,
+  t: TranslationDict
+): { label: string; desktopClass: string; mobileClass: string } {
+  if (kind === 'win') {
+    return {
+      label: t.feed.closedWin,
+      desktopClass:
+        'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/25',
+      mobileClass: 'm-pill-pos',
+    };
+  }
+  if (kind === 'loss') {
+    return {
+      label: t.feed.closedLoss,
+      desktopClass: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/25',
+      mobileClass: 'm-pill-neg',
+    };
+  }
+  if (kind === 'sold_profit') {
+    return {
+      label: t.feed.closedTakeProfit,
+      desktopClass:
+        'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/25',
+      mobileClass: 'm-pill-pos',
+    };
+  }
+  if (kind === 'sold_loss') {
+    return {
+      label: t.feed.closedSold,
+      desktopClass: 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-400/30',
+      mobileClass: 'm-pill-amber',
+    };
+  }
+  if (kind === 'manual') {
+    return {
+      label: t.feed.closedManual,
+      desktopClass: 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-400/30',
+      mobileClass: 'm-pill-amber',
+    };
+  }
+  return {
+    label: t.feed.closedNeutral,
+    desktopClass:
+      'bg-slate-200/70 dark:bg-white/[0.06] text-slate-600 dark:text-slate-300 border-slate-300/60 dark:border-white/10',
+    mobileClass: 'm-pill-neutral',
+  };
+}
+
+/**
+ * Collects recent closed positions for the Trade Feed, preferring server-supplied `snapshot.recent_closed`
+ * and falling back to `snapshot.bots[].closed_positions` when absent, strictly scoped to visible bots.
+ */
+export function collectRecentClosedPositions(
+  snapshot: Pick<DashboardSnapshot, 'bots' | 'recent_closed'>,
+  allowedBotIds?: Set<string> | null,
+  limit: number = RECENT_CLOSED_FEED_LIMIT
+): ResolvedClosedPosition[] {
+  const bots = snapshot.bots || [];
+  const visibleBotIds = new Set(bots.map((b) => b.id));
+  const tradesLogByBot = new Map<string, Array<Record<string, unknown>>>();
+  const botMetaById = new Map<string, { name: string; color: string; moduleType: string }>();
+
+  for (const bot of bots) {
+    botMetaById.set(bot.id, {
+      name: bot.name,
+      color: bot.accent_color,
+      moduleType: bot.module_type,
+    });
+    const log = bot.details?.trades_log;
+    if (Array.isArray(log)) {
+      tradesLogByBot.set(bot.id, log as Array<Record<string, unknown>>);
+    }
+  }
+
+  const isAllowed = (botId: string): boolean => {
+    if (visibleBotIds.size > 0 && !visibleBotIds.has(botId)) return false;
+    if (allowedBotIds && !allowedBotIds.has(botId)) return false;
+    return true;
+  };
+
+  let resolvedRows: ResolvedClosedPosition[] = [];
+
+  if (Array.isArray(snapshot.recent_closed) && snapshot.recent_closed.length > 0) {
+    const grouped = new Map<string, PositionItem[]>();
+    for (const raw of snapshot.recent_closed) {
+      if (!raw || !isAllowed(raw.bot_id)) continue;
+      const meta = botMetaById.get(raw.bot_id);
+      const pos: PositionItem = {
+        ...raw,
+        bot_name: raw.bot_name || meta?.name || raw.bot_id,
+        bot_color: raw.bot_color || meta?.color || '#6366f1',
+        module_type: raw.module_type || meta?.moduleType,
+      };
+      const list = grouped.get(pos.bot_id) || [];
+      list.push(pos);
+      grouped.set(pos.bot_id, list);
+    }
+    for (const [bid, items] of grouped.entries()) {
+      const res = resolveClosedPositions(items, tradesLogByBot.get(bid));
+      resolvedRows.push(...res.rows);
+    }
+  } else {
+    for (const bot of bots) {
+      if (!isAllowed(bot.id)) continue;
+      const items = (bot.closed_positions || []).map((p) => ({
+        ...p,
+        bot_id: p.bot_id || bot.id,
+        bot_name: p.bot_name || bot.name,
+        bot_color: p.bot_color || bot.accent_color,
+        module_type: p.module_type || bot.module_type,
+      }));
+      if (items.length === 0) continue;
+      const res = resolveClosedPositions(items, tradesLogByBot.get(bot.id));
+      resolvedRows.push(...res.rows);
+    }
+  }
+
+  resolvedRows.sort((a, b) => {
+    const ta = parseUtcMs(a.position.closed_at) ?? parseUtcMs(a.position.opened_at) ?? 0;
+    const tb = parseUtcMs(b.position.closed_at) ?? parseUtcMs(b.position.opened_at) ?? 0;
+    if (tb !== ta) return tb - ta;
+    return (b.position.id || 0) - (a.position.id || 0);
+  });
+
+  return resolvedRows.slice(0, Math.max(0, limit));
 }

@@ -61,7 +61,7 @@ export const MobileWalletScreen: React.FC<MobileWalletScreenProps> = ({
   const [dailyStop, setDailyStop] = useState(String(walletData?.limits.daily_stop_loss_pct ?? 15));
   const [maxUtil, setMaxUtil] = useState(String(walletData?.limits.max_utilization_pct ?? 60));
   const [allowedStrats, setAllowedStrats] = useState<string[]>(
-    walletData?.limits.allowed_strategies ?? ['poly_weather', 'poly_copy']
+    walletData?.limits.allowed_strategies ?? ['poly_copy', 'poly_crypto', 'poly_sport']
   );
   const [limitsBusy, setLimitsBusy] = useState(false);
   const [limitsNotice, setLimitsNotice] = useState<string | null>(null);
@@ -201,8 +201,11 @@ export const MobileWalletScreen: React.FC<MobileWalletScreenProps> = ({
   const proxyInfo = status?.proxy;
   const liveBots = status?.live_bots;
   const anyMicroLive = Boolean(liveBots?.any_micro_live);
-  const copyLiveMode = liveBots?.bots?.live_poly_copy?.execution_mode || 'LIVE_DRY_RUN';
-  const weatherLiveMode = liveBots?.bots?.live_poly_weather?.execution_mode || 'LIVE_DRY_RUN';
+  const liveBotModeEntries = Object.values(liveBots?.bots || {});
+  const resolveLiveBotLabel = (botId: string): string => {
+    const baseType = botId.startsWith('live_') ? botId.slice(5) : botId;
+    return botName(baseType, botId);
+  };
   const pusdBalance = onchain?.pusd_balance ?? onchain?.usdc_e_balance ?? 0;
   const eoaPusdBalance = onchain?.eoa_pusd_balance ?? 0;
   const usdcEBalance = onchain?.usdc_e_balance ?? 0;
@@ -236,8 +239,9 @@ export const MobileWalletScreen: React.FC<MobileWalletScreenProps> = ({
     bots.length > 0
       ? bots.map((b) => ({ id: b.id, label: botName(b.module_type, b.name), color: b.accent_color }))
       : [
-          { id: 'poly_weather', label: botName('poly_weather', 'Погода v2'), color: '#10b981' },
           { id: 'poly_copy', label: botName('poly_copy', 'Копитрейдер'), color: '#3b82f6' },
+          { id: 'poly_crypto', label: botName('poly_crypto', 'Крипто-опционы'), color: '#8b5cf6' },
+          { id: 'poly_sport', label: botName('poly_sport', 'Спорт-Value'), color: '#f59e0b' },
         ];
 
   return (
@@ -267,8 +271,8 @@ export const MobileWalletScreen: React.FC<MobileWalletScreenProps> = ({
           </button>
         </div>
 
-        {/* Hybrid Live Status Strip when at least one Live bot runs MICRO_LIVE */}
-        {anyMicroLive && (
+        {/* Live Status Strip when at least one visible Live bot runs MICRO_LIVE */}
+        {anyMicroLive && liveBotModeEntries.length > 0 && (
           <div
             data-testid="mobile-live-hybrid-strip"
             className="p-3 rounded-2xl m-pill-pos space-y-2"
@@ -281,14 +285,18 @@ export const MobileWalletScreen: React.FC<MobileWalletScreenProps> = ({
               <span className="text-[10.5px] opacity-80 font-medium">Read-only</span>
             </div>
             <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] font-bold">
-              <span className="px-2 py-0.5 rounded-full bg-emerald-500/20">
-                {botName('poly_copy', 'Копитрейдер')}:{' '}
-                {copyLiveMode === 'LIVE_DRY_RUN' ? 'DRY-RUN' : copyLiveMode}
-              </span>
-              <span className="px-2 py-0.5 rounded-full m-pill-amber">
-                {botName('poly_weather', 'Погода v2')}:{' '}
-                {weatherLiveMode === 'LIVE_DRY_RUN' ? 'DRY-RUN' : weatherLiveMode}
-              </span>
+              {liveBotModeEntries.map((item) => {
+                const isReal = item.execution_mode === 'MICRO_LIVE' || item.execution_mode === 'LIVE';
+                return (
+                  <span
+                    key={`m-wallet-${item.bot_id}`}
+                    className={`px-2 py-0.5 rounded-full ${isReal ? 'bg-emerald-500/20' : 'm-pill-amber'}`}
+                  >
+                    {resolveLiveBotLabel(item.bot_id)}:{' '}
+                    {item.execution_mode === 'LIVE_DRY_RUN' ? 'DRY-RUN' : item.execution_mode}
+                  </span>
+                );
+              })}
             </div>
           </div>
         )}

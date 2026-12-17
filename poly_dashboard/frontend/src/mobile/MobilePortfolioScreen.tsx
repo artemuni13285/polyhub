@@ -23,12 +23,18 @@ import {
   outcomeBadgeClass,
 } from '../utils/format';
 import {
+  collectRecentClosedPositions,
   comparePositionsBySettlement,
+  filterPositionsByFeedTab,
+  fmtClosedFeedTime,
   fmtCountdown,
+  getClosedFeedStatusMeta,
   getLivePhase,
   getPositionMtmPnl,
   getSecondsToEnd,
   isSettlementDelayed,
+  RECENT_CLOSED_FEED_LIMIT,
+  type FeedFilter,
 } from '../utils/settlement';
 import {
   buildScopedChartSnapshot,
@@ -44,7 +50,7 @@ interface MobilePortfolioScreenProps {
   activeEnv: ContourEnv;
   countdownNowMs: number;
   onSelectBot: (botId: string) => void;
-  onOpenDeals: (initialFilter?: 'open' | 'closed' | 'upcoming') => void;
+  onOpenDeals: (initialFilter?: 'open' | 'settling' | 'closed' | 'upcoming') => void;
   onOpenWallet: () => void;
   onOpenAssistant: () => void;
 }
@@ -68,6 +74,7 @@ export const MobilePortfolioScreen: React.FC<MobilePortfolioScreenProps> = ({
   const ms = getMobileStrings(lang);
 
   const [chartPeriod, setChartPeriod] = useState<ChartPeriod>('24h');
+  const [feedTab, setFeedTab] = useState<FeedFilter>('open');
   const [includeDryRunUpcoming, setIncludeDryRunUpcoming] = useState<boolean>(false);
   const { summary, bots, open_positions } = snapshot;
 
@@ -164,11 +171,42 @@ export const MobilePortfolioScreen: React.FC<MobilePortfolioScreenProps> = ({
     [scopedChartSnapshot, locale, timezone, chartPeriod]
   );
 
-  const topSettlements = useMemo(() => {
-    return [...visibleUpcomingSource]
-      .sort((a, b) => comparePositionsBySettlement(a, b, countdownNowMs, 'asc'))
-      .slice(0, 5);
-  }, [visibleUpcomingSource, countdownNowMs]);
+  const sortedOpenFeed = useMemo(
+    () =>
+      [...visibleUpcomingSource].sort((a, b) =>
+        comparePositionsBySettlement(a, b, countdownNowMs, 'asc')
+      ),
+    [visibleUpcomingSource, countdownNowMs]
+  );
+
+  const settlingFeed = useMemo(
+    () => filterPositionsByFeedTab(sortedOpenFeed, 'settling', countdownNowMs),
+    [sortedOpenFeed, countdownNowMs]
+  );
+
+  const recentClosedFeed = useMemo(
+    () =>
+      collectRecentClosedPositions(
+        snapshot,
+        hasMixedLive && !includeDryRunUpcoming ? scopedBotIds : null,
+        RECENT_CLOSED_FEED_LIMIT
+      ),
+    [snapshot, hasMixedLive, includeDryRunUpcoming, scopedBotIds]
+  );
+
+  const activeFeedCount =
+    feedTab === 'open'
+      ? sortedOpenFeed.length
+      : feedTab === 'settling'
+        ? settlingFeed.length
+        : recentClosedFeed.length;
+
+  const visibleOpenSlice = useMemo(
+    () => (feedTab === 'settling' ? settlingFeed : sortedOpenFeed).slice(0, 5),
+    [feedTab, settlingFeed, sortedOpenFeed]
+  );
+
+  const visibleClosedSlice = useMemo(() => recentClosedFeed.slice(0, 5), [recentClosedFeed]);
 
   const isMicroLive = snapshot.live_execution_mode === 'MICRO_LIVE';
   const accountLabel = isLive
@@ -442,51 +480,180 @@ export const MobilePortfolioScreen: React.FC<MobilePortfolioScreenProps> = ({
         </div>
       </section>
 
-      {/* 4. UPCOMING SETTLEMENTS TOP-5 */}
+      {/* 4. TRADE FEED (Open | Settling | Closed) */}
       <section data-testid="mobile-upcoming-card" className="m-card overflow-hidden">
-        <div className="px-4 pt-4 pb-2.5 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <h2 className="text-[15px] font-bold truncate">{ms.portfolio.upcomingTitle}</h2>
-            <span
-              data-testid="mobile-upcoming-count"
-              className="px-2 py-0.5 rounded-full text-[10.5px] font-bold m-pill-accent tabular-nums shrink-0"
-            >
-              {visibleUpcomingSource.length}
-            </span>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            {hasMixedLive && dryOpenPositionsCount > 0 && (
+        <div className="px-4 pt-4 pb-3 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <h2 className="text-[15px] font-bold whitespace-nowrap">{ms.portfolio.upcomingTitle}</h2>
+              <span
+                data-testid="mobile-upcoming-count"
+                className="px-2 py-0.5 rounded-full text-[10.5px] font-bold m-pill-accent tabular-nums shrink-0"
+              >
+                {activeFeedCount}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {hasMixedLive && dryOpenPositionsCount > 0 && (
+                <button
+                  type="button"
+                  data-testid="mobile-upcoming-dryrun-toggle"
+                  onClick={() => setIncludeDryRunUpcoming((v) => !v)}
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold tabular-nums ${
+                    includeDryRunUpcoming ? 'm-pill-amber' : 'm-tile m-text-muted'
+                  }`}
+                >
+                  {ms.portfolio.includeDryRun} ({dryOpenPositionsCount})
+                </button>
+              )}
               <button
                 type="button"
-                data-testid="mobile-upcoming-dryrun-toggle"
-                onClick={() => setIncludeDryRunUpcoming((v) => !v)}
-                className={`px-2 py-0.5 rounded-full text-[10px] font-bold tabular-nums ${
-                  includeDryRunUpcoming ? 'm-pill-amber' : 'm-tile m-text-muted'
+                data-testid="mobile-all-settlements-btn"
+                onClick={() => onOpenDeals(feedTab)}
+                className="text-xs font-semibold inline-flex items-center gap-0.5 whitespace-nowrap"
+                style={{ color: 'var(--m-accent)' }}
+              >
+                <span>{ms.portfolio.allSettlements}</span>
+                <span>→</span>
+              </button>
+            </div>
+          </div>
+
+          {/* 3-tab segmented switcher: Open | Settling | Closed */}
+          <div
+            role="tablist"
+            aria-label={ms.portfolio.upcomingTitle}
+            className="m-segment w-full grid grid-cols-3 text-[11px] tabular-nums"
+          >
+            {(
+              [
+                { key: 'open' as const, label: `${ms.portfolio.feedTabOpen} (${sortedOpenFeed.length})` },
+                { key: 'settling' as const, label: `${ms.portfolio.feedTabSettling} (${settlingFeed.length})` },
+                { key: 'closed' as const, label: `${ms.portfolio.feedTabClosed} (${recentClosedFeed.length})` },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.key}
+                type="button"
+                role="tab"
+                aria-selected={feedTab === tab.key}
+                data-testid={`mobile-feed-tab-${tab.key}`}
+                onClick={() => setFeedTab(tab.key)}
+                className={`m-segment-btn py-1.5 px-1 whitespace-nowrap truncate ${
+                  feedTab === tab.key ? 'm-segment-btn-active' : ''
                 }`}
               >
-                {ms.portfolio.includeDryRun} ({dryOpenPositionsCount})
+                {tab.label}
               </button>
-            )}
-            <button
-              type="button"
-              data-testid="mobile-all-settlements-btn"
-              onClick={() => onOpenDeals('upcoming')}
-              className="text-xs font-semibold inline-flex items-center gap-0.5"
-              style={{ color: 'var(--m-accent)' }}
-            >
-              <span>{ms.portfolio.allSettlements}</span>
-              <span>→</span>
-            </button>
+            ))}
           </div>
         </div>
 
-        {topSettlements.length === 0 ? (
-          <div className="px-4 pb-5 pt-2 text-xs m-text-muted text-center">
-            {ms.portfolio.noSettlements}
+        {feedTab === 'closed' ? (
+          visibleClosedSlice.length === 0 ? (
+            <div
+              data-testid="mobile-feed-empty-closed"
+              className="px-4 pb-5 pt-2 text-xs m-text-muted text-center"
+            >
+              {ms.portfolio.noClosedDeals}
+            </div>
+          ) : (
+            <div>
+              {visibleClosedSlice.map((row, idx) => {
+                const pos = row.position;
+                const statusMeta = getClosedFeedStatusMeta(row.kind, t);
+                const titleText =
+                  pos.city && pos.bucket_label
+                    ? `${pos.city} · ${pos.bucket_label}`
+                    : pos.market_question || pos.question || pos.market_label;
+                const closedTime = fmtClosedFeedTime(pos.closed_at, locale, timezone);
+                const hasPayout = row.payoutUsd !== null;
+                const positivePayout = hasPayout && (row.payoutUsd ?? 0) > 0.004;
+
+                return (
+                  <React.Fragment key={`m-cl-${pos.bot_id}-${pos.id}-${pos.closed_at || ''}`}>
+                    {idx > 0 && <div className="m-divider mx-4" />}
+                    <button
+                      type="button"
+                      data-testid="mobile-feed-closed-card"
+                      onClick={() => onSelectBot(pos.bot_id)}
+                      className="m-row-tap w-full px-4 py-3 text-left space-y-1.5 tabular-nums"
+                    >
+                      {/* Line 1: Strategy dot + name | closed time */}
+                      <div className="flex items-center justify-between gap-2 text-[11px] m-text-muted">
+                        <span className="inline-flex items-center gap-1.5 font-medium m-text-sec truncate">
+                          <span
+                            className="h-1.5 w-1.5 rounded-full shrink-0"
+                            style={{ backgroundColor: pos.bot_color }}
+                          />
+                          <span className="truncate">{botName(pos.bot_id, pos.bot_name)}</span>
+                        </span>
+                        <span className="text-[10.5px] shrink-0">{closedTime}</span>
+                      </div>
+
+                      {/* Line 2: Market title + outcome */}
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[13px] font-semibold truncate leading-snug">
+                          {titleText}
+                        </span>
+                        {pos.outcome && (
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${outcomeBadgeClass(
+                              pos.outcome
+                            )}`}
+                          >
+                            {pos.outcome}
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Line 3: Net PnL + status pill + entry->payout */}
+                      <div className="flex items-center justify-between gap-2 pt-0.5">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span
+                            className={`text-[13.5px] font-bold shrink-0 ${
+                              (row.realizedPnlUsd ?? 0) > 0.004
+                                ? 'm-text-pos'
+                                : (row.realizedPnlUsd ?? 0) < -0.004
+                                  ? 'm-text-neg'
+                                  : 'm-text-muted'
+                            }`}
+                          >
+                            {row.realizedPnlUsd !== null ? fmtSignedUsd(row.realizedPnlUsd) : '—'}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded-full text-[9.5px] font-bold truncate ${statusMeta.mobileClass}`}
+                          >
+                            {statusMeta.label}
+                          </span>
+                        </div>
+                        <span className="text-[10.5px] m-text-muted shrink-0">
+                          {ms.portfolio.entryShort} {fmtUsd(row.costUsd)}
+                          {hasPayout
+                            ? ` → ${positivePayout ? `${ms.portfolio.payoutShort} ` : ''}${fmtUsd(
+                                row.payoutUsd
+                              )}`
+                            : ''}
+                        </span>
+                      </div>
+                    </button>
+                  </React.Fragment>
+                );
+              })}
+            </div>
+          )
+        ) : visibleOpenSlice.length === 0 ? (
+          <div
+            data-testid={
+              feedTab === 'settling' ? 'mobile-feed-empty-settling' : 'mobile-feed-empty-open'
+            }
+            className="px-4 pb-5 pt-2 text-xs m-text-muted text-center"
+          >
+            {feedTab === 'settling' ? ms.portfolio.noSettlingDeals : ms.portfolio.noSettlements}
           </div>
         ) : (
           <div>
-            {topSettlements.map((pos, idx) => {
+            {visibleOpenSlice.map((pos, idx) => {
               const phase = getLivePhase(pos.settlement, countdownNowMs);
               const delayed = isSettlementDelayed(pos.settlement, countdownNowMs);
               const secToEnd = getSecondsToEnd(pos.settlement, countdownNowMs);

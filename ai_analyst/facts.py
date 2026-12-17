@@ -12,7 +12,7 @@ import os
 import sqlite3
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Iterable
 
 from .whale_rating import compute_whale_rating
 
@@ -316,18 +316,48 @@ def _window_stats(closed_items: list[dict[str, Any]], now_utc: datetime, hours: 
     }
 
 
+def _parse_hidden_bots(raw: Iterable[str] | str | None) -> frozenset[str]:
+    if not raw:
+        return frozenset()
+    items = raw.split(",") if isinstance(raw, str) else [str(x) for x in raw]
+    return frozenset(tok.strip().lower() for tok in items if str(tok).strip())
+
+
+def _is_bot_hidden(bot_or_id: dict[str, Any] | str | None, hidden: frozenset[str]) -> bool:
+    if not hidden or not bot_or_id:
+        return False
+    if isinstance(bot_or_id, dict):
+        bid = str(bot_or_id.get("id") or "").strip().lower()
+        mtype = str(bot_or_id.get("module_type") or "").strip().lower()
+    else:
+        bid = str(bot_or_id).strip().lower()
+        mtype = ""
+    base_id = bid[5:] if bid.startswith("live_") else bid
+    return bool(
+        (bid and bid in hidden)
+        or (mtype and mtype in hidden)
+        or (base_id and base_id in hidden)
+    )
+
+
 def build_facts_from_snapshot(
     snapshot: dict[str, Any],
     *,
     db_paths: dict[str, str] | None = None,
     now_utc: datetime | None = None,
+    hidden_bots: Iterable[str] | str | None = None,
 ) -> dict[str, Any]:
     """Build exact, LLM-ready read-only facts JSON from a hub_collector.py snapshot."""
     now = now_utc or datetime.now(timezone.utc)
-    bots = [b for b in (snapshot.get("bots") or []) if isinstance(b, dict)]
-    summary = snapshot.get("summary") or {}
+    hidden_set = _parse_hidden_bots(hidden_bots)
+    raw_bots = [b for b in (snapshot.get("bots") or []) if isinstance(b, dict)]
+    bots = [b for b in raw_bots if not _is_bot_hidden(b, hidden_set)]
+    filtered_any = len(bots) != len(raw_bots)
+    summary = {} if filtered_any else (snapshot.get("summary") or {})
 
-    resolved_dbs: dict[str, str] = dict(db_paths or {})
+    resolved_dbs: dict[str, str] = {
+        k: v for k, v in (db_paths or {}).items() if not _is_bot_hidden(k, hidden_set)
+    }
     for b in bots:
         bid = str(b.get("id") or "")
         if bid and bid not in resolved_dbs and b.get("db_path"):

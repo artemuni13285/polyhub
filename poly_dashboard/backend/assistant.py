@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .auth import DEFAULT_USERS_DB_PATH
-from .registry import BASE_DIR
+from .registry import BASE_DIR, parse_hidden_bots
 
 # Ensure shared `ai_analyst` package is importable both in Docker (/app/ai_analyst) and local dev (repo root)
 for _cand in (BASE_DIR, BASE_DIR.parent):
@@ -235,7 +235,7 @@ class AssistantService:
         prev_history = self.store.get_history(user_id, limit=HISTORY_CONTEXT_LIMIT, env=env_key)
         snap_with_env = dict(snapshot)
         snap_with_env["env"] = env_key
-        facts = build_facts_from_snapshot(snap_with_env)
+        facts = build_facts_from_snapshot(snap_with_env, hidden_bots=parse_hidden_bots())
 
         self.store.append_message(user_id, "user", text, env=env_key)
         reply = await self.analyst.ask(

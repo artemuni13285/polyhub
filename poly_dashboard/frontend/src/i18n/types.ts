@@ -178,16 +178,29 @@ export interface TranslationDict {
   };
   feed: {
     title: string;
+    filterOpen: string;
     filterAll: string;
     filter24h: string;
     filterSettling: string;
+    filterClosed: string;
     next24hPrefix: string;
     settlingPrefix: string;
     currentMtmLabel: string;
     ifWonLabel: string;
     ifWonPrefix: string;
     onSuccess: string;
+    entryShort: string;
+    payoutShort: string;
+    closedWin: string;
+    closedLoss: string;
+    closedTakeProfit: string;
+    closedSold: string;
+    closedManual: string;
+    closedNeutral: string;
     empty: string;
+    emptyOpen: string;
+    emptySettling: string;
+    emptyClosed: string;
   };
   table: {
     openDealsTitle: string;

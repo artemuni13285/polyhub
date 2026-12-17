@@ -19,6 +19,52 @@ export function isMobilePath(pathname: string): boolean {
   return clean === '/m' || clean.startsWith('/m/');
 }
 
+const KNOWN_BOT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+/**
+ * Extracts a requested bot/strategy id from direct URLs like:
+ * /bots/poly_weather, /bot/poly_weather, /strategies/poly_weather, /poly_weather,
+ * /m/bot/poly_weather, ?bot=poly_weather, or #/bot/poly_weather.
+ */
+export function parseRequestedBotIdFromUrl(
+  pathname: string,
+  search: string = '',
+  hash: string = ''
+): string | null {
+  try {
+    const params = new URLSearchParams(search || '');
+    const qBot = (params.get('bot') || params.get('strategy') || '').trim();
+    if (qBot && KNOWN_BOT_ID_RE.test(qBot)) {
+      return qBot;
+    }
+  } catch {
+    // ignore malformed query
+  }
+
+  const candidates = [pathname || '', (hash || '').replace(/^#/, '')];
+  for (const raw of candidates) {
+    const clean = raw.trim().replace(/^\/+|\/+$/g, '');
+    if (!clean) continue;
+    const parts = clean.split('/').filter(Boolean);
+    const body = parts[0] === 'm' ? parts.slice(1) : parts;
+    if (body.length === 0) continue;
+    if (
+      body.length >= 2 &&
+      ['bot', 'bots', 'strategy', 'strategies'].includes(body[0].toLowerCase()) &&
+      KNOWN_BOT_ID_RE.test(body[1])
+    ) {
+      return body[1];
+    }
+    if (
+      body.length === 1 &&
+      /^(?:live_)?poly_[a-z0-9_]+$/i.test(body[0])
+    ) {
+      return body[0];
+    }
+  }
+  return null;
+}
+
 export function parseStoredViewOverride(raw: string | null | undefined): StoredViewOverride {
   if (raw === 'desktop' || raw === 'mobile') return raw;
   return null;

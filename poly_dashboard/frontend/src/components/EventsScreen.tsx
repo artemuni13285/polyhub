@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Activity, ChevronDown, ChevronUp, Code2, ExternalLink, Search } from 'lucide-react';
 import { useI18n } from '../i18n';
 import type { BotData, ContourEnv, UnifiedEvent } from '../types';
@@ -37,6 +37,12 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
 
   const liveScope = useMemo(() => getLiveScope(activeEnv, bots), [activeEnv, bots]);
   const { hasMixedLive, scopedBotIds, dryBotIds } = liveScope;
+
+  useEffect(() => {
+    if (selectedBot !== 'all' && !bots.some((b) => b.id === selectedBot)) {
+      setSelectedBot('all');
+    }
+  }, [bots, selectedBot]);
 
   const toggleTechDetails = (id: string) => {
     setExpandedTechIds((prev) => ({ ...prev, [id]: !prev[id] }));

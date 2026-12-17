@@ -10,6 +10,7 @@ import {
   THEME_STORAGE_KEY,
   VIEW_MODE_STORAGE_KEY,
   isMobilePath,
+  parseRequestedBotIdFromUrl,
   readStoredEnv,
   readStoredTheme,
   readStoredViewOverride,
@@ -189,4 +190,51 @@ test('PWA manifest.json and index.html safe-area / Apple meta tags are valid', (
   assert.ok(indexHtml.includes('apple-mobile-web-app-capable'));
   assert.ok(indexHtml.includes('manifest.json'));
   assert.ok(indexHtml.includes('apple-touch-icon.png'));
+});
+
+test('Direct legacy strategy URLs parse cleanly so hidden Weather v2 redirects to Overview without 404/crash', () => {
+  assert.equal(parseRequestedBotIdFromUrl('/bots/poly_weather'), 'poly_weather');
+  assert.equal(parseRequestedBotIdFromUrl('/bot/live_poly_weather'), 'live_poly_weather');
+  assert.equal(parseRequestedBotIdFromUrl('/strategies/poly_weather'), 'poly_weather');
+  assert.equal(parseRequestedBotIdFromUrl('/poly_weather'), 'poly_weather');
+  assert.equal(parseRequestedBotIdFromUrl('/m/bot/poly_weather'), 'poly_weather');
+  assert.equal(parseRequestedBotIdFromUrl('/m/strategies/live_poly_weather'), 'live_poly_weather');
+  assert.equal(parseRequestedBotIdFromUrl('/', '?bot=poly_weather'), 'poly_weather');
+  assert.equal(parseRequestedBotIdFromUrl('/', '', '#/bot/poly_weather'), 'poly_weather');
+  assert.equal(parseRequestedBotIdFromUrl('/'), null);
+  assert.equal(parseRequestedBotIdFromUrl('/m'), null);
+});
+
+test('Desktop and Mobile Trade Feed components render Open/Settling/Closed tabs and zero hardcoded Weather v2 wallet badges', () => {
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const feedSrc = fs.readFileSync(
+    path.resolve(__dirname, '../src/components/UpcomingSettlementsFeed.tsx'),
+    'utf-8'
+  );
+  assert.ok(feedSrc.includes("key: 'open'"));
+  assert.ok(feedSrc.includes("key: 'settling'"));
+  assert.ok(feedSrc.includes("key: 'closed'"));
+  assert.ok(!feedSrc.includes("key: '24h'"));
+  assert.ok(feedSrc.includes('feed-closed-card'));
+
+  const mobilePortSrc = fs.readFileSync(
+    path.resolve(__dirname, '../src/mobile/MobilePortfolioScreen.tsx'),
+    'utf-8'
+  );
+  assert.ok(mobilePortSrc.includes('mobile-feed-tab-${tab.key}'));
+  assert.ok(mobilePortSrc.includes("key: 'open'"));
+  assert.ok(mobilePortSrc.includes("key: 'settling'"));
+  assert.ok(mobilePortSrc.includes("key: 'closed'"));
+  assert.ok(mobilePortSrc.includes('mobile-feed-closed-card'));
+
+  const walletSrc = fs.readFileSync(
+    path.resolve(__dirname, '../src/components/WalletScreen.tsx'),
+    'utf-8'
+  );
+  const mobileWalletSrc = fs.readFileSync(
+    path.resolve(__dirname, '../src/mobile/MobileWalletScreen.tsx'),
+    'utf-8'
+  );
+  assert.ok(!walletSrc.includes('live_poly_weather'));
+  assert.ok(!mobileWalletSrc.includes('live_poly_weather'));
 });

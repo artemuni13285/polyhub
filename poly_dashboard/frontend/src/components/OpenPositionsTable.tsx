@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, ArrowDown, ArrowUp, ArrowUpDown, Clock, Search } from 'lucide-react';
 import { useI18n } from '../i18n';
 import type { BotData, PositionItem } from '../types';
@@ -89,6 +89,12 @@ export const OpenPositionsTable: React.FC<OpenPositionsTableProps> = ({
   const [selectedBot, setSelectedBot] = useState<string>('all');
   const [query, setQuery] = useState('');
   const [settlementSort, setSettlementSort] = useState<'none' | 'asc' | 'desc'>('asc');
+
+  useEffect(() => {
+    if (selectedBot !== 'all' && !bots.some((b) => b.id === selectedBot)) {
+      setSelectedBot('all');
+    }
+  }, [bots, selectedBot]);
 
   const toggleSort = () => {
     setSettlementSort((prev) => (prev === 'asc' ? 'desc' : 'asc'));

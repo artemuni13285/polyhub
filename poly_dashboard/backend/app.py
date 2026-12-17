@@ -854,11 +854,17 @@ def create_app(
         target_env = normalize_env(env)
         snap = await mgr.get_snapshot(env=target_env)
         scope = str((snap.get("summary") or {}).get("scope") or "all")
+        visible_bot_ids = [
+            str(b.get("id") or "")
+            for b in (snap.get("bots") or [])
+            if isinstance(b, dict) and b.get("id")
+        ]
         try:
             port_mtm_hist = await asyncio.to_thread(
                 mtm_store.get_portfolio_history,
                 target_env,
                 scope=scope,
+                allowed_bot_ids=visible_bot_ids,
             )
             history = build_portfolio_history(
                 snap,

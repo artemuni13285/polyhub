@@ -27,9 +27,11 @@ import {
   pnlColorClass,
 } from '../utils/format';
 import {
+  collectRecentClosedPositions,
   computeSettlementFeedSummary,
   fmtBotNextSettlement,
   getLivePhase,
+  RECENT_CLOSED_FEED_LIMIT,
 } from '../utils/settlement';
 import {
   buildScopedChartSnapshot,
@@ -86,6 +88,25 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
     : 0;
   const visibleOpenPositions =
     hasMixedLive && !includeDryRunDeals ? realOpenPositions : open_positions;
+
+  const recentClosedRows = useMemo(
+    () =>
+      collectRecentClosedPositions(
+        snapshot,
+        hasMixedLive && !includeDryRunDeals ? scopedBotIds : null,
+        RECENT_CLOSED_FEED_LIMIT
+      ),
+    [snapshot, hasMixedLive, includeDryRunDeals, scopedBotIds]
+  );
+
+  const strategyGridClass =
+    bots.length <= 1
+      ? 'grid grid-cols-1 max-w-[520px] gap-5'
+      : bots.length === 2
+        ? 'grid grid-cols-1 md:grid-cols-2 gap-5'
+        : bots.length === 3
+          ? 'grid grid-cols-1 md:grid-cols-3 gap-5'
+          : 'grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-5';
 
   // Strictly separated financial metrics (Fact vs Floating vs Max Potential) — scoped to MICRO_LIVE when hybrid
   const scopedInitialBalanceUsd = useMemo(() => {
@@ -179,7 +200,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
   const rawFloatingPnlUsd = useMemo(
     () =>
       realOpenPositions.length > 0
-        ? computeSettlementFeedSummary(realOpenPositions, 'all', countdownNowMs).mtmPnlUsd
+        ? computeSettlementFeedSummary(realOpenPositions, 'open', countdownNowMs).mtmPnlUsd
         : Number(
             (
               hasMixedLive
@@ -546,10 +567,11 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
             </div>
           </section>
 
-          {/* INLINE SETTLEMENTS FEED ON NARROW SCREENS (< xl) */}
+          {/* INLINE TRADE FEED ON NARROW SCREENS (< xl) */}
           <div className="xl:hidden">
             <UpcomingSettlementsFeed
               positions={visibleOpenPositions}
+              closedPositions={recentClosedRows}
               nowMs={countdownNowMs}
               onSelectBot={onSelectBot}
               variant="inline"
@@ -565,18 +587,21 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
             />
           </div>
 
-          {/* 2. SYMMETRIC 4-CARD STRATEGY GRID */}
+          {/* 2. ADAPTIVE STRATEGY GRID (1 / 2 / 3 / 4 cards cleanly without empty slots) */}
           <section className="space-y-3.5">
             <div className="flex items-center justify-between">
               <h2 className="text-base font-bold text-slate-900 dark:text-white">
                 {t.overview.strategiesTitle}
               </h2>
-              <span className="text-xs text-slate-500 dark:text-slate-300/80 tabular-nums">
+              <span
+                data-testid="strategies-active-counter"
+                className="text-xs text-slate-500 dark:text-slate-300/80 tabular-nums"
+              >
                 {t.overview.activeOf} {summary.active_bots} / {summary.total_bots}
               </span>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-5">
+            <div className={strategyGridClass}>
               {bots.map((bot) => {
                 const m = bot.metrics;
                 const isActive = bot.state?.is_active;
@@ -773,6 +798,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
           <div className="sticky top-[80px]">
             <UpcomingSettlementsFeed
               positions={visibleOpenPositions}
+              closedPositions={recentClosedRows}
               nowMs={countdownNowMs}
               onSelectBot={onSelectBot}
               variant="sticky"

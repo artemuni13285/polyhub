@@ -2,9 +2,12 @@ import React, { useMemo, useState } from 'react';
 import { AlertTriangle, CalendarClock, Clock } from 'lucide-react';
 import { useI18n } from '../i18n';
 import type { PositionItem } from '../types';
+import type { ResolvedClosedPosition } from '../utils/closedPositions';
 import {
   fmtCompactSignedUsd,
+  fmtSignedPct,
   fmtSignedUsd,
+  fmtUsd,
   outcomeBadgeClass,
   pnlColorClass,
 } from '../utils/format';
@@ -12,9 +15,11 @@ import {
   comparePositionsBySettlement,
   computeSettlementFeedSummary,
   filterPositionsByFeedTab,
+  fmtClosedFeedTime,
   fmtCountdown,
   fmtFeedSettlementTime,
   fmtSettlementTooltip,
+  getClosedFeedStatusMeta,
   getLivePhase,
   getPositionMtmPnl,
   getSecondsToEnd,
@@ -32,6 +37,7 @@ interface DryRunToggleProp {
 
 interface UpcomingSettlementsFeedProps {
   positions: PositionItem[];
+  closedPositions?: ResolvedClosedPosition[];
   nowMs: number;
   onSelectBot: (botId: string) => void;
   variant?: 'sticky' | 'inline';
@@ -40,45 +46,45 @@ interface UpcomingSettlementsFeedProps {
 
 export const UpcomingSettlementsFeed: React.FC<UpcomingSettlementsFeedProps> = ({
   positions,
+  closedPositions = [],
   nowMs,
   onSelectBot,
   variant = 'sticky',
   dryRunToggle,
 }) => {
   const { t, locale, timezone, tzShort, formatDeals, botName } = useI18n();
-  const [filter, setFilter] = useState<FeedFilter>('all');
+  const [filter, setFilter] = useState<FeedFilter>('open');
 
-  const sortedAll = useMemo(
+  const sortedOpen = useMemo(
     () => [...positions].sort((a, b) => comparePositionsBySettlement(a, b, nowMs, 'asc')),
     [positions, nowMs]
   );
 
-  const summaryAll = useMemo(
-    () => computeSettlementFeedSummary(sortedAll, 'all', nowMs),
-    [sortedAll, nowMs]
-  );
-  const summary24h = useMemo(
-    () => computeSettlementFeedSummary(sortedAll, '24h', nowMs),
-    [sortedAll, nowMs]
+  const summaryOpen = useMemo(
+    () => computeSettlementFeedSummary(sortedOpen, 'open', nowMs),
+    [sortedOpen, nowMs]
   );
   const summarySettling = useMemo(
-    () => computeSettlementFeedSummary(sortedAll, 'settling', nowMs),
-    [sortedAll, nowMs]
+    () => computeSettlementFeedSummary(sortedOpen, 'settling', nowMs),
+    [sortedOpen, nowMs]
   );
 
-  const showSummaryStrip = shouldShowFeedSummary(filter);
+  const showSummaryStrip = shouldShowFeedSummary(filter) && summarySettling.count > 0;
 
-  const filtered = useMemo(
-    () => filterPositionsByFeedTab(sortedAll, filter, nowMs),
-    [sortedAll, filter, nowMs]
+  const filteredOpen = useMemo(
+    () => filterPositionsByFeedTab(sortedOpen, filter, nowMs),
+    [sortedOpen, filter, nowMs]
   );
+
+  const activeCount = filter === 'closed' ? closedPositions.length : filteredOpen.length;
 
   const isSticky = variant === 'sticky';
 
   return (
     <aside
+      data-testid="trade-feed-card"
       className={`glass-card flex flex-col overflow-hidden ${
-        isSticky ? 'max-h-[calc(100vh-104px)]' : 'max-h-[420px]'
+        isSticky ? 'max-h-[calc(100vh-104px)]' : 'max-h-[460px]'
       }`}
     >
       {/* Header */}
@@ -88,7 +94,10 @@ export const UpcomingSettlementsFeed: React.FC<UpcomingSettlementsFeedProps> = (
             <div className="h-8 w-8 rounded-xl bg-blue-500/15 border border-blue-400/30 text-blue-600 dark:text-sky-400 flex items-center justify-center shrink-0">
               <CalendarClock size={16} />
             </div>
-            <h2 className="text-sm font-bold text-slate-900 dark:text-white truncate">
+            <h2
+              data-testid="feed-title"
+              className="text-sm font-bold text-slate-900 dark:text-white whitespace-nowrap"
+            >
               {t.feed.title}
             </h2>
           </div>
@@ -112,23 +121,30 @@ export const UpcomingSettlementsFeed: React.FC<UpcomingSettlementsFeedProps> = (
               data-testid="feed-count-badge"
               className="tabular-nums text-[11px] font-semibold px-2 py-0.5 rounded-full bg-blue-500/15 text-blue-700 dark:text-sky-300 border border-blue-400/25 shrink-0"
             >
-              {filtered.length}
+              {activeCount}
             </span>
           </div>
         </div>
 
-        {/* Filter Pills */}
-        <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-200/65 dark:bg-white/[0.05] border border-slate-300/60 dark:border-white/10 text-[11px]">
+        {/* 3 Tabs: Open | Settling | Closed */}
+        <div
+          role="tablist"
+          aria-label={t.feed.title}
+          className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-200/65 dark:bg-white/[0.05] border border-slate-300/60 dark:border-white/10 text-[11px]"
+        >
           {[
-            { key: 'all' as const, label: `${t.feed.filterAll} (${summaryAll.count})` },
-            { key: '24h' as const, label: `${t.feed.filter24h} (${summary24h.count})` },
+            { key: 'open' as const, label: `${t.feed.filterOpen} (${summaryOpen.count})` },
             { key: 'settling' as const, label: `${t.feed.filterSettling} (${summarySettling.count})` },
+            { key: 'closed' as const, label: `${t.feed.filterClosed} (${closedPositions.length})` },
           ].map((opt) => (
             <button
               key={opt.key}
               type="button"
+              role="tab"
+              aria-selected={filter === opt.key}
+              data-testid={`feed-tab-${opt.key}`}
               onClick={() => setFilter(opt.key)}
-              className={`py-1 px-1.5 rounded-lg font-medium transition-all tabular-nums truncate focus:outline-none ${
+              className={`py-1 px-1 rounded-lg font-medium transition-all tabular-nums whitespace-nowrap truncate focus:outline-none ${
                 filter === opt.key
                   ? 'bg-white dark:bg-blue-600 text-slate-900 dark:text-white shadow-sm'
                   : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
@@ -139,7 +155,7 @@ export const UpcomingSettlementsFeed: React.FC<UpcomingSettlementsFeedProps> = (
           ))}
         </div>
 
-        {/* Summary Strip: shown ONLY on the "Settling" tab so All/24h don't duplicate top KPIs */}
+        {/* Summary Strip: shown ONLY on the "Settling" tab when there are active settling deals */}
         {showSummaryStrip && (
           <div
             data-testid="feed-active-summary"
@@ -177,14 +193,124 @@ export const UpcomingSettlementsFeed: React.FC<UpcomingSettlementsFeedProps> = (
         )}
       </div>
 
-      {/* Scrollable Honest-MTM Frosted Cards */}
+      {/* Scrollable Frosted Cards */}
       <div className="flex-1 overflow-y-auto p-3.5 space-y-2.5">
-        {filtered.length === 0 ? (
-          <div className="py-10 px-4 text-center text-xs text-slate-500 dark:text-slate-400">
-            {t.feed.empty}
+        {filter === 'closed' ? (
+          closedPositions.length === 0 ? (
+            <div
+              data-testid="feed-empty-closed"
+              className="py-10 px-4 text-center text-xs text-slate-500 dark:text-slate-400"
+            >
+              {t.feed.emptyClosed}
+            </div>
+          ) : (
+            closedPositions.map((row) => {
+              const pos = row.position;
+              const statusMeta = getClosedFeedStatusMeta(row.kind, t);
+              const titleText =
+                pos.city && pos.bucket_label
+                  ? `${pos.city} · ${pos.bucket_label}`
+                  : pos.market_question || pos.question || pos.market_label;
+              const displayBot = botName(pos.bot_id, pos.bot_name);
+              const closedTimeLabel = fmtClosedFeedTime(pos.closed_at, locale, timezone);
+              const hasPayout = row.payoutUsd !== null;
+              const positivePayout = hasPayout && (row.payoutUsd ?? 0) > 0.004;
+
+              return (
+                <button
+                  key={`feed-closed-${pos.bot_id}-${pos.id}-${pos.closed_at || ''}`}
+                  type="button"
+                  data-testid="feed-closed-card"
+                  onClick={() => onSelectBot(pos.bot_id)}
+                  className="w-full text-left p-3.5 rounded-2xl bg-slate-100/70 dark:bg-white/[0.035] hover:bg-white/90 dark:hover:bg-white/[0.07] border border-slate-200/80 dark:border-white/[0.08] hover:border-blue-400/40 dark:hover:border-white/20 transition-all space-y-1.5 group focus:outline-none"
+                >
+                  {/* Line 1: Strategy dot + name | closed date/time */}
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="inline-flex items-center gap-1.5 font-medium text-slate-600 dark:text-slate-200 truncate">
+                      <span
+                        className="h-2 w-2 rounded-full shrink-0"
+                        style={{
+                          backgroundColor: pos.bot_color,
+                          boxShadow: `0 0 8px ${pos.bot_color}99`,
+                        }}
+                      />
+                      <span className="truncate">{displayBot}</span>
+                    </span>
+                    <span className="text-[10.5px] text-slate-400 dark:text-slate-400 tabular-nums shrink-0">
+                      {closedTimeLabel}
+                    </span>
+                  </div>
+
+                  {/* Line 2: Market title + Outcome badge */}
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-[13px] font-semibold text-slate-900 dark:text-white leading-snug truncate group-hover:text-blue-600 dark:group-hover:text-sky-300 transition-colors">
+                      {titleText}
+                    </div>
+                    {pos.outcome && (
+                      <span
+                        className={`px-1.5 py-0.5 rounded-md text-[10px] font-bold shrink-0 ${outcomeBadgeClass(
+                          pos.outcome
+                        )}`}
+                      >
+                        {pos.outcome}
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Line 3: Large Net PnL + Status badge + subtle ROI */}
+                  <div className="flex items-center justify-between gap-2 pt-0.5 tabular-nums">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        data-testid="feed-closed-pnl"
+                        className={`text-[13.5px] font-bold shrink-0 ${pnlColorClass(
+                          row.realizedPnlUsd
+                        )}`}
+                      >
+                        {row.realizedPnlUsd !== null ? fmtSignedUsd(row.realizedPnlUsd) : '—'}
+                      </span>
+                      <span
+                        data-testid="feed-closed-status"
+                        className={`px-1.5 py-0.5 rounded-md text-[10px] font-semibold border truncate ${statusMeta.desktopClass}`}
+                      >
+                        {statusMeta.label}
+                      </span>
+                    </div>
+                    {row.roiPct !== null && (
+                      <span className="text-[10.5px] font-medium text-slate-400 dark:text-slate-400 shrink-0">
+                        {fmtSignedPct(row.roiPct)}
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Line 4: Entry -> Payout sub-line */}
+                  <div className="text-[10.5px] text-slate-500 dark:text-slate-400 tabular-nums truncate">
+                    {t.feed.entryShort}{' '}
+                    <span className="font-medium text-slate-600 dark:text-slate-300">
+                      {fmtUsd(row.costUsd)}
+                    </span>
+                    {hasPayout && (
+                      <>
+                        {' → '}
+                        {positivePayout ? `${t.feed.payoutShort} ` : ''}
+                        <span className="font-medium text-slate-600 dark:text-slate-300">
+                          {fmtUsd(row.payoutUsd)}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                </button>
+              );
+            })
+          )
+        ) : filteredOpen.length === 0 ? (
+          <div
+            data-testid={filter === 'settling' ? 'feed-empty-settling' : 'feed-empty-open'}
+            className="py-10 px-4 text-center text-xs text-slate-500 dark:text-slate-400"
+          >
+            {filter === 'settling' ? t.feed.emptySettling : t.feed.emptyOpen}
           </div>
         ) : (
-          filtered.map((pos) => {
+          filteredOpen.map((pos) => {
             const phase = getLivePhase(pos.settlement, nowMs);
             const delayed = isSettlementDelayed(pos.settlement, nowMs);
             const secToEnd = getSecondsToEnd(pos.settlement, nowMs);

@@ -4,6 +4,7 @@ import { MobileApp } from './mobile/MobileApp';
 import { getMobileStrings } from './mobile/mobileI18n';
 import {
   isMobilePath,
+  parseRequestedBotIdFromUrl,
   readStoredViewOverride,
   resolveAppMode,
   shouldShowReturnToMobileLink,
@@ -59,7 +60,19 @@ const DesktopApp: React.FC = () => {
     const saved = localStorage.getItem('polyhub-env');
     return saved === 'live' ? 'live' : 'paper';
   });
-  const [route, setRoute] = useState<ActiveRoute>({ view: 'overview' });
+  const [route, setRoute] = useState<ActiveRoute>(() => {
+    if (typeof window !== 'undefined') {
+      const requestedBotId = parseRequestedBotIdFromUrl(
+        window.location.pathname,
+        window.location.search,
+        window.location.hash
+      );
+      if (requestedBotId) {
+        return { view: 'bot', botId: requestedBotId };
+      }
+    }
+    return { view: 'overview' };
+  });
   const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
   const [walletStatus, setWalletStatus] = useState<WalletStatusData | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -199,6 +212,24 @@ const DesktopApp: React.FC = () => {
     if (route.view !== 'bot' || !snapshot) return null;
     return snapshot.bots.find((b) => b.id === route.botId) || null;
   }, [route, snapshot]);
+
+  // Redirect cleanly to Overview when visiting a hidden/removed strategy URL (e.g. /bots/poly_weather)
+  useEffect(() => {
+    if (!snapshot) return;
+    if (route.view === 'bot' && !selectedBot) {
+      setRoute({ view: 'overview' });
+      if (typeof window !== 'undefined' && window.location.pathname !== '/') {
+        window.history.replaceState(null, '', '/');
+      }
+    } else if (
+      route.view === 'overview' &&
+      typeof window !== 'undefined' &&
+      window.location.pathname !== '/' &&
+      !isMobilePath(window.location.pathname)
+    ) {
+      window.history.replaceState(null, '', '/');
+    }
+  }, [route, snapshot, selectedBot]);
 
   const headerTitle = useMemo(() => {
     if (route.view === 'overview') return t.nav.overview;
@@ -383,7 +414,13 @@ const DesktopApp: React.FC = () => {
       <AddBotModal open={addBotOpen} onClose={() => setAddBotOpen(false)} />
 
       {/* Floating Read-Only Vertex AI Assistant Widget (authenticated owner only) */}
-      {user && <AssistantWidget env={activeEnv} />}
+      {user && (
+        <AssistantWidget
+          env={activeEnv}
+          bots={snapshot?.bots || []}
+          initialBalanceUsd={snapshot?.summary?.initial_balance_usd}
+        />
+      )}
     </div>
   );
 };

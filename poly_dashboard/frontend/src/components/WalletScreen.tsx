@@ -90,7 +90,6 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
   const [dailyStop, setDailyStop] = useState<string>('15');
   const [maxUtil, setMaxUtil] = useState<string>('60');
   const [allowedStrats, setAllowedStrats] = useState<string[]>([
-    'poly_weather',
     'poly_copy',
     'poly_crypto',
     'poly_sport',
@@ -430,8 +429,11 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
   const proxyInfo = status?.proxy;
   const liveBots = status?.live_bots;
   const anyMicroLive = Boolean(liveBots?.any_micro_live);
-  const copyLiveMode = liveBots?.bots?.live_poly_copy?.execution_mode || 'LIVE_DRY_RUN';
-  const weatherLiveMode = liveBots?.bots?.live_poly_weather?.execution_mode || 'LIVE_DRY_RUN';
+  const liveBotModeEntries = Object.values(liveBots?.bots || {});
+  const resolveLiveBotLabel = (botId: string): string => {
+    const baseType = botId.startsWith('live_') ? botId.slice(5) : botId;
+    return botName(baseType, botId);
+  };
   const pusdBalance = onchain?.pusd_balance ?? onchain?.usdc_e_balance ?? 0;
   const eoaPusdBalance = onchain?.eoa_pusd_balance ?? 0;
   const usdcEBalance = onchain?.usdc_e_balance ?? 0;
@@ -463,9 +465,9 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
     bots.length > 0
       ? bots.map((b) => ({ id: b.id, label: botName(b.module_type, b.name), color: b.accent_color }))
       : [
-          { id: 'poly_weather', label: botName('poly_weather', 'Погода v2'), color: '#10b981' },
           { id: 'poly_copy', label: botName('poly_copy', 'Копитрейдер'), color: '#3b82f6' },
           { id: 'poly_crypto', label: botName('poly_crypto', 'Крипто-опционы'), color: '#8b5cf6' },
+          { id: 'poly_sport', label: botName('poly_sport', 'Спорт-Value'), color: '#f59e0b' },
         ];
 
   return (
@@ -497,28 +499,24 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
           </div>
         </div>
 
-        {anyMicroLive && (
+        {anyMicroLive && liveBotModeEntries.length > 0 && (
           <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold shrink-0">
-            <span
-              className={`px-2.5 py-1 rounded-full border ${
-                copyLiveMode === 'MICRO_LIVE' || copyLiveMode === 'LIVE'
-                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-400/35'
-                  : 'bg-amber-500/15 text-amber-800 dark:text-amber-200 border-amber-400/35'
-              }`}
-            >
-              {botName('poly_copy', 'Копитрейдер')}:{' '}
-              {copyLiveMode === 'LIVE_DRY_RUN' ? 'DRY-RUN' : copyLiveMode}
-            </span>
-            <span
-              className={`px-2.5 py-1 rounded-full border ${
-                weatherLiveMode === 'MICRO_LIVE' || weatherLiveMode === 'LIVE'
-                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-400/35'
-                  : 'bg-amber-500/15 text-amber-800 dark:text-amber-200 border-amber-400/35'
-              }`}
-            >
-              {botName('poly_weather', 'Погода v2')}:{' '}
-              {weatherLiveMode === 'LIVE_DRY_RUN' ? 'DRY-RUN' : weatherLiveMode}
-            </span>
+            {liveBotModeEntries.map((item) => {
+              const isReal = item.execution_mode === 'MICRO_LIVE' || item.execution_mode === 'LIVE';
+              return (
+                <span
+                  key={`wallet-banner-${item.bot_id}`}
+                  className={`px-2.5 py-1 rounded-full border ${
+                    isReal
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-400/35'
+                      : 'bg-amber-500/15 text-amber-800 dark:text-amber-200 border-amber-400/35'
+                  }`}
+                >
+                  {resolveLiveBotLabel(item.bot_id)}:{' '}
+                  {item.execution_mode === 'LIVE_DRY_RUN' ? 'DRY-RUN' : item.execution_mode}
+                </span>
+              );
+            })}
           </div>
         )}
       </div>
@@ -1248,20 +1246,28 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
               </p>
             </div>
 
-            {anyMicroLive && (
+            {anyMicroLive && liveBotModeEntries.length > 0 && (
               <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-400/30 flex flex-wrap items-center justify-between gap-2 text-[11px]">
                 <span className="font-bold text-emerald-700 dark:text-emerald-300">
                   VPS: LIVE · MICRO-LIVE
                 </span>
                 <div className="flex flex-wrap items-center gap-1.5 font-semibold">
-                  <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-700 dark:text-emerald-200">
-                    {botName('poly_copy', 'Копитрейдер')}:{' '}
-                    {copyLiveMode === 'LIVE_DRY_RUN' ? 'DRY-RUN' : copyLiveMode}
-                  </span>
-                  <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-800 dark:text-amber-200">
-                    {botName('poly_weather', 'Погода v2')}:{' '}
-                    {weatherLiveMode === 'LIVE_DRY_RUN' ? 'DRY-RUN' : weatherLiveMode}
-                  </span>
+                  {liveBotModeEntries.map((item) => {
+                    const isReal = item.execution_mode === 'MICRO_LIVE' || item.execution_mode === 'LIVE';
+                    return (
+                      <span
+                        key={`wallet-mode-${item.bot_id}`}
+                        className={`px-2 py-0.5 rounded-full ${
+                          isReal
+                            ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-200'
+                            : 'bg-amber-500/20 text-amber-800 dark:text-amber-200'
+                        }`}
+                      >
+                        {resolveLiveBotLabel(item.bot_id)}:{' '}
+                        {item.execution_mode === 'LIVE_DRY_RUN' ? 'DRY-RUN' : item.execution_mode}
+                      </span>
+                    );
+                  })}
                 </div>
               </div>
             )}
