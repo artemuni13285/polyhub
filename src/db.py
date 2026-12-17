@@ -1563,13 +1563,21 @@ class SimDatabase:
         position: Position,
         settlement_price: float,
         note: str = "",
+        payout_usd_override: float | None = None,
     ) -> tuple[bool, float, float, float]:
         """Atomically settle an OPEN position on market resolution (0% fee).
+
+        When ``payout_usd_override`` is provided (e.g. exact on-chain ``REDEEM`` USDC payout),
+        it is used directly as ``payout_usd`` so ``cash_usd`` and ``realized_pnl`` match
+        on-chain ``pUSD`` without share-rounding drift.
 
         Returns (committed, payout_usd, pnl_usd, new_cash_usd).
         """
         now = utc_now_iso()
-        payout_usd = position.shares * settlement_price
+        if payout_usd_override is not None:
+            payout_usd = max(0.0, float(payout_usd_override))
+        else:
+            payout_usd = position.shares * settlement_price
         resolve_tx_key = f"resolve:{bot_id}:{position.id}"
         try:
             await self.conn.execute("BEGIN IMMEDIATE;")

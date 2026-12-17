@@ -118,6 +118,141 @@ if hasattr(sys.stdout, "reconfigure"):
 logger = logging.getLogger("poly_copy")
 
 
+def _parse_utc_epoch(raw: Any) -> float | None:
+    """Parse Unix seconds/milliseconds or ISO-8601 UTC timestamp to float epoch seconds."""
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if val <= 0:
+            return None
+        return val / 1000.0 if val > 1e12 else val
+    s = str(raw).strip()
+    if not s:
+        return None
+    try:
+        val = float(s)
+        if val <= 0:
+            return None
+        return val / 1000.0 if val > 1e12 else val
+    except ValueError:
+        pass
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def match_onchain_redeem_for_position(
+    position: Position,
+    redeem_events: list[dict[str, Any]],
+    *,
+    single_open_on_condition: bool = True,
+) -> tuple[bool, float, float, str]:
+    """Match confirmed Data API ``type='REDEEM'`` event(s) against an OPEN DB position.
+
+    Returns ``(matched, payout_usd, settlement_price, note)``.
+
+    Safety guards:
+    - Only accepts ``type == 'REDEEM'`` (never ``TRADE``/``BUY``/``SELL``/``MERGE``).
+    - Matches by ``token_id``/``asset``/``asset_id`` when present (and verifies ``condition_id``
+      if provided); falls back to exact ``condition_id`` (+ outcome if provided) only when
+      the event omits token_id and there is a single open position on that condition.
+    - Rejects historical REDEEMs older than ``position.opened_at - 60s``.
+    - Rejects anomalous payouts exceeding ``position.shares * 1.02 + 0.02``.
+    """
+    pos_cid = (position.condition_id or "").strip().lower()
+    pos_tid = (position.token_id or "").strip()
+    pos_outcome = (position.outcome or "").strip().lower()
+    opened_ts = _parse_utc_epoch(position.opened_at)
+
+    matched_rows: list[tuple[float, str]] = []
+    seen_keys: set[tuple[str, str, str, float | None, float]] = set()
+
+    for ev in redeem_events:
+        if not isinstance(ev, dict):
+            continue
+        if str(ev.get("type") or "").strip().upper() != "REDEEM":
+            continue
+
+        ev_cid = str(ev.get("condition_id") or ev.get("conditionId") or "").strip().lower()
+        ev_tid = str(ev.get("token_id") or ev.get("asset") or ev.get("asset_id") or "").strip()
+        ev_outcome = str(ev.get("outcome") or "").strip().lower()
+
+        if ev_tid:
+            if not pos_tid or ev_tid != pos_tid:
+                continue
+            if ev_cid and pos_cid and ev_cid != pos_cid:
+                continue
+        else:
+            if not ev_cid or not pos_cid or ev_cid != pos_cid:
+                continue
+            if ev_outcome and pos_outcome:
+                if ev_outcome != pos_outcome:
+                    continue
+            elif not single_open_on_condition:
+                continue
+
+        ev_ts = _parse_utc_epoch(ev.get("timestamp"))
+        if opened_ts is not None and ev_ts is not None and ev_ts < opened_ts - 60.0:
+            continue
+
+        raw_usdc = ev.get("usdc_size")
+        if raw_usdc is None:
+            raw_usdc = ev.get("usdcSize")
+        if raw_usdc is None:
+            continue
+        try:
+            usdc_val = float(raw_usdc)
+        except (TypeError, ValueError):
+            continue
+        if usdc_val < 0.0:
+            continue
+
+        tx_hash = str(ev.get("transaction_hash") or ev.get("transactionHash") or "").strip().lower()
+        dedup_key = (tx_hash, ev_tid, ev_cid, ev_ts, round(usdc_val, 6))
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+        matched_rows.append((usdc_val, tx_hash))
+
+    if not matched_rows:
+        return False, 0.0, 0.0, "no_matching_redeem"
+
+    total_payout = round(sum(u for u, _ in matched_rows), 6)
+    max_expected_payout = max(position.shares * 1.02 + 0.02, 0.02)
+    if total_payout > max_expected_payout:
+        return (
+            False,
+            total_payout,
+            0.0,
+            f"redeem_payout_exceeds_shares (payout=${total_payout:.4f} > shares={position.shares:.4f})",
+        )
+
+    if total_payout <= 1e-6:
+        settlement_price = 0.0
+        outcome_tag = "LOSS"
+    else:
+        raw_px = (total_payout / position.shares) if position.shares > 0 else 1.0
+        if abs(raw_px - 1.0) <= 0.02:
+            settlement_price = 1.0
+            outcome_tag = "WIN"
+        elif abs(raw_px - 0.5) <= 0.02:
+            settlement_price = 0.5
+            outcome_tag = "VOID_50_50"
+        else:
+            settlement_price = round(min(max(raw_px, 0.0), 1.0), 6)
+            outcome_tag = "WIN"
+
+    first_tx = next((t for _, t in matched_rows if t), "")
+    tx_part = f"; tx={first_tx[:18]}" if first_tx else ""
+    note = f"resolved_onchain_redeem ({outcome_tag}; source=data_api_redeem; payout=${total_payout:.4f}{tx_part})"
+    return True, total_payout, settlement_price, note
+
+
 @dataclass(frozen=True, slots=True)
 class SellPlan:
     action: str  # "SELL" | "SKIP_SELL_DUST"
@@ -3382,14 +3517,129 @@ class PolyCopyBot:
         await self._sleep_cancelable(15.0)
         while not self.stop_event.is_set():
             try:
-                await self.check_resolutions_once()
+                await self.check_resolutions_once(check_onchain_redeems=True)
             except asyncio.CancelledError:
                 break
             except Exception as exc:
                 await self._record_api_error("resolution_loop", exc)
             await self._sleep_cancelable(self.cfg.resolution_check_interval_sec)
 
-    async def check_resolutions_once(self) -> int:
+    async def _resolve_from_onchain_redeems(
+        self,
+        candidate_positions: list[Position],
+        *,
+        funder: str | None = None,
+    ) -> int:
+        """Close DB OPEN positions that already have a confirmed on-chain ``REDEEM`` in Data API.
+
+        Polymarket's ``AutoRedeemOperator`` can redeem a winning position on-chain (crediting
+        ``pUSD`` immediately and removing it from ``/v2/positions``) 1-4 minutes BEFORE CLOB
+        ``/markets/{cid}`` or Gamma API flip ``closed=true`` / ``winner=true``. Checking Data
+        API ``/v2/activity?type=REDEEM`` closes those positions accurately using the actual
+        on-chain USDC payout and prevents false ``kill_switch: reconcile_drift`` triggers.
+        """
+        if not candidate_positions or not self._is_micro_live or self.executor is None:
+            return 0
+        get_activity = getattr(self.api, "get_user_activity", None)
+        if not callable(get_activity):
+            return 0
+
+        addr = (
+            funder
+            or self.executor.credentials.funder_address
+            or self.executor.credentials.wallet_address
+            or ""
+        ).strip().lower()
+        if not addr:
+            return 0
+
+        try:
+            redeem_events, _ = await get_activity(
+                user=addr,
+                activity_type="REDEEM",
+                limit=100,
+            )
+        except Exception as exc:
+            logger.warning("Не удалось получить /v2/activity?type=REDEEM для %s: %s", addr[:12], exc)
+            return 0
+
+        if not isinstance(redeem_events, list) or not redeem_events:
+            return 0
+
+        # Count open positions per condition_id so condition-only fallback is unambiguous
+        all_open = await self.db.get_open_positions(self.cfg.bot_id)
+        cond_counts: dict[str, int] = {}
+        for p in all_open:
+            cid_low = (p.condition_id or "").strip().lower()
+            cond_counts[cid_low] = cond_counts.get(cid_low, 0) + 1
+
+        resolved_count = 0
+        for pos in candidate_positions:
+            cid_low = (pos.condition_id or "").strip().lower()
+            matched, payout_usd, settle_price, note = match_onchain_redeem_for_position(
+                pos,
+                redeem_events,
+                single_open_on_condition=(cond_counts.get(cid_low, 1) <= 1),
+            )
+            if not matched:
+                if note.startswith("redeem_payout_exceeds_shares"):
+                    logger.warning(
+                        "Аномальная выплата REDEEM для %s [%s]: %s — авто-закрытие пропущено",
+                        pos.market_question[:50],
+                        pos.outcome,
+                        note,
+                    )
+                continue
+
+            try:
+                async with self._trade_lock:
+                    committed, payout, pnl_usd, new_cash = await self.db.commit_resolve(
+                        bot_id=self.cfg.bot_id,
+                        position=pos,
+                        settlement_price=settle_price,
+                        note=note,
+                        payout_usd_override=payout_usd,
+                    )
+            except Exception as exc:
+                logger.exception(
+                    "Ошибка DB commit_resolve по on-chain REDEEM для pos_id=%s (%s [%s]): %s",
+                    pos.id,
+                    pos.market_question[:50],
+                    pos.outcome,
+                    exc,
+                )
+                continue
+
+            if committed:
+                resolved_count += 1
+                pnl_pct = (pnl_usd / pos.cost_usd * 100.0) if pos.cost_usd > 0 else 0.0
+                logger.info(
+                    "RESOLVED %s [%s] @ $%.2f: payout=$%.2f pnl=%+.2f$ cash=$%.2f (%s)",
+                    pos.market_question[:50],
+                    pos.outcome,
+                    settle_price,
+                    payout,
+                    pnl_usd,
+                    new_cash,
+                    note,
+                )
+                try:
+                    await self.tg.notify_resolve(
+                        market_question=pos.market_question,
+                        outcome=pos.outcome,
+                        settlement_price=settle_price,
+                        shares=pos.shares,
+                        payout_usd=payout,
+                        pnl_usd=pnl_usd,
+                        pnl_pct=pnl_pct,
+                        cash_after=new_cash,
+                    )
+                except Exception as tg_exc:
+                    logger.warning("Ошибка отправки Telegram notify_resolve (REDEEM): %s", tg_exc)
+
+        return resolved_count
+
+    async def check_resolutions_once(self, *, check_onchain_redeems: bool = True) -> int:
         open_positions = await self.db.get_open_positions(self.cfg.bot_id)
         if not open_positions:
             return 0
@@ -3399,6 +3649,7 @@ class PolyCopyBot:
             by_cond.setdefault(pos.condition_id, []).append(pos)
 
         resolved_count = 0
+        unresolved_positions: list[Position] = []
         for condition_id, positions in by_cond.items():
             if self.stop_event.is_set():
                 break
@@ -3440,6 +3691,7 @@ class PolyCopyBot:
                 await self._record_api_success()
             elif last_err is not None:
                 await self._record_api_error(f"resolve:{condition_id[:14]}", last_err)
+                unresolved_positions.extend(positions)
                 continue
 
             if clob_market is None and gamma_market is None:
@@ -3448,6 +3700,7 @@ class PolyCopyBot:
                     condition_id[:18],
                     positions[0].market_question[:50],
                 )
+                unresolved_positions.extend(positions)
                 continue
 
             for pos in positions:
@@ -3456,6 +3709,7 @@ class PolyCopyBot:
                         clob_market, gamma_market, pos.token_id, pos.outcome
                     )
                     if not is_resolved or settle_price is None:
+                        unresolved_positions.append(pos)
                         if note.startswith("closed_pending") or "not_found" in note:
                             logger.info(
                                 "Резолвер: ждём официальный расчёт %s [%s] — %s",
@@ -3507,6 +3761,7 @@ class PolyCopyBot:
                         except Exception as tg_exc:
                             logger.warning("Ошибка отправки Telegram notify_resolve: %s", tg_exc)
                 except Exception as pos_exc:
+                    unresolved_positions.append(pos)
                     logger.exception(
                         "Ошибка обработки расчёта позиции id=%s (%s [%s]): %s",
                         pos.id,
@@ -3514,6 +3769,46 @@ class PolyCopyBot:
                         pos.outcome,
                         pos_exc,
                     )
+
+        # 3) MICRO_LIVE fallback: if AutoRedeem already settled a position on-chain before
+        # CLOB/Gamma flipped closed=true, check /v2/positions + /v2/activity?type=REDEEM.
+        if (
+            check_onchain_redeems
+            and unresolved_positions
+            and self._is_micro_live
+            and self.executor is not None
+            and not self.stop_event.is_set()
+        ):
+            get_positions = getattr(self.api, "get_user_positions", None)
+            funder = (
+                self.executor.credentials.funder_address or self.executor.credentials.wallet_address or ""
+            ).strip().lower()
+            if callable(get_positions) and funder:
+                try:
+                    onchain_rows, _ = await get_positions(user=funder, status="OPEN", limit=100)
+                    dust_floor = max(float(getattr(self.cfg, "reconcile_dust_shares", 0.01) or 0.01), 0.01)
+                    active_toks = {
+                        str(p.get("token_id") or "").strip()
+                        for p in (onchain_rows or [])
+                        if isinstance(p, dict)
+                        and not (
+                            bool(p.get("redeemable", False))
+                            or str(p.get("status") or "").upper() == "REDEEMABLE"
+                        )
+                        and float(p.get("current_size") or 0.0) >= dust_floor
+                        and str(p.get("token_id") or "").strip()
+                    }
+                    absent_positions = [
+                        p for p in unresolved_positions if p.token_id not in active_toks and p.shares >= dust_floor
+                    ]
+                    if absent_positions:
+                        resolved_count += await self._resolve_from_onchain_redeems(
+                            absent_positions,
+                            funder=funder,
+                        )
+                except Exception as exc:
+                    logger.warning("Ошибка on-chain REDEEM проверки в check_resolutions_once: %s", exc)
+
         return resolved_count
 
     # ------------------------------------------------------------------
@@ -3716,8 +4011,12 @@ class PolyCopyBot:
         if self._in_flight_txs or self._critical_order_tasks:
             return {"ok": True, "skipped": True, "reason": "in_flight_orders_during_fetch"}
 
-        def _partition_onchain(rows: list[dict[str, Any]]) -> tuple[dict[str, dict[str, Any]], float]:
+        def _partition_onchain(
+            rows: list[dict[str, Any]],
+            db_open_tokens: set[str],
+        ) -> tuple[dict[str, dict[str, Any]], set[str], float]:
             active: dict[str, dict[str, Any]] = {}
+            redeemable_toks: set[str] = set()
             redeem_val = 0.0
             for p in rows:
                 if not isinstance(p, dict):
@@ -3726,42 +4025,108 @@ class PolyCopyBot:
                 sz = float(p.get("current_size") or 0.0)
                 is_red = bool(p.get("redeemable", False)) or str(p.get("status") or "").upper() == "REDEEMABLE"
                 if is_red:
-                    val = float(p.get("current_value") or 0.0)
-                    if val > 0.0:
-                        redeem_val += val
+                    if tok:
+                        redeemable_toks.add(tok)
+                    # Only count unredeemed winning value as cash-equivalent if DB already closed & credited it.
+                    # If the position is still OPEN in DB, neither pUSD nor DB_cash includes its payout yet.
+                    if tok not in db_open_tokens:
+                        val = float(p.get("current_value") or 0.0)
+                        if val > 0.0:
+                            redeem_val += val
                     continue
                 if tok and sz >= dust_floor:
                     active[tok] = p
-            return active, round(redeem_val, 6)
+            return active, redeemable_toks, round(redeem_val, 6)
 
-        onchain_active, redeemable_usd = _partition_onchain(onchain_rows)
+        def _recompute_metrics(
+            pusd_val: float,
+            rows: list[dict[str, Any]],
+            st: BotState,
+            open_rows: list[Position],
+        ) -> tuple[
+            dict[str, Position],
+            dict[str, dict[str, Any]],
+            set[str],
+            float,
+            list[Position],
+            list[Position],
+            float,
+            float,
+        ]:
+            by_tok = {p.token_id: p for p in open_rows}
+            active_map, red_toks, red_usd = _partition_onchain(rows, set(by_tok.keys()))
+            missing = [p for p in open_rows if p.token_id not in active_map and p.shares >= dust_floor]
+            vanished = [p for p in missing if p.token_id not in red_toks]
+            open_cost = sum(p.cost_usd for p in open_rows)
+            eq_est = max(st.cash_usd + open_cost, pusd_val)
+            d_limit = max(
+                float(self.cfg.reconcile_cash_drift_min_usd),
+                eq_est * float(self.cfg.reconcile_cash_drift_pct),
+            )
+            r_drift = (pusd_val + red_usd) - st.cash_usd
+            return by_tok, active_map, red_toks, red_usd, missing, vanished, d_limit, r_drift
 
-        # If a market just resolved & auto-redeemed before resolution_loop caught it, run one catch-up pass!
-        db_by_tok = {p.token_id: p for p in db_open}
-        missing_onchain = [p for p in db_open if p.token_id not in onchain_active and p.shares >= dust_floor]
-        open_cost_usd = sum(p.cost_usd for p in db_open)
-        equity_est = max(state.cash_usd + open_cost_usd, clob_pusd)
-        drift_limit = max(
-            float(self.cfg.reconcile_cash_drift_min_usd),
-            equity_est * float(self.cfg.reconcile_cash_drift_pct),
-        )
-        raw_drift = (clob_pusd + redeemable_usd) - state.cash_usd
+        (
+            db_by_tok,
+            onchain_active,
+            _redeemable_toks,
+            redeemable_usd,
+            missing_onchain,
+            vanished_onchain,
+            drift_limit,
+            raw_drift,
+        ) = _recompute_metrics(clob_pusd, onchain_rows, state, db_open)
 
+        redeem_resolved_count = 0
+
+        # If a market just resolved & auto-redeemed before resolution_loop caught it, run catch-up!
         if allow_resolve_catchup and (missing_onchain or abs(raw_drift) > drift_limit):
-            resolved_now = await self.check_resolutions_once()
+            resolved_now = await self.check_resolutions_once(check_onchain_redeems=False)
             if resolved_now > 0:
                 clob_pusd, onchain_rows, state, db_open = await _fetch_snapshot()
                 if state is None or clob_pusd is None:
                     return {"ok": False, "skipped": True, "reason": "post_resolve_fetch_failed"}
-                onchain_active, redeemable_usd = _partition_onchain(onchain_rows)
-                db_by_tok = {p.token_id: p for p in db_open}
-                open_cost_usd = sum(p.cost_usd for p in db_open)
-                equity_est = max(state.cash_usd + open_cost_usd, clob_pusd)
-                drift_limit = max(
-                    float(self.cfg.reconcile_cash_drift_min_usd),
-                    equity_est * float(self.cfg.reconcile_cash_drift_pct),
+                if self._in_flight_txs or self._critical_order_tasks:
+                    return {"ok": True, "skipped": True, "reason": "in_flight_orders_during_resolve_fetch"}
+                (
+                    db_by_tok,
+                    onchain_active,
+                    _redeemable_toks,
+                    redeemable_usd,
+                    missing_onchain,
+                    vanished_onchain,
+                    drift_limit,
+                    raw_drift,
+                ) = _recompute_metrics(clob_pusd, onchain_rows, state, db_open)
+
+            # AutoRedeem race guard: CLOB/Gamma can lag on-chain AutoRedeem by 1-4 min.
+            # Before declaring reconcile_drift, if pUSD > DB cash (or DB OPEN positions vanished
+            # completely from /v2/positions), verify confirmed on-chain type='REDEEM' events in
+            # Data API /v2/activity, close matching positions as RESOLVE, and recompute drift.
+            if missing_onchain and (
+                clob_pusd > state.cash_usd + 1e-4 or raw_drift > drift_limit or vanished_onchain
+            ):
+                redeemed_now = await self._resolve_from_onchain_redeems(
+                    missing_onchain,
+                    funder=funder,
                 )
-                raw_drift = (clob_pusd + redeemable_usd) - state.cash_usd
+                if redeemed_now > 0:
+                    redeem_resolved_count = redeemed_now
+                    clob_pusd, onchain_rows, state, db_open = await _fetch_snapshot()
+                    if state is None or clob_pusd is None:
+                        return {"ok": False, "skipped": True, "reason": "post_redeem_fetch_failed"}
+                    if self._in_flight_txs or self._critical_order_tasks:
+                        return {"ok": True, "skipped": True, "reason": "in_flight_orders_during_redeem_fetch"}
+                    (
+                        db_by_tok,
+                        onchain_active,
+                        _redeemable_toks,
+                        redeemable_usd,
+                        missing_onchain,
+                        vanished_onchain,
+                        drift_limit,
+                        raw_drift,
+                    ) = _recompute_metrics(clob_pusd, onchain_rows, state, db_open)
 
         # Reconcile pending_orders journal
         unresolved_pending = await self._reconcile_pending_orders(onchain_active)
@@ -3823,6 +4188,7 @@ class PolyCopyBot:
             "db_open_count": len(db_open),
             "ghost_positions": ghost_positions,
             "unresolved_pending": len(unresolved_pending),
+            "redeem_resolved_count": redeem_resolved_count,
             "accounting": acct,
             "problems": problems,
         }

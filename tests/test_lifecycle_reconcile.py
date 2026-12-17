@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from bot_poly_copy import PolyCopyBot
+from bot_poly_copy import PolyCopyBot, match_onchain_redeem_for_position
 from shared.clob_executor import (
     ClobExecutor,
     ClobExecutorConfig,
@@ -688,6 +688,422 @@ class TestEndToEndLifecycleAccountingSellAndReconcile(unittest.IsolatedAsyncioTe
                 self.assertEqual(r_catchup["db_open_count"], 0)
                 self.assertAlmostEqual(r_catchup["cash_drift_usd"], 0.0, places=4)
                 self.assertTrue((await bot.db.get_bot_state(cfg.bot_id)).is_active)  # type: ignore[union-attr]
+            finally:
+                await bot.db.close()
+
+    async def test_autoredeem_before_clob_gamma_closed_resolves_via_data_api_redeem_no_kill_switch(self) -> None:
+        """Exact Osasuna (+$13.00) & Suns (+$22.693878) race: on-chain REDEEM precedes CLOB/Gamma closed=true."""
+        with tempfile.TemporaryDirectory() as td:
+            cfg = BotConfig(
+                bot_id="live_poly_copy",
+                db_path=str(Path(td) / "redeem_race.db"),
+                execution_mode="MICRO_LIVE",
+                sizing_mode="percent",
+                initial_balance_usd=332.789245,
+                reconcile_cash_drift_min_usd=1.0,
+                reconcile_cash_drift_pct=0.01,
+                reconcile_dust_shares=0.01,
+            )
+            ex = _make_live_executor(MagicMock())
+            ex.get_open_orders = lambda *_a, **_kw: asyncio.sleep(0, result=[])  # type: ignore[method-assign]
+            bot = PolyCopyBot(cfg, executor=ex)
+            await bot.db.connect()
+            try:
+                await bot.db.ensure_bot_state(cfg.bot_id, 332.789245, "2026-12-16")
+                # Buy 1: Osasuna (13.0 shares @ 0.44 = $5.72 + $0.16016 fee)
+                await bot.db.commit_buy(
+                    bot_id=cfg.bot_id,
+                    source_wallet="0x32bb3f0f842da76d3c3bba7d6d76376334733c1a",
+                    tx_hash="0xbuy_osasuna",
+                    condition_id="0x02f7f6eeeb84a51ac8de9c6645fc75343a000300000000000000000000000200",
+                    market_question="Will CA Osasuna win on 2026-12-16?",
+                    token_id="tok_osasuna_no",
+                    outcome="No",
+                    wallet_price=0.43,
+                    sim_price=0.44,
+                    slippage_pct=0.0,
+                    gross_usd=5.72,
+                    shares=13.0,
+                    fee_usd=0.16016,
+                    execution_status="live",
+                    deduct_fee_from_cash=True,
+                )
+                # Buy 2: Suns vs. Pistons (22.6939 shares @ 0.49 = $11.12 + $0.28356 fee)
+                await bot.db.commit_buy(
+                    bot_id=cfg.bot_id,
+                    source_wallet="0x32bb3f0f842da76d3c3bba7d6d76376334733c1a",
+                    tx_hash="0xbuy_suns",
+                    condition_id="0x83ae496d380a4c95f0aad515e3a5090b32a462e726c251fa62ada48bd3c18152",
+                    market_question="Suns vs. Pistons: O/U 215.5",
+                    token_id="tok_suns_over",
+                    outcome="Over",
+                    wallet_price=0.49,
+                    sim_price=0.49,
+                    slippage_pct=0.0,
+                    gross_usd=11.12,
+                    shares=22.6939,
+                    fee_usd=0.28356,
+                    execution_status="live",
+                    deduct_fee_from_cash=True,
+                )
+                # Buy 3: Heat vs. Grizzlies (remains OPEN on-chain)
+                await bot.db.commit_buy(
+                    bot_id=cfg.bot_id,
+                    source_wallet="0x934a375567da25fb5b8989b870d62087fd4ca684",
+                    tx_hash="0xbuy_heat",
+                    condition_id="0xa8da8addd1d2564e9922daeeef0da78a354cecc7cd03822fedf2679fe12b58cc",
+                    market_question="Heat vs. Grizzlies",
+                    token_id="tok_heat",
+                    outcome="Heat",
+                    wallet_price=0.55,
+                    sim_price=0.55,
+                    slippage_pct=0.0,
+                    gross_usd=8.69,
+                    shares=15.8,
+                    fee_usd=0.195525,
+                    execution_status="live",
+                    deduct_fee_from_cash=True,
+                )
+                st_before = await bot.db.get_bot_state(cfg.bot_id)
+                assert st_before is not None
+                # DB cash = 332.789245 - (5.72+0.16016) - (11.12+0.28356) - (8.69+0.195525) = 306.62
+                self.assertAlmostEqual(st_before.cash_usd, 306.62, places=6)
+
+                # On-chain AutoRedeem already paid +$13.00 (Osasuna) and +$22.693878 (Suns) into pUSD!
+                redeem_ts = int(datetime.now(timezone.utc).timestamp()) + 10
+                state_bal = {"pusd": round(st_before.cash_usd + 13.0 + 22.693878, 6)}
+
+                async def _get_bal(**_kwargs):
+                    return state_bal["pusd"]
+
+                ex.get_usdc_balance = _get_bal  # type: ignore[method-assign]
+
+                class _LaggingClobGammaAPI:
+                    async def get_user_positions(self, **_kwargs):
+                        # Only Heat remains active; Osasuna & Suns already vanished post-AutoRedeem
+                        return (
+                            [
+                                {
+                                    "token_id": "tok_heat",
+                                    "condition_id": "0xa8da8addd1d2564e9922daeeef0da78a354cecc7cd03822fedf2679fe12b58cc",
+                                    "title": "Heat vs. Grizzlies",
+                                    "outcome": "Heat",
+                                    "current_size": 15.8,
+                                    "current_value": 7.82,
+                                    "status": "OPEN",
+                                    "redeemable": False,
+                                }
+                            ],
+                            None,
+                        )
+
+                    async def get_clob_market(self, _cid: str):
+                        # CLOB still lagging: closed=False!
+                        return {"closed": False, "tokens": []}
+
+                    async def get_market_by_condition(self, _cid: str, include_closed: bool = True):
+                        # Gamma also lagging: returns None / not closed yet!
+                        return None
+
+                    async def get_user_activity(self, **_kwargs):
+                        return (
+                            [
+                                {
+                                    "type": "REDEEM",
+                                    "condition_id": "0x02f7f6eeeb84a51ac8de9c6645fc75343a000300000000000000000000000200",
+                                    "token_id": "tok_osasuna_no",
+                                    "outcome": "No",
+                                    "size": 13.0,
+                                    "usdc_size": 13.0,
+                                    "timestamp": redeem_ts,
+                                    "transaction_hash": "0x0c4ba2c83d51ff1a88b6e7029c9c590929c6e4d68c2df0b768fad447ca705e41",
+                                },
+                                {
+                                    "type": "REDEEM",
+                                    "condition_id": "0x83ae496d380a4c95f0aad515e3a5090b32a462e726c251fa62ada48bd3c18152",
+                                    "token_id": "tok_suns_over",
+                                    "outcome": "Over",
+                                    "size": 22.693878,
+                                    "usdc_size": 22.693878,
+                                    "timestamp": redeem_ts + 5,
+                                    "transaction_hash": "0x106ca7491debe3ffa575e37a466e9f64cbf5cbc02af71d556235cfeeef625039",
+                                },
+                                # Stale historical REDEEM on Heat (before opened_at) must be ignored!
+                                {
+                                    "type": "REDEEM",
+                                    "condition_id": "0xa8da8addd1d2564e9922daeeef0da78a354cecc7cd03822fedf2679fe12b58cc",
+                                    "token_id": "tok_heat",
+                                    "size": 15.8,
+                                    "usdc_size": 15.8,
+                                    "timestamp": redeem_ts - 86400,
+                                    "transaction_hash": "0xold_redeem",
+                                },
+                            ],
+                            None,
+                        )
+
+                bot.api = _LaggingClobGammaAPI()  # type: ignore[assignment]
+
+                res = await bot.reconcile_onchain_state()
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(res["redeem_resolved_count"], 2)
+                self.assertAlmostEqual(res["cash_drift_usd"], 0.0, places=5)
+                self.assertEqual(res["db_open_count"], 1)
+                self.assertEqual(res["onchain_open_count"], 1)
+                self.assertTrue(res["accounting"]["accounting_ok"], res["accounting"])
+                self.assertAlmostEqual(res["accounting"]["diff_usd"], 0.0, places=5)
+
+                st_after = await bot.db.get_bot_state(cfg.bot_id)
+                assert st_after is not None
+                self.assertTrue(st_after.is_active)
+                self.assertIsNone(st_after.pause_reason)
+                self.assertAlmostEqual(st_after.cash_usd, state_bal["pusd"], places=6)
+
+                cur = await bot.db.conn.execute(
+                    "SELECT token_id, size_usd, pnl_usd, note FROM trades_log WHERE action='RESOLVE' ORDER BY id"
+                )
+                rows = [dict(r) for r in await cur.fetchall()]
+                self.assertEqual(len(rows), 2)
+                by_tok = {r["token_id"]: r for r in rows}
+                self.assertAlmostEqual(by_tok["tok_osasuna_no"]["size_usd"], 13.0, places=6)
+                self.assertAlmostEqual(by_tok["tok_osasuna_no"]["pnl_usd"], 13.0 - 5.72 - 0.16016, places=6)
+                self.assertIn("source=data_api_redeem", by_tok["tok_osasuna_no"]["note"])
+                self.assertAlmostEqual(by_tok["tok_suns_over"]["size_usd"], 22.693878, places=6)
+                self.assertAlmostEqual(
+                    by_tok["tok_suns_over"]["pnl_usd"], 22.693878 - 11.12 - 0.28356, places=6
+                )
+            finally:
+                await bot.db.close()
+
+    async def test_onchain_redeem_loss_void_and_resolution_loop_fallback(self) -> None:
+        """LOSS REDEEM (usdc_size=0 via asset field) & condition-only 50/50 VOID close cleanly via check_resolutions_once."""
+        with tempfile.TemporaryDirectory() as td:
+            cfg = BotConfig(
+                bot_id="live_poly_copy",
+                db_path=str(Path(td) / "redeem_loss_void.db"),
+                execution_mode="MICRO_LIVE",
+                sizing_mode="percent",
+                initial_balance_usd=400.0,
+            )
+            ex = _make_live_executor(MagicMock())
+            bot = PolyCopyBot(cfg, executor=ex)
+            await bot.db.connect()
+            try:
+                await bot.db.ensure_bot_state(cfg.bot_id, 400.0, "2026-12-16")
+                await bot.db.commit_buy(
+                    bot_id=cfg.bot_id,
+                    source_wallet="0xwhale1",
+                    tx_hash="0xbuy_loss_red",
+                    condition_id="0xcond_loss_red",
+                    market_question="Losing Redeemed Market",
+                    token_id="tok_loss_red",
+                    outcome="Yes",
+                    wallet_price=0.50,
+                    sim_price=0.50,
+                    slippage_pct=0.0,
+                    gross_usd=10.0,
+                    shares=20.0,
+                    fee_usd=0.25,
+                    execution_status="live",
+                    deduct_fee_from_cash=True,
+                )
+                await bot.db.commit_buy(
+                    bot_id=cfg.bot_id,
+                    source_wallet="0xwhale1",
+                    tx_hash="0xbuy_void_red",
+                    condition_id="0xcond_void_red",
+                    market_question="Void 50/50 Market",
+                    token_id="tok_void_red",
+                    outcome="No",
+                    wallet_price=0.40,
+                    sim_price=0.40,
+                    slippage_pct=0.0,
+                    gross_usd=8.0,
+                    shares=20.0,
+                    fee_usd=0.20,
+                    execution_status="live",
+                    deduct_fee_from_cash=True,
+                )
+                redeem_ts = int(datetime.now(timezone.utc).timestamp()) + 10
+
+                class _RedeemFallbackAPI:
+                    async def get_clob_market(self, _cid: str):
+                        return {"closed": False, "tokens": []}
+
+                    async def get_market_by_condition(self, _cid: str, include_closed: bool = True):
+                        return None
+
+                    async def get_user_positions(self, **_kwargs):
+                        return ([], None)
+
+                    async def get_user_activity(self, **_kwargs):
+                        return (
+                            [
+                                {
+                                    "type": "REDEEM",
+                                    "conditionId": "0xcond_loss_red",
+                                    "asset": "tok_loss_red",
+                                    "size": 20.0,
+                                    "usdcSize": 0.0,
+                                    "timestamp": redeem_ts,
+                                    "transactionHash": "0xtx_loss_0",
+                                },
+                                {
+                                    "type": "REDEEM",
+                                    "condition_id": "0xcond_void_red",
+                                    "token_id": "",
+                                    "size": 20.0,
+                                    "usdc_size": 10.0,
+                                    "timestamp": redeem_ts + 2,
+                                    "transaction_hash": "0xtx_void_50",
+                                },
+                            ],
+                            None,
+                        )
+
+                bot.api = _RedeemFallbackAPI()  # type: ignore[assignment]
+                resolved_n = await bot.check_resolutions_once(check_onchain_redeems=True)
+                self.assertEqual(resolved_n, 2)
+                self.assertEqual(len(await bot.db.get_open_positions(cfg.bot_id)), 0)
+
+                inv = await bot.db.check_accounting_invariant(cfg.bot_id, tolerance=1e-5)
+                self.assertTrue(inv["accounting_ok"], inv)
+                # Cash: 400 - 10.25 - 8.20 + 0.0 (loss) + 10.0 (void) = 391.55
+                self.assertAlmostEqual(inv["cash_usd"], 391.55, places=6)
+                self.assertAlmostEqual(inv["realized_net_usd"], -10.25 + (10.0 - 8.20), places=6)
+            finally:
+                await bot.db.close()
+
+    async def test_positive_drift_without_redeem_still_triggers_kill_switch_and_unredeemed_open_safe(self) -> None:
+        """Manual SELL / anomalous payout STILL trips kill-switch; unredeemed REDEEMABLE still OPEN in DB is safe."""
+        with tempfile.TemporaryDirectory() as td:
+            cfg = BotConfig(
+                bot_id="live_poly_copy",
+                db_path=str(Path(td) / "redeem_guards.db"),
+                execution_mode="MICRO_LIVE",
+                sizing_mode="percent",
+                initial_balance_usd=400.0,
+                reconcile_cash_drift_min_usd=1.0,
+                reconcile_cash_drift_pct=0.01,
+            )
+            ex = _make_live_executor(MagicMock())
+            ex.get_open_orders = lambda *_a, **_kw: asyncio.sleep(0, result=[])  # type: ignore[method-assign]
+            bot = PolyCopyBot(cfg, executor=ex)
+            await bot.db.connect()
+            try:
+                await bot.db.ensure_bot_state(cfg.bot_id, 400.0, "2026-12-16")
+                await bot.db.commit_buy(
+                    bot_id=cfg.bot_id,
+                    source_wallet="0xwhale1",
+                    tx_hash="0xbuy_guard1",
+                    condition_id="0xcond_guard1",
+                    market_question="Guard Test Market",
+                    token_id="tok_guard1",
+                    outcome="Yes",
+                    wallet_price=0.50,
+                    sim_price=0.50,
+                    slippage_pct=0.0,
+                    gross_usd=10.0,
+                    shares=20.0,
+                    fee_usd=0.20,
+                    execution_status="live",
+                    deduct_fee_from_cash=True,
+                )
+                # DB cash = 389.80
+                redeem_ts = int(datetime.now(timezone.utc).timestamp()) + 10
+                state_bal = {"pusd": 389.80}
+                state_pos: dict[str, list] = {
+                    "rows": [
+                        # Case 1: Market flipped REDEEMABLE ($20 value) before AutoRedeem & before CLOB closed=True
+                        {
+                            "token_id": "tok_guard1",
+                            "condition_id": "0xcond_guard1",
+                            "title": "Guard Test Market",
+                            "outcome": "Yes",
+                            "current_size": 20.0,
+                            "current_value": 20.0,
+                            "status": "REDEEMABLE",
+                            "redeemable": True,
+                        }
+                    ]
+                }
+                state_act: dict[str, list] = {"rows": []}
+
+                async def _get_bal(**_kwargs):
+                    return state_bal["pusd"]
+
+                ex.get_usdc_balance = _get_bal  # type: ignore[method-assign]
+
+                class _GuardAPI:
+                    async def get_user_positions(self, **_kwargs):
+                        return (list(state_pos["rows"]), None)
+
+                    async def get_clob_market(self, _cid: str):
+                        return {"closed": False, "tokens": []}
+
+                    async def get_market_by_condition(self, _cid: str, include_closed: bool = True):
+                        return None
+
+                    async def get_user_activity(self, **_kwargs):
+                        return (list(state_act["rows"]), None)
+
+                bot.api = _GuardAPI()  # type: ignore[assignment]
+
+                # 1) Unredeemed REDEEMABLE still OPEN in DB -> neither pUSD nor DB_cash credited yet -> drift=$0, OK!
+                r_unred = await bot.reconcile_onchain_state()
+                self.assertTrue(r_unred["ok"], r_unred)
+                self.assertAlmostEqual(r_unred["cash_drift_usd"], 0.0, places=5)
+                self.assertEqual(r_unred["redeemable_usd"], 0.0)
+                self.assertTrue((await bot.db.get_bot_state(cfg.bot_id)).is_active)  # type: ignore[union-attr]
+
+                # 2) Positive cash drift from manual SELL (type=TRADE, NOT REDEEM) -> MUST still trigger kill-switch!
+                state_pos["rows"] = []
+                state_bal["pusd"] = 389.80 + 15.0
+                state_act["rows"] = [
+                    {
+                        "type": "TRADE",
+                        "side": "SELL",
+                        "condition_id": "0xcond_guard1",
+                        "token_id": "tok_guard1",
+                        "size": 20.0,
+                        "usdc_size": 15.0,
+                        "timestamp": redeem_ts,
+                    }
+                ]
+                with self.assertLogs("poly_copy", level="CRITICAL"):
+                    r_sell_drift = await bot.reconcile_onchain_state()
+                self.assertFalse(r_sell_drift["ok"])
+                self.assertEqual(r_sell_drift["redeem_resolved_count"], 0)
+                st_sell = await bot.db.get_bot_state(cfg.bot_id)
+                assert st_sell is not None
+                self.assertFalse(st_sell.is_active)
+                self.assertIn("reconcile_drift", st_sell.pause_reason or "")
+
+                # 3) Anomalous REDEEM payout way above DB shares (e.g. $50 for 20 shares) -> rejected, trips kill-switch!
+                await bot.db.set_bot_active(cfg.bot_id, True, None)
+                state_bal["pusd"] = 389.80 + 50.0
+                state_act["rows"] = [
+                    {
+                        "type": "REDEEM",
+                        "condition_id": "0xcond_guard1",
+                        "token_id": "tok_guard1",
+                        "size": 50.0,
+                        "usdc_size": 50.0,
+                        "timestamp": redeem_ts,
+                        "transaction_hash": "0xanomalous_redeem",
+                    }
+                ]
+                with self.assertLogs("poly_copy", level="WARNING"):
+                    r_anom = await bot.reconcile_onchain_state()
+                self.assertFalse(r_anom["ok"])
+                self.assertEqual(r_anom["redeem_resolved_count"], 0)
+                self.assertFalse((await bot.db.get_bot_state(cfg.bot_id)).is_active)  # type: ignore[union-attr]
+
+                # Direct sanity check on helper
+                pos_open = (await bot.db.get_open_positions(cfg.bot_id))[0]
+                ok_m, _, _, reason_m = match_onchain_redeem_for_position(pos_open, state_act["rows"])
+                self.assertFalse(ok_m)
+                self.assertIn("redeem_payout_exceeds_shares", reason_m)
             finally:
                 await bot.db.close()
 
