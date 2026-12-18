@@ -475,6 +475,9 @@ def load_live_credentials(
     return creds
 
 
+HARD_MAX_ORDER_PCT: float = 10.0  # Absolute safety ceiling (% of equity per single live order)
+
+
 @dataclass(slots=True)
 class WalletSafetyGuardrails:
     """Percentage-based Wallet Safety Guardrails loaded from PolyHub wallet_configs."""
@@ -483,6 +486,34 @@ class WalletSafetyGuardrails:
     daily_stop_loss_pct: float = 15.0  # % daily stop-loss
     max_utilization_pct: float = 60.0  # % max capital utilization
     source: str = "default"
+
+
+def resolve_effective_max_order_pct(
+    guardrail_pct: float | None,
+    configured_trade_pct: float | None = None,
+    *,
+    hard_ceiling_pct: float = HARD_MAX_ORDER_PCT,
+) -> tuple[float | None, bool]:
+    """Reconcile wallet_configs.max_trade_pct with bot config trade_size_pct*100.
+
+    Returns ``(effective_max_order_pct, conflict)``:
+    - When ``guardrail_pct >= configured_trade_pct`` (healthy, e.g. 4.0% >= 3.5%),
+      returns ``(min(guardrail_pct, hard_ceiling_pct), False)``.
+    - When ``guardrail_pct < configured_trade_pct`` (stale users.db guardrail, e.g. 3.0% < 3.5%),
+      returns ``(min(configured_trade_pct, hard_ceiling_pct), True)`` so the caller logs an
+      explicit WARNING instead of silently rejecting every conv=1.0x signal, while still
+      enforcing ``hard_ceiling_pct`` as an absolute upper safety fuse.
+    """
+    ceiling = max(0.1, float(hard_ceiling_pct))
+    g_pct = float(guardrail_pct) if guardrail_pct is not None and float(guardrail_pct) > 0.0 else 0.0
+    c_pct = float(configured_trade_pct) if configured_trade_pct is not None and float(configured_trade_pct) > 0.0 else 0.0
+    if g_pct > 0.0 and c_pct > g_pct + 1e-9:
+        return round(min(c_pct, ceiling), 4), True
+    if g_pct > 0.0:
+        return round(min(g_pct, ceiling), 4), False
+    if c_pct > 0.0:
+        return round(min(c_pct, ceiling), 4), False
+    return None, False
 
 
 def load_wallet_guardrails(
@@ -497,31 +528,46 @@ def load_wallet_guardrails(
     )
     if not v_db_p.exists():
         return WalletSafetyGuardrails()
-    try:
-        conn = sqlite3.connect(f"file:{v_db_p}?mode=ro", uri=True, timeout=2.0)
-        conn.row_factory = sqlite3.Row
-        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(wallet_configs)").fetchall()}
-        if "max_trade_pct" in cols and "daily_stop_loss_pct" in cols:
-            row = conn.execute(
-                """
-                SELECT max_trade_pct, daily_stop_loss_pct, max_utilization_pct
-                  FROM wallet_configs
-                 ORDER BY user_id ASC
-                 LIMIT 1
-                """
-            ).fetchone()
-            conn.close()
-            if row is not None:
-                return WalletSafetyGuardrails(
-                    max_trade_pct=float(row["max_trade_pct"]),
-                    daily_stop_loss_pct=float(row["daily_stop_loss_pct"]),
-                    max_utilization_pct=float(row["max_utilization_pct"]),
-                    source="vault_db",
-                )
-        else:
-            conn.close()
-    except Exception as exc:
-        logger.debug("Wallet guardrails read skipped (%s): %s", v_db_p, exc)
+    # On Docker `:ro` mounts (`/vault_ro:ro`), SQLite WAL mode cannot create `-shm`,
+    # so `mode=ro` raises OperationalError; fall back to `mode=ro&immutable=1`.
+    last_exc: Exception | None = None
+    for uri in (f"file:{v_db_p}?mode=ro", f"file:{v_db_p}?mode=ro&immutable=1"):
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+            conn.row_factory = sqlite3.Row
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(wallet_configs)").fetchall()}
+            if "max_trade_pct" in cols and "daily_stop_loss_pct" in cols:
+                row = conn.execute(
+                    """
+                    SELECT max_trade_pct, daily_stop_loss_pct, max_utilization_pct
+                      FROM wallet_configs
+                     ORDER BY user_id ASC
+                     LIMIT 1
+                    """
+                ).fetchone()
+                if row is not None:
+                    return WalletSafetyGuardrails(
+                        max_trade_pct=float(row["max_trade_pct"]),
+                        daily_stop_loss_pct=float(row["daily_stop_loss_pct"]),
+                        max_utilization_pct=float(row["max_utilization_pct"]),
+                        source="vault_db",
+                    )
+            return WalletSafetyGuardrails()
+        except sqlite3.OperationalError as exc:
+            last_exc = exc
+            continue
+        except Exception as exc:
+            last_exc = exc
+            break
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    if last_exc is not None:
+        logger.debug("Wallet guardrails read skipped (%s): %s", v_db_p, last_exc)
     return WalletSafetyGuardrails()
 
 
@@ -635,6 +681,46 @@ class ClobExecutor:
     @property
     def proxy_masked(self) -> str:
         return mask_proxy_url(self.proxy_url)
+
+    def sync_guardrails(
+        self,
+        *,
+        configured_trade_pct: float | None = None,
+        vault_db_path: str | Path | None = None,
+        guardrails: WalletSafetyGuardrails | None = None,
+        hard_ceiling_pct: float = HARD_MAX_ORDER_PCT,
+    ) -> tuple[float | None, bool]:
+        """Re-read wallet_configs guardrails and reconcile `cfg.max_order_pct` with config trade_size_pct.
+
+        Returns `(effective_max_order_pct, conflict)`. Never drops the hard upper safety fuse.
+        """
+        g = guardrails if guardrails is not None else load_wallet_guardrails(vault_db_path=vault_db_path)
+        prev = self.cfg.max_order_pct
+        eff, conflict = resolve_effective_max_order_pct(
+            g.max_trade_pct,
+            configured_trade_pct,
+            hard_ceiling_pct=hard_ceiling_pct,
+        )
+        self.cfg.max_order_pct = eff
+        if conflict:
+            logger.warning(
+                "GUARDRAIL_SYNC_WARNING: wallet_configs.max_trade_pct=%.2f%% (src=%s) < config trade_size_pct=%.2f%% — "
+                "using effective max_order_pct=%.2f%% (hard_ceiling=%.1f%%); update users.db wallet_configs!",
+                g.max_trade_pct,
+                g.source,
+                float(configured_trade_pct or 0.0),
+                float(eff or 0.0),
+                hard_ceiling_pct,
+            )
+        elif prev != eff:
+            logger.info(
+                "Hot-sync executor guardrails (src=%s): max_order_pct=%s%% -> %s%% (trade_size_pct=%s%%)",
+                g.source,
+                f"{prev:.2f}" if prev is not None else "None",
+                f"{eff:.2f}" if eff is not None else "None",
+                f"{configured_trade_pct:.2f}" if configured_trade_pct is not None else "n/a",
+            )
+        return eff, conflict
 
     def _sanitize_error(self, err: Any) -> str:
         msg = str(err)

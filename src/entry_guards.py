@@ -20,9 +20,46 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
 
+_SECONDARY_EVENT_SLUG_SUFFIXES: tuple[str, ...] = (
+    "-more-markets",
+    "-player-props",
+    "-team-props",
+    "-alt-lines",
+    "-halftime",
+    "-first-half",
+    "-second-half",
+    "-1h",
+    "-2h",
+    "-quarters",
+    "-periods",
+    "-props",
+)
+
+
+def normalize_event_slug(event_slug: str = "") -> str:
+    """Normalize a Polymarket event slug to its canonical base event key.
+
+    Strips secondary sub-market group suffixes (e.g. ``-more-markets``,
+    ``-player-props``, ``-alt-lines``, ``-halftime``) so correlated bets across
+    main and secondary markets of the same match share one ``event_exposure_cap``.
+    """
+    slug = (event_slug or "").strip().lower().rstrip("-")
+    if not slug:
+        return ""
+    changed = True
+    while changed:
+        changed = False
+        for suffix in _SECONDARY_EVENT_SLUG_SUFFIXES:
+            if slug.endswith(suffix) and len(slug) > len(suffix):
+                slug = slug[: -len(suffix)].rstrip("-")
+                changed = True
+                break
+    return slug
+
+
 def canonical_event_key(event_slug: str = "", neg_risk_market_id: str = "") -> str:
     """Return a single normalized correlation key preferring event_slug, falling back to negRiskMarketID."""
-    slug = (event_slug or "").strip().lower()
+    slug = normalize_event_slug(event_slug)
     if slug:
         return f"slug:{slug}"
     nrm = (neg_risk_market_id or "").strip().lower()
@@ -37,7 +74,7 @@ def extract_event_meta_from_event(ev: Mapping[str, Any] | None) -> tuple[str, st
         return "", ""
     raw_slug = ev.get("event_slug") or ev.get("eventSlug") or ""
     raw_nrm = ev.get("neg_risk_market_id") or ev.get("negRiskMarketID") or ""
-    return str(raw_slug).strip().lower(), str(raw_nrm).strip().lower()
+    return normalize_event_slug(str(raw_slug)), str(raw_nrm).strip().lower()
 
 
 def extract_event_meta_from_gamma(market: Mapping[str, Any] | None) -> tuple[str, str]:
@@ -49,12 +86,12 @@ def extract_event_meta_from_gamma(market: Mapping[str, Any] | None) -> tuple[str
     if isinstance(events, list):
         for item in events:
             if isinstance(item, Mapping):
-                s = str(item.get("slug") or "").strip().lower()
+                s = normalize_event_slug(str(item.get("slug") or ""))
                 if s:
                     event_slug = s
                     break
     if not event_slug:
-        event_slug = str(market.get("eventSlug") or market.get("event_slug") or "").strip().lower()
+        event_slug = normalize_event_slug(str(market.get("eventSlug") or market.get("event_slug") or ""))
     neg_risk_id = str(market.get("negRiskMarketID") or market.get("neg_risk_market_id") or "").strip().lower()
     return event_slug, neg_risk_id
 

@@ -213,7 +213,13 @@ class TestSQLiteAccounting(unittest.IsolatedAsyncioTestCase):
         cfg = load_config("config.json")
         self.assertEqual(len(cfg.tracked_wallets), 27)
         self.assertEqual(cfg.sizing_mode, "percent")
-        self.assertAlmostEqual(cfg.trade_size_pct, 0.03)
+        self.assertAlmostEqual(cfg.trade_size_pct, 0.035)
+        self.assertAlmostEqual(cfg.max_usd_per_market_pct, 0.035)
+        self.assertEqual(cfg.max_buys_per_market, 1)
+        self.assertAlmostEqual(cfg.max_event_exposure_pct, 0.07)
+        self.assertAlmostEqual(cfg.min_whale_price, 0.40)
+        self.assertAlmostEqual(cfg.max_whale_price, 0.65)
+        self.assertAlmostEqual(cfg.max_drawdown_pct, 30.0)
         self.assertIsNone(cfg.hard_max_order_usd)
         self.assertEqual(cfg.min_order_usd, 5.0)
         self.assertEqual(cfg.max_days_to_resolution, 30.0)
@@ -252,13 +258,24 @@ class TestSQLiteAccounting(unittest.IsolatedAsyncioTestCase):
             ],
         )
         self.assertTrue(all(w.category for w in cfg.tracked_wallets))
-        self.assertEqual(sum(1 for w in cfg.tracked_wallets if w.is_active), 18)
-        # Whale audit 2026-12-17: 7 new Paper-only whales hold copies to resolution (ignore_whale_sells)
+        # Audit 2026-12-18 cleanup: sinasinner, fg383dgjdflk2, LuckyLoo, iagoWFLD disabled -> 14/27 active
+        self.assertEqual(sum(1 for w in cfg.tracked_wallets if w.is_active), 14)
+        by_name = {w.label.split(" · ")[0]: w for w in cfg.tracked_wallets}
+        for disabled_name in ("sinasinner", "fg383dgjdflk2", "LuckyLoo", "iagoWFLD"):
+            self.assertFalse(by_name[disabled_name].is_active, f"{disabled_name} must be disabled")
+        self.assertTrue(by_name["Liquidifier"].is_active)
+        self.assertTrue(by_name["Liquidifier"].ignore_whale_sells)
+        self.assertTrue(cfg.wallet_ignores_sells(by_name["Liquidifier"].address))
         new_whales = cfg.tracked_wallets[20:]
         self.assertEqual(len(new_whales), 7)
-        self.assertTrue(all(w.is_active and w.ignore_whale_sells is True for w in new_whales))
+        self.assertTrue(all(w.ignore_whale_sells is True for w in new_whales))
         self.assertTrue(all(cfg.wallet_ignores_sells(w.address) for w in new_whales))
-        self.assertTrue(all(w.ignore_whale_sells is None for w in cfg.tracked_wallets[:20]))
+        self.assertTrue(
+            all(
+                (w.ignore_whale_sells is True if "Liquidifier" in w.label else w.ignore_whale_sells is None)
+                for w in cfg.tracked_wallets[:20]
+            )
+        )
         self.assertFalse(cfg.wallet_ignores_sells(cfg.tracked_wallets[3].address))  # Limousin unchanged
         self.assertEqual(len({w.address.lower() for w in cfg.tracked_wallets}), 27)
         self.assertTrue(all(len(w.address) == 42 and w.address.startswith("0x") for w in new_whales))
@@ -331,13 +348,13 @@ class TestSQLiteAccounting(unittest.IsolatedAsyncioTestCase):
                 cfg.tracked_wallets + [_WC(address="0xdead00000000000000000000000000000000beef", label="Dormant")],
                 now_ts=1797000005,
             )
-            self.assertEqual(len(await db.get_active_wallets()), 19)
+            self.assertEqual(len(await db.get_active_wallets()), 15)
             active_after_prune = await db.sync_tracked_wallets(cfg.tracked_wallets, now_ts=1797000010)
-            self.assertEqual(len(active_after_prune), 18)
+            self.assertEqual(len(active_after_prune), 14)
 
             wstats = await db.get_wallet_stats("poly_copy")
-            # All 18 active tracked wallets appear, sorted by realized PnL desc
-            self.assertEqual(len(wstats), 18)
+            # All 14 active tracked wallets appear, sorted by realized PnL desc
+            self.assertEqual(len(wstats), 14)
             self.assertEqual(wstats[0]["label"], "COMEONDUDE · Спорт")
             self.assertAlmostEqual(wstats[0]["realized_pnl_usd"], 58.5, places=4)
             self.assertEqual(wstats[0]["skip_slippage"], 1)

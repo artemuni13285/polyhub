@@ -19,11 +19,15 @@ if str(REPO_ROOT) not in sys.path:
 
 from bot_poly_copy import evaluate_sell_slippage, plan_sell_execution
 from shared.clob_executor import (
+    HARD_MAX_ORDER_PCT,
     ClobExecutor,
     ClobExecutorConfig,
     LiveCredentials,
+    WalletSafetyGuardrails,
     load_live_credentials,
+    load_wallet_guardrails,
     mask_proxy_url,
+    resolve_effective_max_order_pct,
     resolve_exchange_order_version,
     resolve_execution_mode,
     snap_price_to_tick,
@@ -1302,6 +1306,168 @@ class TestSetupLiveWalletCli(unittest.TestCase):
             asyncio.run(bot._record_api_success())
             self.assertEqual(bot._consecutive_rate_limits, 0)
             self.assertEqual(bot._rate_limit_backoff_sec, 0.0)
+
+    def test_max_order_pct_guard_35pct_conv1x_passes_with_4pct_guardrail_and_hot_reloads(self) -> None:
+        """Audit 2026-12-18: trade_size_pct=3.5% with conv=1.0x must NOT trigger SKIP_MAX_ORDER_PCT_GUARD."""
+        from bot_poly_copy import PolyCopyBot, compute_copy_sizing
+        from src.config import BotConfig
+
+        # 1) Reconcile helper checks: healthy 4.0% >= 3.5%, stale 3.0% < 3.5%, and hard safety ceiling 10.0%
+        eff_ok, conflict_ok = resolve_effective_max_order_pct(4.0, 3.5)
+        self.assertAlmostEqual(eff_ok or 0.0, 4.0)
+        self.assertFalse(conflict_ok)
+
+        eff_warn, conflict_warn = resolve_effective_max_order_pct(3.0, 3.5)
+        self.assertAlmostEqual(eff_warn or 0.0, 3.5)
+        self.assertTrue(conflict_warn)
+
+        eff_ceil, conflict_ceil = resolve_effective_max_order_pct(3.0, 25.0)
+        self.assertAlmostEqual(eff_ceil or 0.0, HARD_MAX_ORDER_PCT)
+        self.assertTrue(conflict_ceil)
+
+        # 2) Full sizing (3.5% * conv=1.0x on $391.23 equity = $13.69) passes ClobExecutor with max_trade_pct=4.0%
+        with tempfile.TemporaryDirectory() as td:
+            vdb = Path(td) / "users.db"
+            conn = sqlite3.connect(str(vdb))
+            conn.execute(
+                """
+                CREATE TABLE wallet_configs (
+                    user_id INTEGER PRIMARY KEY,
+                    max_trade_pct REAL NOT NULL,
+                    daily_stop_loss_pct REAL NOT NULL,
+                    max_utilization_pct REAL NOT NULL
+                )
+                """
+            )
+            conn.execute("INSERT INTO wallet_configs VALUES (1, 4.0, 15.0, 75.0)")
+            conn.commit()
+            conn.close()
+
+            g = load_wallet_guardrails(vault_db_path=vdb)
+            self.assertAlmostEqual(g.max_trade_pct, 4.0)
+            self.assertAlmostEqual(g.max_utilization_pct, 75.0)
+            self.assertEqual(g.source, "vault_db")
+
+            # Also verify immutable=1 fallback when mode=ro fails on Docker :ro WAL mounts
+            real_connect = sqlite3.connect
+            def _ro_fails_connect(target, *a, **kw):
+                if isinstance(target, str) and "mode=ro" in target and "immutable=1" not in target:
+                    raise sqlite3.OperationalError("unable to open database file")
+                return real_connect(target, *a, **kw)
+            with patch("shared.clob_executor.sqlite3.connect", side_effect=_ro_fails_connect):
+                g_ro = load_wallet_guardrails(vault_db_path=vdb)
+            self.assertEqual(g_ro.source, "vault_db")
+            self.assertAlmostEqual(g_ro.max_trade_pct, 4.0)
+            self.assertAlmostEqual(g_ro.max_utilization_pct, 75.0)
+
+            cfg = BotConfig(
+                bot_id="live_poly_copy",
+                execution_mode="LIVE_DRY_RUN",
+                sizing_mode="percent",
+                trade_size_pct=0.035,
+                max_usd_per_market_pct=0.035,
+                max_total_open_pct=0.75,
+                min_cash_reserve_pct=0.25,
+                min_order_usd=5.0,
+            )
+            plan = compute_copy_sizing(391.09, cfg, conviction_mult=1.0)
+            self.assertTrue(plan.ok)
+            # conv = 1.0x -> exact 3.5% stake = $13.69
+            self.assertAlmostEqual(plan.order_usd, round(391.09 * 0.035, 2), places=2)
+
+            async def fake_geoblock(_px: str | None) -> dict:
+                return {"blocked": False, "ip": "31.58.78.4", "country": "LV", "region": "Riga"}
+
+            ex = ClobExecutor(
+                ClobExecutorConfig(
+                    execution_mode="LIVE_DRY_RUN",
+                    proxy_url="http://user:pass@31.58.78.4:31280",
+                    require_proxy=True,
+                    min_shares=5.0,
+                    min_order_usd=5.0,
+                    max_order_usd=None,
+                    max_order_pct=g.max_trade_pct,
+                ),
+                clob_client=MagicMock(),
+                geoblock_fetcher=fake_geoblock,
+            )
+            res = asyncio.run(
+                ex.place_order(
+                    token_id="99999999999999999999",
+                    side="BUY",
+                    price=0.50,
+                    size_usd=plan.order_usd,
+                    order_type="FOK",
+                    market_label="Limousin conv=1.0x test",
+                    effective_equity_usd=plan.effective_equity_usd,
+                )
+            )
+            self.assertTrue(res.ok, f"Expected pass without SKIP_MAX_ORDER_PCT_GUARD, got {res}")
+            self.assertNotEqual(res.reason, "SKIP_MAX_ORDER_PCT_GUARD")
+
+            # Orders above 4.0% ($15.64) MUST still be rejected by the 4.0% safety guard
+            res_over = asyncio.run(
+                ex.place_order(
+                    token_id="99999999999999999999",
+                    side="BUY",
+                    price=0.50,
+                    size_usd=17.00,
+                    order_type="FOK",
+                    market_label="Oversized order test",
+                    effective_equity_usd=plan.effective_equity_usd,
+                )
+            )
+            self.assertFalse(res_over.ok)
+            self.assertEqual(res_over.reason, "SKIP_MAX_ORDER_PCT_GUARD")
+
+            # 3) Hot-reload test: stale 3.0% guardrail -> sync_guardrails warns & raises to 3.5%; then users.db -> 4.0%
+            ex.cfg.max_order_pct = 3.0
+            with self.assertLogs("poly_live.clob_executor", level="WARNING") as cm:
+                eff_after, is_conflict = ex.sync_guardrails(
+                    configured_trade_pct=3.5,
+                    guardrails=WalletSafetyGuardrails(max_trade_pct=3.0, source="vault_db"),
+                )
+            self.assertTrue(is_conflict)
+            self.assertAlmostEqual(eff_after or 0.0, 3.5)
+            self.assertAlmostEqual(ex.cfg.max_order_pct or 0.0, 3.5)
+            self.assertTrue(any("GUARDRAIL_SYNC_WARNING" in line for line in cm.output))
+
+            # Hot-sync via PolyCopyBot._maybe_hot_sync_wallets_from_config reloads trade_size_pct + vault guardrails
+            cfg_file = Path(td) / "live_cfg.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "bot_id": "live_poly_copy",
+                        "sizing_mode": "percent",
+                        "trade_size_pct": 0.035,
+                        "tracked_wallets": [
+                            {"address": "0x32bb3f0f842da76d3c3bba7d6d76376334733c1a", "label": "Limousin", "is_active": True}
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            bot_cfg = BotConfig(
+                bot_id="live_poly_copy",
+                config_path=str(cfg_file),
+                db_path=str(Path(td) / "live.db"),
+                execution_mode="LIVE_DRY_RUN",
+                sizing_mode="percent",
+                trade_size_pct=0.03,
+            )
+            bot = PolyCopyBot(bot_cfg, executor=ex)
+
+            async def _run_hot_sync():
+                await bot.db.connect()
+                try:
+                    with patch.dict("os.environ", {"POLY_VAULT_DB_PATH": str(vdb)}):
+                        await bot._maybe_hot_sync_wallets_from_config()
+                finally:
+                    await bot.db.close()
+
+            asyncio.run(_run_hot_sync())
+            self.assertAlmostEqual(bot.cfg.trade_size_pct, 0.035)
+            self.assertAlmostEqual(ex.cfg.max_order_pct or 0.0, 4.0)
 
 
 if __name__ == "__main__":

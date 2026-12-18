@@ -2,19 +2,20 @@
   "bot_id": "poly_copy",
   "initial_balance_usd": 2000.0,
   "sizing_mode": "percent",
-  "trade_size_pct": 0.03,
-  "max_usd_per_market_pct": 0.06,
-  "max_buys_per_market": 2,
+  "trade_size_pct": 0.035,
+  "max_usd_per_market_pct": 0.035,
+  "max_buys_per_market": 1,
   "min_order_usd": 5.0,
   "min_order_max_equity_pct": 0.05,
   "hard_max_order_usd": null,
   "max_total_open_pct": 0.7,
   "min_cash_reserve_pct": 0.3,
+  "max_event_exposure_pct": 0.07,
   "market_dedup_cooldown_sec": 90,
   "whale_cap_log_throttle_sec": 1200,
   "min_whale_trade_usd": 200.0,
-  "min_whale_price": 0.2,
-  "max_whale_price": 0.82,
+  "min_whale_price": 0.4,
+  "max_whale_price": 0.65,
   "max_days_to_resolution": 30,
   "reaction_delay_sec": 8.0,
   "max_slippage_pct": 4.0,
@@ -24,7 +25,7 @@
   "resolution_check_interval_sec": 180.0,
   "kill_switch_check_interval_sec": 60.0,
   "daily_loss_limit_pct": 20.0,
-  "max_drawdown_pct": 25.0,
+  "max_drawdown_pct": 30.0,
   "max_consecutive_api_errors": 5,
   "max_catchup_sec": 120,
   "daily_report_hour": 22,
@@ -47,7 +48,7 @@
       "address": "0x52d93dcf81444f793dda7fedc370f7a35101fb1a",
       "label": "LuckyLoo · Спорт",
       "category": "Спорт",
-      "is_active": true
+      "is_active": false
     },
     {
       "address": "0x32bb3f0f842da76d3c3bba7d6d76376334733c1a",
@@ -101,7 +102,8 @@
       "address": "0x48185887c8dc95de60ee89722f1d0ee7894cbf0b",
       "label": "Liquidifier · Микс",
       "category": "Микс",
-      "is_active": true
+      "is_active": true,
+      "ignore_whale_sells": true
     },
     {
       "address": "0x2b9487bc9acdee20c214f966bfd5375f39489000",
@@ -137,7 +139,7 @@
       "address": "0xa813c68ff7ee4852d46b5f4e7565e741be9404fb",
       "label": "iagoWFLD · Крипта-короткая",
       "category": "Крипта-короткая",
-      "is_active": true
+      "is_active": false
     },
     {
       "address": "0xb23e88a3e729951c1992b361435a5c410fcf829a",
@@ -162,7 +164,7 @@
       "address": "0x8a260ebadf8ef07e693dd1b0be120b3330dd73c3",
       "label": "sinasinner · Спорт",
       "category": "Спорт",
-      "is_active": true,
+      "is_active": false,
       "ignore_whale_sells": true
     },
     {
@@ -183,7 +185,7 @@
       "address": "0x13d95965cda650390fce572d53da417368b49d81",
       "label": "fg383dgjdflk2 · Киберспорт",
       "category": "Киберспорт",
-      "is_active": true,
+      "is_active": false,
       "ignore_whale_sells": true
     },
     {

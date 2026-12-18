@@ -9,6 +9,7 @@ from typing import Any
 import aiosqlite
 
 from src.config import WalletConfig
+from src.entry_guards import normalize_event_slug
 
 
 def utc_now_iso() -> str:
@@ -643,36 +644,52 @@ class SimDatabase:
         row = await cur.fetchone()
         return float(row["total"]) if row else 0.0
 
-    async def get_event_open_cost(
+    async def _query_event_open_cost(
         self,
         bot_id: str,
-        event_slug: str = "",
-        neg_risk_market_id: str = "",
+        slug_norm: str,
+        nrm_norm: str,
     ) -> float:
-        """Sum OPEN position cost_usd across all correlated sub-markets sharing event_slug or negRiskMarketID."""
-        slug_norm = (event_slug or "").strip().lower()
-        nrm_norm = (neg_risk_market_id or "").strip().lower()
+        """Sum OPEN cost_usd matching canonical event_slug (incl. legacy -more-markets rows) or negRiskMarketID."""
         if not slug_norm and not nrm_norm:
             return 0.0
         clauses: list[str] = []
         params: list[Any] = [bot_id]
         if slug_norm:
-            clauses.append("LOWER(event_slug) = ?")
+            clauses.append("(LOWER(event_slug) = ? OR LOWER(event_slug) LIKE ?)")
             params.append(slug_norm)
+            params.append(f"{slug_norm}-%")
         if nrm_norm:
             clauses.append("LOWER(neg_risk_market_id) = ?")
             params.append(nrm_norm)
         where_expr = " OR ".join(clauses)
         cur = await self.conn.execute(
             f"""
-            SELECT COALESCE(SUM(cost_usd), 0.0) AS total
+            SELECT cost_usd, event_slug, neg_risk_market_id
               FROM positions
              WHERE bot_id = ? AND status = 'OPEN' AND ({where_expr})
             """,
             tuple(params),
         )
-        row = await cur.fetchone()
-        return float(row["total"]) if row else 0.0
+        rows = await cur.fetchall()
+        total = 0.0
+        for r in rows:
+            row_slug = normalize_event_slug(str(r["event_slug"] or ""))
+            row_nrm = str(r["neg_risk_market_id"] or "").strip().lower()
+            if (slug_norm and row_slug == slug_norm) or (nrm_norm and row_nrm == nrm_norm):
+                total += float(r["cost_usd"] or 0.0)
+        return total
+
+    async def get_event_open_cost(
+        self,
+        bot_id: str,
+        event_slug: str = "",
+        neg_risk_market_id: str = "",
+    ) -> float:
+        """Sum OPEN position cost_usd across all correlated sub-markets sharing canonical event_slug or negRiskMarketID."""
+        slug_norm = normalize_event_slug(event_slug)
+        nrm_norm = (neg_risk_market_id or "").strip().lower()
+        return await self._query_event_open_cost(bot_id, slug_norm, nrm_norm)
 
     async def update_position_event_meta(
         self,
@@ -681,7 +698,7 @@ class SimDatabase:
         neg_risk_market_id: str = "",
     ) -> None:
         """Backfill event_slug / neg_risk_market_id on an existing position without altering shares or cost."""
-        slug_norm = (event_slug or "").strip().lower()
+        slug_norm = normalize_event_slug(event_slug)
         nrm_norm = (neg_risk_market_id or "").strip().lower()
         if not slug_norm and not nrm_norm:
             return
@@ -1007,7 +1024,7 @@ class SimDatabase:
         """
         now = utc_now_iso()
         wallet_norm = source_wallet.lower()
-        slug_norm = (event_slug or "").strip().lower()
+        slug_norm = normalize_event_slug(event_slug)
         nrm_norm = (neg_risk_market_id or "").strip().lower()
         extra_entry_fee = max(0.0, float(fee_usd)) if deduct_fee_from_cash else 0.0
         cash_debit = float(gross_usd) + extra_entry_fee
@@ -1172,7 +1189,7 @@ class SimDatabase:
         now_dt = datetime.now(timezone.utc)
         now = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
         wallet_norm = source_wallet.strip().lower()
-        slug_norm = (event_slug or "").strip().lower()
+        slug_norm = normalize_event_slug(event_slug)
         nrm_norm = (neg_risk_market_id or "").strip().lower()
         extra_entry_fee = max(0.0, float(fee_usd)) if deduct_fee_from_cash else 0.0
         cash_debit = float(gross_usd) + extra_entry_fee
@@ -1256,26 +1273,9 @@ class SimDatabase:
                     f"market_usd_cap (${mkt_cost:.2f} + ${gross_usd:.2f} > ${max_usd_per_market:.2f})",
                 )
 
-            # 2b. Correlated event cap across event_slug / negRiskMarketID (P1-6)
+            # 2b. Correlated event cap across canonical event_slug / negRiskMarketID (P1-6)
             if max_event_exposure_usd > 0.0 and (slug_norm or nrm_norm):
-                ev_clauses: list[str] = []
-                ev_params: list[Any] = [bot_id]
-                if slug_norm:
-                    ev_clauses.append("LOWER(event_slug) = ?")
-                    ev_params.append(slug_norm)
-                if nrm_norm:
-                    ev_clauses.append("LOWER(neg_risk_market_id) = ?")
-                    ev_params.append(nrm_norm)
-                ev_cur = await self.conn.execute(
-                    f"""
-                    SELECT COALESCE(SUM(cost_usd), 0.0) AS ev_cost
-                      FROM positions
-                     WHERE bot_id = ? AND status = 'OPEN' AND ({' OR '.join(ev_clauses)})
-                    """,
-                    tuple(ev_params),
-                )
-                ev_row = await ev_cur.fetchone()
-                ev_cost = float(ev_row["ev_cost"] or 0.0) if ev_row else 0.0
+                ev_cost = await self._query_event_open_cost(bot_id, slug_norm, nrm_norm)
                 if ev_cost + gross_usd > max_event_exposure_usd + 1e-9:
                     await self.conn.execute("ROLLBACK;")
                     ev_lbl = slug_norm or nrm_norm[:16]

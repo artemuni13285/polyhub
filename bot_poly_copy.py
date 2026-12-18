@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import signal
 import sys
 import tempfile
@@ -29,6 +30,7 @@ from src.entry_guards import (
     BilateralMMDetector,
     WhaleConvictionTracker,
     extract_event_meta_from_event,
+    normalize_event_slug,
 )
 from src.orderbook import (
     get_best_bid,
@@ -58,21 +60,38 @@ if (_REPO_ROOT / "shared").is_dir() and str(_REPO_ROOT) not in sys.path:
 
 try:
     from shared.clob_executor import (  # noqa: E402
+        HARD_MAX_ORDER_PCT,
         ClobExecutor,
         ClobExecutorConfig,
         load_live_credentials,
         load_wallet_guardrails,
         mask_proxy_url,
+        resolve_effective_max_order_pct,
     )
     from shared.sizing_core import (  # noqa: E402
         compute_effective_equity,
         resolve_percent_order_usd,
     )
 except ImportError:  # pragma: no cover - fallback for standalone Paper Docker builds without shared/
+    HARD_MAX_ORDER_PCT = 10.0  # type: ignore[assignment]
     ClobExecutor = None  # type: ignore[assignment,misc]
     ClobExecutorConfig = None  # type: ignore[assignment,misc]
     load_live_credentials = None  # type: ignore[assignment]
     load_wallet_guardrails = None  # type: ignore[assignment]
+
+    def resolve_effective_max_order_pct(  # type: ignore[misc]
+        guardrail_pct: float | None,
+        configured_trade_pct: float | None = None,
+        *,
+        hard_ceiling_pct: float = 10.0,
+    ) -> tuple[float | None, bool]:
+        g_pct = float(guardrail_pct or 0.0)
+        c_pct = float(configured_trade_pct or 0.0)
+        if g_pct > 0.0 and c_pct > g_pct + 1e-9:
+            return round(min(c_pct, hard_ceiling_pct), 4), True
+        if g_pct > 0.0:
+            return round(min(g_pct, hard_ceiling_pct), 4), False
+        return (round(min(c_pct, hard_ceiling_pct), 4), False) if c_pct > 0.0 else (None, False)
 
     def mask_proxy_url(raw: str | None) -> str:  # type: ignore[misc]
         return "***" if raw else ""
@@ -540,6 +559,28 @@ class PolyCopyBot:
             elif cfg.hard_max_order_usd is not None and cfg.hard_max_order_usd > 0:
                 hard_cap = cfg.hard_max_order_usd
 
+            configured_trade_pct = (
+                cfg.trade_size_pct * 100.0 if cfg.sizing_mode == "percent" else None
+            )
+            raw_guardrail_pct = guardrails.max_trade_pct if guardrails is not None else 3.0
+            eff_max_order_pct, guardrail_conflict = resolve_effective_max_order_pct(
+                raw_guardrail_pct,
+                configured_trade_pct,
+                hard_ceiling_pct=HARD_MAX_ORDER_PCT,
+            )
+            if guardrail_conflict:
+                logger.warning(
+                    "GUARDRAIL_SYNC_WARNING [%s]: wallet_configs.max_trade_pct=%.2f%% (src=%s) < "
+                    "config trade_size_pct=%.2f%% — raising effective max_order_pct to %.2f%% "
+                    "(hard_ceiling=%.1f%%); update users.db wallet_configs!",
+                    cfg.bot_id,
+                    raw_guardrail_pct,
+                    guardrails.source if guardrails is not None else "default",
+                    float(configured_trade_pct or 0.0),
+                    float(eff_max_order_pct or 0.0),
+                    HARD_MAX_ORDER_PCT,
+                )
+
             self.executor = ClobExecutor(
                 ClobExecutorConfig(
                     execution_mode=cfg.execution_mode,
@@ -548,7 +589,7 @@ class PolyCopyBot:
                     min_shares=max(5.0, cfg.min_sell_shares),
                     min_order_usd=cfg.min_order_usd,
                     max_order_usd=hard_cap,
-                    max_order_pct=guardrails.max_trade_pct if guardrails is not None else 3.0,
+                    max_order_pct=eff_max_order_pct,
                     min_order_max_equity_pct=cfg.min_order_max_equity_pct,
                     fee_rate_bps=int(round(cfg.fee_rate * 10_000)),
                     max_consecutive_errors=cfg.max_consecutive_api_errors,
@@ -583,6 +624,7 @@ class PolyCopyBot:
             dust_ratio=cfg.whale_conviction_dust_ratio,
         )
         self._config_mtime: float | None = None
+        self._vault_db_mtime: float | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._critical_order_tasks: set[asyncio.Task[Any]] = set()
         self._sell_retry_tasks: dict[tuple[str, str], asyncio.Task[Any]] = {}
@@ -758,10 +800,15 @@ class PolyCopyBot:
             if self.cfg.sizing_mode == "percent"
             else f"fixed (${self.cfg.trade_size_usd:.2f}, max_mkt=${self.cfg.effective_max_usd_per_market:.2f})"
         )
+        exec_max_pct_desc = (
+            f"max_order_pct={self.executor.cfg.max_order_pct:.1f}%"
+            if self.executor is not None and self.executor.cfg.max_order_pct is not None
+            else "max_order_pct=n/a"
+        )
         logger.info(
             "Инициализировано состояние бота %s [mode=%s, proxy=%s]: cash=$%.2f, peak=$%.2f, active=%s, wallets=%d, "
-            "sizing=%s, max_buys_per_mkt=%dx, dedup=%.0fs, max_open_per_whale=%d, price=[$%.2f,$%.2f], "
-            "neg_slip=-%.0f%%, max_spread=%.0f%%, event_cap=%.0f%%, mm_win=%.0fs, conviction=%s, "
+            "sizing=%s, trade_size_pct=%.1f%%, %s, max_buys_per_mkt=%dx, dedup=%.0fs, max_open_per_whale=%d, "
+            "price=[$%.2f,$%.2f], neg_slip=-%.0f%%, max_spread=%.0f%%, event_cap=%.0f%%, mm_win=%.0fs, conviction=%s, "
             "poll=%.1fs (step=%.2fs), reaction_delay=%.1fs",
             state.bot_id,
             self.cfg.execution_mode,
@@ -771,6 +818,8 @@ class PolyCopyBot:
             state.is_active,
             len(wallets),
             sizing_desc,
+            self.cfg.trade_size_pct * 100.0,
+            exec_max_pct_desc,
             self.cfg.max_buys_per_market,
             self.cfg.market_dedup_cooldown_sec,
             self.cfg.max_open_positions_per_whale,
@@ -1202,33 +1251,78 @@ class PolyCopyBot:
     # Loop 1: Wallet Activity Polling (every 12s)
     # ------------------------------------------------------------------
     async def _maybe_hot_sync_wallets_from_config(self) -> None:
-        """Hot-reload wallet is_active toggles if config.json was updated on disk (zero restart)."""
+        """Hot-reload wallets, key risk/sizing params, and executor guardrails without restart."""
         cfg_file = Path(self.cfg.config_path)
+        cfg_changed = False
+        cfg_mtime: float | None = None
         try:
-            if not cfg_file.exists():
-                return
-            mtime = cfg_file.stat().st_mtime
+            if cfg_file.exists():
+                cfg_mtime = cfg_file.stat().st_mtime
+                if self._config_mtime is None or abs(cfg_mtime - self._config_mtime) >= 1e-6:
+                    cfg_changed = True
         except OSError:
+            cfg_changed = False
+
+        vault_changed = False
+        vault_mtime: float | None = None
+        if self.executor is not None and load_wallet_guardrails is not None:
+            vault_path = Path(os.getenv("POLY_VAULT_DB_PATH") or "/vault_ro/users.db")
+            try:
+                if vault_path.exists():
+                    vault_mtime = vault_path.stat().st_mtime
+                    if self._vault_db_mtime is not None and abs(vault_mtime - self._vault_db_mtime) >= 1e-6:
+                        vault_changed = True
+                    elif self._vault_db_mtime is None:
+                        self._vault_db_mtime = vault_mtime
+            except OSError:
+                vault_changed = False
+
+        if not cfg_changed and not vault_changed:
             return
-        if self._config_mtime is not None and abs(mtime - self._config_mtime) < 1e-6:
-            return
-        try:
-            reloaded = load_config(str(cfg_file))
-            if reloaded.tracked_wallets:
-                await self.db.sync_wallet_active_flags(reloaded.tracked_wallets, int(time.time()))
-                self.cfg.tracked_wallets = reloaded.tracked_wallets
-                self._mm_detector.sync_static_wallets(
-                    [w.address for w in reloaded.tracked_wallets if w.is_market_maker]
-                )
-                logger.info(
-                    "Hot-sync tracked_wallets из %s: активных %d/%d",
-                    cfg_file,
-                    sum(1 for w in reloaded.tracked_wallets if w.is_active),
-                    len(reloaded.tracked_wallets),
-                )
-            self._config_mtime = mtime
-        except Exception as exc:
-            logger.warning("Не удалось выполнить hot-sync %s: %s", cfg_file, exc)
+
+        if cfg_changed:
+            try:
+                reloaded = load_config(str(cfg_file))
+                if reloaded.tracked_wallets:
+                    await self.db.sync_wallet_active_flags(reloaded.tracked_wallets, int(time.time()))
+                    self.cfg.tracked_wallets = reloaded.tracked_wallets
+                    self._mm_detector.sync_static_wallets(
+                        [w.address for w in reloaded.tracked_wallets if w.is_market_maker]
+                    )
+                    logger.info(
+                        "Hot-sync tracked_wallets из %s: активных %d/%d",
+                        cfg_file,
+                        sum(1 for w in reloaded.tracked_wallets if w.is_active),
+                        len(reloaded.tracked_wallets),
+                    )
+                # Sync sizing & risk parameters hot-reloaded from config.json
+                self.cfg.ignore_whale_sells = reloaded.ignore_whale_sells
+                self.cfg.trade_size_pct = reloaded.trade_size_pct
+                self.cfg.max_usd_per_market_pct = reloaded.max_usd_per_market_pct
+                self.cfg.max_total_open_pct = reloaded.max_total_open_pct
+                self.cfg.min_cash_reserve_pct = reloaded.min_cash_reserve_pct
+                self.cfg.max_event_exposure_pct = reloaded.max_event_exposure_pct
+                self.cfg.min_whale_price = reloaded.min_whale_price
+                self.cfg.max_whale_price = reloaded.max_whale_price
+                self.cfg.max_days_to_resolution = reloaded.max_days_to_resolution
+                self.cfg.max_open_positions_per_whale = reloaded.max_open_positions_per_whale
+                self.cfg.max_buys_per_market = reloaded.max_buys_per_market
+                self._config_mtime = cfg_mtime
+            except Exception as exc:
+                logger.warning("Не удалось выполнить hot-sync %s: %s", cfg_file, exc)
+
+        if self.executor is not None and (cfg_changed or vault_changed):
+            sync_fn = getattr(self.executor, "sync_guardrails", None)
+            if callable(sync_fn):
+                try:
+                    configured_trade_pct = (
+                        self.cfg.trade_size_pct * 100.0 if self.cfg.sizing_mode == "percent" else None
+                    )
+                    sync_fn(configured_trade_pct=configured_trade_pct)
+                    if vault_mtime is not None:
+                        self._vault_db_mtime = vault_mtime
+                except Exception as exc:
+                    logger.warning("Не удалось синхронизировать guardrails executor: %s", exc)
 
     async def poll_wallets_loop(self) -> None:
         logger.info("Запущен цикл опроса кошельков (интервал %.1f сек)", self.cfg.poll_interval_sec)
@@ -1517,7 +1611,7 @@ class PolyCopyBot:
     @staticmethod
     def _event_keys(event_slug: str = "", neg_risk_market_id: str = "") -> tuple[str, ...]:
         keys: list[str] = []
-        slug = (event_slug or "").strip().lower()
+        slug = normalize_event_slug(event_slug)
         nrm = (neg_risk_market_id or "").strip().lower()
         if slug:
             keys.append(f"slug:{slug}")
@@ -1537,7 +1631,7 @@ class PolyCopyBot:
             if callable(getter):
                 try:
                     g_slug, g_nrm = await getter(condition_id)
-                    slug = slug or g_slug
+                    slug = slug or normalize_event_slug(g_slug)
                     nrm = nrm or g_nrm
                 except PolymarketAPIError as exc:
                     logger.debug(
@@ -1545,7 +1639,7 @@ class PolyCopyBot:
                         condition_id[:16],
                         exc,
                     )
-        return slug, nrm
+        return normalize_event_slug(slug), nrm
 
     async def _check_event_cap(
         self,

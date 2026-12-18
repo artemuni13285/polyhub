@@ -29,7 +29,14 @@ from pathlib import Path
 from bot_poly_copy import PolyCopyBot, compute_copy_sizing
 from src.config import BotConfig, WalletConfig, load_config
 from src.db import SimDatabase, TrackedWallet
-from src.entry_guards import BilateralMMDetector, WhaleConvictionTracker
+from src.entry_guards import (
+    BilateralMMDetector,
+    WhaleConvictionTracker,
+    canonical_event_key,
+    extract_event_meta_from_event,
+    extract_event_meta_from_gamma,
+    normalize_event_slug,
+)
 from src.orderbook import calc_relative_spread, simulate_buy_from_book
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -800,6 +807,115 @@ class TestEndToEndCopyEntryGuards(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(3 * cfg.trade_size_pct, cfg.max_event_exposure_pct)
         self.assertTrue(cfg.enable_whale_conviction_sizing)
         self.assertAlmostEqual(cfg.whale_conviction_dust_ratio, 0.25)
+
+    async def test_event_slug_more_markets_normalization_blocks_cross_whale_bypass(self) -> None:
+        """Audit 2026-12-18: aus-syd-per-2026-12-18 and aus-syd-per-2026-12-18-more-markets share ONE event_cap."""
+        # 1) Pure slug normalization cases
+        self.assertEqual(normalize_event_slug("aus-syd-per-2026-12-18-more-markets"), "aus-syd-per-2026-12-18")
+        self.assertEqual(normalize_event_slug("AUS-SYD-PER-2026-12-18-MORE-MARKETS "), "aus-syd-per-2026-12-18")
+        self.assertEqual(normalize_event_slug("nba-atl-den-2026-12-17-player-props"), "nba-atl-den-2026-12-17")
+        self.assertEqual(normalize_event_slug("nba-atl-den-2026-12-17-alt-lines"), "nba-atl-den-2026-12-17")
+        self.assertEqual(normalize_event_slug("epl-mac-hul-2026-12-19"), "epl-mac-hul-2026-12-19")
+        self.assertEqual(
+            canonical_event_key("aus-syd-per-2026-12-18-more-markets"),
+            canonical_event_key("aus-syd-per-2026-12-18"),
+        )
+        self.assertEqual(
+            extract_event_meta_from_event({"eventSlug": "aus-syd-per-2026-12-18-more-markets"})[0],
+            "aus-syd-per-2026-12-18",
+        )
+        self.assertEqual(
+            extract_event_meta_from_gamma({"events": [{"slug": "spl-hil-abh-2026-12-17-more-markets"}]})[0],
+            "spl-hil-abh-2026-12-17",
+        )
+
+        # 2) End-to-end DB + PolyCopyBot event_exposure_cap check (including legacy unnormalized DB row)
+        with tempfile.TemporaryDirectory() as td:
+            cfg = BotConfig(
+                bot_id="poly_copy",
+                db_path=str(Path(td) / "sim.db"),
+                initial_balance_usd=2000.0,
+                sizing_mode="percent",
+                trade_size_pct=0.035,
+                max_usd_per_market_pct=0.035,
+                max_buys_per_market=1,
+                max_event_exposure_pct=0.06,  # $120 cap on $2000 eq (< 2 * $70 = $140)
+                min_whale_price=0.40,
+                max_whale_price=0.65,
+                reaction_delay_sec=0.0,
+                enable_whale_conviction_sizing=False,
+            )
+            bot = PolyCopyBot(cfg)
+            await bot.db.connect()
+            try:
+                await bot.db.ensure_bot_state(cfg.bot_id, 2000.0, "2026-12-18")
+                # Seed a legacy pre-fix OPEN row storing raw '-more-markets' directly in SQLite
+                await bot.db.conn.execute(
+                    """
+                    INSERT INTO positions (
+                        bot_id, condition_id, market_question, token_id, outcome,
+                        shares, avg_entry_price, cost_usd, source_wallet, status,
+                        opened_at, event_slug, neg_risk_market_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, '')
+                    """,
+                    (
+                        cfg.bot_id,
+                        "0xcond_ou25",
+                        "Sydney FC vs. Perth Glory FC: O/U 2.5",
+                        "tok_under",
+                        "Under",
+                        150.0,
+                        0.46,
+                        70.0,
+                        "0xwhale_a",
+                        "2026-12-18T08:16:13Z",
+                        "aus-syd-per-2026-12-18-more-markets",
+                    ),
+                )
+                await bot.db.conn.commit()
+
+                # Legacy row must be counted when querying base slug AND vice versa
+                ev_cost_base = await bot.db.get_event_open_cost(cfg.bot_id, event_slug="aus-syd-per-2026-12-18")
+                ev_cost_more = await bot.db.get_event_open_cost(
+                    cfg.bot_id, event_slug="aus-syd-per-2026-12-18-more-markets"
+                )
+                self.assertAlmostEqual(ev_cost_base, 70.0, places=4)
+                self.assertAlmostEqual(ev_cost_more, 70.0, places=4)
+
+                # Different whale attempts main market ($70 -> $70+$70=$140 > $120 cap) -> blocked!
+                allowed, reason, _ = await bot._check_event_cap(
+                    "aus-syd-per-2026-12-18", "", 70.0, 120.0
+                )
+                self.assertFalse(allowed)
+                self.assertIn("event_exposure_cap", reason)
+
+                # Atomic commit_buy_atomic inside BEGIN IMMEDIATE must ALSO block it!
+                committed, _, rej_act, rej_reason = await bot.db.commit_buy_atomic(
+                    bot_id=cfg.bot_id,
+                    source_wallet="0xwhale_b",
+                    tx_hash="0xtx_bypass_attempt",
+                    condition_id="0xcond_win",
+                    market_question="Will Sydney FC win on 2026-12-18?",
+                    token_id="tok_no",
+                    outcome="No",
+                    wallet_price=0.45,
+                    sim_price=0.45,
+                    slippage_pct=0.0,
+                    gross_usd=70.0,
+                    shares=150.0,
+                    fee_usd=1.7,
+                    max_buys_per_market=1,
+                    max_usd_per_market=70.0,
+                    max_total_open_usd=1400.0,
+                    min_cash_reserve_usd=600.0,
+                    event_slug="aus-syd-per-2026-12-18",
+                    max_event_exposure_usd=120.0,
+                )
+                self.assertFalse(committed)
+                self.assertEqual(rej_act, "SKIP_EVENT_CAP")
+                self.assertIn("aus-syd-per-2026-12-18", rej_reason)
+            finally:
+                await bot.db.close()
 
 
 if __name__ == "__main__":
