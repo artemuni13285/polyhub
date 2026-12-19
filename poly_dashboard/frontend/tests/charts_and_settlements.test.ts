@@ -2053,3 +2053,35 @@ test('Trade Feed cards compute win chance %, exact cent formatting, and green/re
   assert.equal(getMobileStrings('en').portfolio.winChance, 'Win chance');
   assert.equal(getMobileStrings('en').portfolio.revenueShort, 'payout');
 });
+
+test('Arbitrage (poly_arb) 4-language labels, mobile strings, SKIP_WINDOW_CLOSED / SKIP_VERTEX_REJECTED & ARB_EARLY_EXIT resolve cleanly', () => {
+  assert.equal(ru.strategies.poly_arb.name, 'Арбитраж');
+  assert.equal(ru.strategies.poly_arb.tag, 'Логические пары и NegRisk');
+  assert.equal(en.strategies.poly_arb.name, 'Arbitrage');
+  assert.equal(en.strategies.poly_arb.tag, 'Logical Pairs & NegRisk');
+
+  for (const dict of [ru, en, fr, vi]) {
+    assert.ok(dict.strategies.poly_arb.name.length > 0);
+    assert.ok(dict.strategies.poly_arb.tag.length > 0);
+    assert.ok(dict.strategies.poly_arb.subtitle.length > 0);
+    assert.ok(humanActionLabel('SKIP_WINDOW_CLOSED', dict).length > 0);
+    assert.ok(humanActionLabel('SKIP_VERTEX_REJECTED', dict).length > 0);
+    assert.ok(humanActionLabel('ARB_EARLY_EXIT', dict).length > 0);
+    assert.ok(humanSkipDescription('SKIP_WINDOW_CLOSED', dict).length > 10);
+    assert.ok(humanSkipDescription('SKIP_VERTEX_REJECTED', dict).length > 10);
+  }
+
+  const hWinClosed = humanizeEventNote(
+    'SKIP_WINDOW_CLOSED',
+    'recheck_3s_failed=SKIP_EDGE;init_cost=0.9720;recheck_cost=0.9940',
+    null,
+    ru
+  );
+  assert.ok(hWinClosed.summary.includes('RECHECK_3S'));
+  assert.ok(hWinClosed.techDetails?.includes('recheck_3s_failed'));
+
+  const hEarly = humanizeEventNote('ARB_EARLY_EXIT', 'ARB_EARLY_EXIT;group=arb_123', 4.5, ru);
+  assert.equal(hEarly.summary, ru.actions.noteTakeProfit);
+  assert.ok(getMobileStrings('ru').strategy.arbPairsSummary.length > 0);
+  assert.ok(getMobileStrings('en').strategy.arbPairsSummary.length > 0);
+});

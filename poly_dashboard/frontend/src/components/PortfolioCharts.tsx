@@ -1338,6 +1338,9 @@ function getStrategyPalette(bot: BotData): { start: string; mid: string; end: st
   if (bot.module_type === 'poly_sport' || bot.id === 'poly_sport') {
     return { start: '#d97706', mid: '#f59e0b', end: '#fbbf24' };
   }
+  if (bot.module_type === 'poly_arb' || bot.id === 'poly_arb') {
+    return { start: '#0d9488', mid: '#14b8a6', end: '#2dd4bf' };
+  }
   if (bot.module_type === 'poly_news' || bot.id === 'poly_news') {
     return { start: '#7c3aed', mid: '#8b5cf6', end: '#c084fc' };
   }

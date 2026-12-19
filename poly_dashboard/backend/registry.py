@@ -192,6 +192,10 @@ class BotRegistry:
                     "description": "Спорт-Value (Sharp-линия Pinnacle/Odds API + Power Devig vs Polymarket: bots_state, bot_meta, positions, trades_log)",
                 },
                 {
+                    "type": "poly_arb",
+                    "description": "Арбитраж (Логические пары A ⇒ B / MUTEX через Vertex AI + мульти-исходные бакеты NegRisk: bots_state, positions, arb_groups, arb_pairs, trades_log, skipped_signals)",
+                },
+                {
                     "type": "poly_news",
                     "description": "Новостной AI-снайпер — архивный шаблон (bots_state, positions, signals_log, seen_articles, feeds.json)",
                 },

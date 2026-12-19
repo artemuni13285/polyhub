@@ -57,6 +57,16 @@ const DesktopApp: React.FC = () => {
 
   // Dashboard state
   const [activeEnv, setActiveEnv] = useState<ContourEnv>(() => {
+    if (typeof window !== 'undefined') {
+      const requestedBotId = parseRequestedBotIdFromUrl(
+        window.location.pathname,
+        window.location.search,
+        window.location.hash
+      );
+      if (requestedBotId) {
+        return requestedBotId.startsWith('live_') ? 'live' : 'paper';
+      }
+    }
     const saved = localStorage.getItem('polyhub-env');
     return saved === 'live' ? 'live' : 'paper';
   });
@@ -214,12 +224,23 @@ const DesktopApp: React.FC = () => {
   }, [route, snapshot]);
 
   // Redirect cleanly to Overview when visiting a hidden/removed strategy URL (e.g. /bots/poly_weather)
+  // and keep desktop URL in sync with /bots/<botId> and /
   useEffect(() => {
     if (!snapshot) return;
     if (route.view === 'bot' && !selectedBot) {
       setRoute({ view: 'overview' });
       if (typeof window !== 'undefined' && window.location.pathname !== '/') {
         window.history.replaceState(null, '', '/');
+      }
+    } else if (
+      route.view === 'bot' &&
+      selectedBot &&
+      typeof window !== 'undefined' &&
+      !isMobilePath(window.location.pathname)
+    ) {
+      const desired = `/bots/${selectedBot.id}`;
+      if (window.location.pathname !== desired) {
+        window.history.replaceState(null, '', desired);
       }
     } else if (
       route.view === 'overview' &&

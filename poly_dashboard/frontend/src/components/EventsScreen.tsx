@@ -87,6 +87,8 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
         if (isSkip) return false;
       } else if (selectedAction === 'SKIPS') {
         if (!isSkip) return false;
+      } else if (selectedAction === 'TAKE_PROFIT') {
+        if (act !== 'TAKE_PROFIT' && act !== 'ARB_EARLY_EXIT') return false;
       } else if (act !== selectedAction) {
         return false;
       }

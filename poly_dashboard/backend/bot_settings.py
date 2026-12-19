@@ -22,7 +22,7 @@ logger = logging.getLogger("poly_dashboard.bot_settings")
 
 SAFE_CONTAINER_RE = re.compile(r"^(sim|live)_poly_[a-z0-9_]{2,32}$")
 SAFE_CONFIG_PATH_RE = re.compile(r"^/root/(sim|live)_bots/[a-z0-9_]+/config\.json$")
-SAFE_DB_PATH_RE = re.compile(r"^/root/(sim|live)_bots/[a-z0-9_]+/data/[a-z0-9_]+\.db$")
+SAFE_DB_PATH_RE = re.compile(r"^/root/(sim|live)_bots/(?:[a-z0-9_]+/)?data/[a-z0-9_]+\.db$")
 SAFE_WHALE_ADDR_RE = re.compile(r"^0x[a-f0-9]{40}$")
 SETTINGS_CACHE_TTL_SEC = 45.0
 

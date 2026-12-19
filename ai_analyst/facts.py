@@ -91,6 +91,9 @@ def _enrich_db_extras(db_paths: dict[str, str]) -> dict[str, Any]:
         "crypto_feed": {},
         "sport_skips": {},
         "sport_feed": {},
+        "arb_skips": {},
+        "arb_feed": {},
+        "arb_pairs_stats": {},
         "buys_by_window": {"24h": 0, "7d": 0, "all": 0},
     }
     now_utc = datetime.now(timezone.utc)
@@ -282,6 +285,60 @@ def _enrich_db_extras(db_paths: dict[str, str]) -> dict[str, Any]:
         finally:
             conn.close()
 
+    # 4. poly_arb: skip funnel (skipped_signals), arb_pairs stats, scan summary & buys
+    arb_db_path = db_paths.get("poly_arb") or ""
+    arb_conn = _open_sqlite_ro(arb_db_path)
+    if arb_conn is not None:
+        try:
+            tbls = _get_tables(arb_conn)
+            if "skipped_signals" in tbls:
+                skips_a: dict[str, int] = {}
+                for r in arb_conn.execute(
+                    "SELECT reason, COUNT(*) AS cnt FROM skipped_signals GROUP BY reason ORDER BY cnt DESC LIMIT 12"
+                ).fetchall():
+                    skips_a[str(r["reason"])] = _si(r["cnt"])
+                extras["arb_skips"] = skips_a
+            if "trades_log" in tbls:
+                for r in arb_conn.execute("SELECT timestamp FROM trades_log WHERE action = 'BUY'").fetchall():
+                    dt = _parse_iso_utc(r["timestamp"])
+                    extras["buys_by_window"]["all"] += 1
+                    if dt and dt >= cut_7d:
+                        extras["buys_by_window"]["7d"] += 1
+                    if dt and dt >= cut_24h:
+                        extras["buys_by_window"]["24h"] += 1
+            if "arb_pairs" in tbls:
+                pr = arb_conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS total,
+                        SUM(CASE WHEN strict_entailment = 1 AND same_oracle = 1 AND confidence >= 0.95 AND active = 1 THEN 1 ELSE 0 END) AS confirmed_active,
+                        SUM(CASE WHEN strict_entailment = 0 OR same_oracle = 0 OR confidence < 0.95 THEN 1 ELSE 0 END) AS rejected_total
+                      FROM arb_pairs
+                    """
+                ).fetchone()
+                if pr:
+                    extras["arb_pairs_stats"] = {
+                        "total": _si(pr["total"]),
+                        "confirmed_active": _si(pr["confirmed_active"]),
+                        "rejected_total": _si(pr["rejected_total"]),
+                    }
+            if "bot_meta" in tbls:
+                meta = {
+                    str(r["meta_key"]): str(r["meta_value"])
+                    for r in arb_conn.execute("SELECT meta_key, meta_value FROM bot_meta").fetchall()
+                }
+                if "last_scan_summary_json" in meta:
+                    try:
+                        extras["arb_feed"] = json.loads(meta["last_scan_summary_json"])
+                    except Exception:
+                        pass
+                elif "last_scan_at" in meta:
+                    extras["arb_feed"] = {"last_scan_at": meta["last_scan_at"]}
+        except Exception:
+            pass
+        finally:
+            arb_conn.close()
+
     return extras
 
 
@@ -371,6 +428,7 @@ def build_facts_from_snapshot(
     copy_whales: list[dict[str, Any]] = []
     crypto_detail: dict[str, Any] = {}
     sport_detail: dict[str, Any] = {}
+    arb_detail: dict[str, Any] = {}
     weather_detail: dict[str, Any] = {}
     present_types: set[str] = set()
 
@@ -592,6 +650,31 @@ def build_facts_from_snapshot(
                 "skip_funnel": skips or (feed.get("skip_counts") or {}),
             }
 
+        elif bid in ("poly_arb",) or mtype == "poly_arb":
+            present_types.add("poly_arb")
+            skips = extras["arb_skips"] or {
+                str(s.get("action")): _si(s.get("count"))
+                for s in (det.get("skip_summary") or [])
+                if isinstance(s, dict)
+            }
+            feed = extras["arb_feed"] or det.get("last_scan_summary") or {}
+            pairs_stats = extras["arb_pairs_stats"] or det.get("arb_pairs_stats") or {}
+            arb_detail = {
+                "open_positions_count": _si(m.get("open_positions_count")),
+                "closed_positions_count": w_all["closed_trades"],
+                "pairs_stats": pairs_stats,
+                "scan_status": {
+                    "status": feed.get("status"),
+                    "events_scanned": feed.get("events_scanned"),
+                    "negrisk_valid_complete": feed.get("negrisk_valid_complete"),
+                    "pairs_confirmed_active": feed.get("pairs_confirmed_active"),
+                    "window_closed_recheck": feed.get("window_closed_recheck"),
+                    "vertex_calls_today": feed.get("vertex_calls_today"),
+                    "scanned_at": feed.get("scanned_at"),
+                },
+                "skip_funnel": skips,
+            }
+
     init_total = _sf(summary.get("initial_balance_usd"), sum(s["initial_deposit_usd"] for s in strategies_summary))
     realized_total = _sf(summary.get("realized_pnl_usd"), sum(s["realized_pnl_usd"] for s in strategies_summary))
     unreal_total = _sf(summary.get("unrealized_pnl_usd"), sum(s["unrealized_pnl_usd"] for s in strategies_summary))
@@ -670,6 +753,8 @@ def build_facts_from_snapshot(
         facts_out["crypto_analytics"] = crypto_detail
     if "poly_sport" in present_types:
         facts_out["sport_analytics"] = sport_detail
+    if "poly_arb" in present_types:
+        facts_out["arb_analytics"] = arb_detail
     facts_out["recent_25_closed"] = all_closed_sorted[:25]
     facts_out["top_10_open_movers"] = top_10_open[:10]
     return facts_out

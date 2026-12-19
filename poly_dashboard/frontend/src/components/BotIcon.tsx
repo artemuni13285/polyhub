@@ -1,5 +1,5 @@
 import React from 'react';
-import { ChartCandlestick, CloudSun, Cpu, Radar, Trophy, Users, Zap } from 'lucide-react';
+import { ChartCandlestick, CloudSun, Cpu, Radar, Scale, Trophy, Users, Zap } from 'lucide-react';
 
 interface BotIconProps {
   icon: string;
@@ -21,7 +21,9 @@ export const BotIcon: React.FC<BotIconProps> = ({ icon, color, size = 'md' }) =>
           ? ChartCandlestick
           : icon === 'trophy'
             ? Trophy
-            : icon === 'zap'
+            : icon === 'scale'
+              ? Scale
+              : icon === 'zap'
             ? Zap
             : icon === 'radar'
               ? Radar

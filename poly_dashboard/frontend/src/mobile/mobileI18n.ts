@@ -94,6 +94,10 @@ export interface MobileStrings {
     weatherHorizons: string;
     calibratedAirports: string;
     cryptoAssets: string;
+    arbPairsSummary: string;
+    arbConfirmedShort: string;
+    arbRejectedShort: string;
+    arbNegRiskShort: string;
     vertexToday: string;
   };
   deals: {
@@ -260,6 +264,10 @@ const RU_MOBILE: MobileStrings = {
     weatherHorizons: 'Горизонты позиций',
     calibratedAirports: 'Калибровка аэропортов',
     cryptoAssets: 'Экспозиция по активам',
+    arbPairsSummary: 'Логические пары (Vertex AI) и NegRisk',
+    arbConfirmedShort: 'Подтверждено пар',
+    arbRejectedShort: 'Отклонено пар',
+    arbNegRiskShort: 'NegRisk бакеты',
     vertexToday: 'Vertex AI сегодня',
   },
   deals: {
@@ -438,6 +446,10 @@ const EN_MOBILE: MobileStrings = {
     weatherHorizons: 'Position horizons',
     calibratedAirports: 'Calibrated airports',
     cryptoAssets: 'Asset exposure',
+    arbPairsSummary: 'Logical Pairs (Vertex AI) & NegRisk',
+    arbConfirmedShort: 'Confirmed pairs',
+    arbRejectedShort: 'Rejected pairs',
+    arbNegRiskShort: 'NegRisk baskets',
     vertexToday: 'Vertex AI today',
   },
   deals: {

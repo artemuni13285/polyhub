@@ -187,6 +187,12 @@ export interface PositionItem {
   sharp_decimal_odds?: number;
   overround?: number;
   fair_prob?: number;
+  arb_group_id?: string;
+  arb_group_key?: string;
+  strategy_kind?: string;
+  leg_index?: number;
+  legs_total?: number;
+  event_title?: string;
   entry_cost_usd?: number;
   payout_usd?: number | null;
   realized_pnl_usd?: number | null;
@@ -369,6 +375,30 @@ export interface CryptoAssetExposure {
   feed_ok: boolean | null;
 }
 
+export interface ArbPairItem {
+  id: number;
+  pair_key: string;
+  question_a: string;
+  question_b: string;
+  relation_type: 'IMPLICATION_A_TO_B' | 'IMPLICATION_B_TO_A' | 'MUTEX' | 'NONE' | string;
+  strict_entailment: boolean;
+  same_oracle: boolean;
+  confidence: number;
+  reason: string;
+  model_name: string;
+  verified_at: string | null;
+  active: boolean;
+  end_date_a: string | null;
+  end_date_b: string | null;
+}
+
+export interface ArbPairsStats {
+  total: number;
+  confirmed_active: number;
+  confirmed_total: number;
+  rejected_total: number;
+}
+
 export interface ArchivedBotSummary {
   id: string;
   name: string;
@@ -393,7 +423,7 @@ export interface BotData {
   name: string;
   subtitle: string;
   strategy_type: string;
-  module_type: 'poly_copy' | 'poly_weather' | 'poly_crypto' | 'poly_sport' | 'poly_news' | string;
+  module_type: 'poly_copy' | 'poly_weather' | 'poly_crypto' | 'poly_sport' | 'poly_arb' | 'poly_news' | string;
   icon: string;
   accent_color: string;
   db_path: string;

@@ -16,6 +16,8 @@ import { fetchBotSettings, toggleCopyWhale, updateBotSettings } from '../api';
 import { BotIcon } from '../components/BotIcon';
 import { useI18n } from '../i18n';
 import type {
+  ArbPairItem,
+  ArbPairsStats,
   BotData,
   BotSettingField,
   BotSettingsPayload,
@@ -692,6 +694,9 @@ export const MobileStrategyDetailScreen: React.FC<MobileStrategyDetailScreenProp
   const [techOpen, setTechOpen] = useState(false);
 
   const isCopyBot = bot.module_type === 'poly_copy';
+  const supportsSettings = ['poly_weather', 'poly_copy', 'poly_crypto', 'poly_sport', 'poly_news'].includes(
+    bot.module_type
+  );
 
   useEffect(() => {
     setSubTab('positions');
@@ -749,7 +754,7 @@ export const MobileStrategyDetailScreen: React.FC<MobileStrategyDetailScreenProp
     { key: 'positions', label: ms.strategy.tabPositions },
     { key: 'metrics', label: ms.strategy.tabMetrics },
     ...(isCopyBot ? [{ key: 'whales' as const, label: ms.strategy.tabWhales }] : []),
-    { key: 'limits', label: ms.strategy.tabLimits },
+    ...(supportsSettings ? [{ key: 'limits' as const, label: ms.strategy.tabLimits }] : []),
   ];
 
   // Technical details (tucked in collapsible accordion)
@@ -772,6 +777,9 @@ export const MobileStrategyDetailScreen: React.FC<MobileStrategyDetailScreenProp
 
   const stationBias = bot.details?.station_bias as StationBiasPayload | undefined;
   const cryptoAssets = (bot.details?.asset_exposure || []) as CryptoAssetExposure[];
+  const arbPairsStats = bot.details?.arb_pairs_stats as ArbPairsStats | undefined;
+  const arbPairs = (bot.details?.arb_pairs || []) as ArbPairItem[];
+  const arbScanSummary = (bot.details?.last_scan_summary || {}) as Record<string, any>;
 
   return (
     <div data-testid={`mobile-strategy-detail-${bot.id}`} className="space-y-3.5">
@@ -881,7 +889,7 @@ export const MobileStrategyDetailScreen: React.FC<MobileStrategyDetailScreenProp
       <div
         role="tablist"
         className={`m-segment w-full grid text-xs ${
-          tabs.length === 4 ? 'grid-cols-4' : 'grid-cols-3'
+          tabs.length === 4 ? 'grid-cols-4' : tabs.length === 3 ? 'grid-cols-3' : 'grid-cols-2'
         }`}
       >
         {tabs.map((tab) => (
@@ -1217,6 +1225,79 @@ export const MobileStrategyDetailScreen: React.FC<MobileStrategyDetailScreenProp
                   </div>
                 </div>
               ))}
+            </div>
+          )}
+
+          {bot.module_type === 'poly_arb' && (
+            <div data-testid="mobile-arb-metrics" className="space-y-3 tabular-nums">
+              <div className="m-card-sm p-4 space-y-2.5">
+                <div className="text-xs font-bold">{ms.strategy.arbPairsSummary}</div>
+                <div className="grid grid-cols-3 gap-2 text-xs">
+                  <div className="m-tile p-2.5">
+                    <div className="text-[10px] m-text-muted">{ms.strategy.arbNegRiskShort}</div>
+                    <div className="font-bold mt-0.5 text-teal-500">
+                      {fmtInt(Number(arbScanSummary.negrisk_valid_complete || 0))}
+                    </div>
+                  </div>
+                  <div className="m-tile p-2.5">
+                    <div className="text-[10px] m-text-muted">{ms.strategy.arbConfirmedShort}</div>
+                    <div className="font-bold mt-0.5 m-text-pos">
+                      {fmtInt(arbPairsStats?.confirmed_active ?? 0)}
+                    </div>
+                  </div>
+                  <div className="m-tile p-2.5">
+                    <div className="text-[10px] m-text-muted">{ms.strategy.arbRejectedShort}</div>
+                    <div className="font-bold mt-0.5 m-text-sec">
+                      {fmtInt(arbPairsStats?.rejected_total ?? 0)}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {skipSummary.length > 0 && (
+                <div className="m-card-sm p-4 space-y-2">
+                  <div className="text-xs font-bold">{ms.strategy.skipsSummary}</div>
+                  {skipSummary.slice(0, 6).map((item) => (
+                    <div key={item.action} className="flex items-center justify-between gap-2 text-xs">
+                      <span className="m-text-sec truncate">{humanActionLabel(item.action, t)}</span>
+                      <span className="font-semibold shrink-0">
+                        {fmtInt(item.count)} ({item.pct.toFixed(0)}%)
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {arbPairs.length > 0 && (
+                <div className="m-card-sm p-4 space-y-2.5">
+                  <div className="text-xs font-bold">
+                    {t.botDetail.arbPairsTitle} ({arbPairsStats?.total ?? arbPairs.length})
+                  </div>
+                  <div className="space-y-2">
+                    {arbPairs.slice(0, 8).map((pair) => {
+                      const isOk = pair.strict_entailment && pair.same_oracle && pair.confidence >= 0.95;
+                      return (
+                        <div key={pair.id} className="m-tile p-3 space-y-1 text-[11.5px]">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-teal-500">
+                              {pair.relation_type === 'IMPLICATION_A_TO_B'
+                                ? 'A ⇒ B'
+                                : pair.relation_type === 'IMPLICATION_B_TO_A'
+                                  ? 'B ⇒ A'
+                                  : pair.relation_type}
+                            </span>
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${isOk ? 'm-pill-pos' : 'm-pill-neutral'}`}>
+                              {isOk ? `${(pair.confidence * 100).toFixed(0)}%` : t.botDetail.arbPairRejected}
+                            </span>
+                          </div>
+                          <div className="line-clamp-1 font-medium">A: {pair.question_a}</div>
+                          <div className="line-clamp-1 m-text-sec">B: {pair.question_b}</div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>

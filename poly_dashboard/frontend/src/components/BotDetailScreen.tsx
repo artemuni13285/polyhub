@@ -22,6 +22,8 @@ import {
 } from 'lucide-react';
 import { useI18n } from '../i18n';
 import type {
+  ArbPairItem,
+  ArbPairsStats,
   BotData,
   ContourEnv,
   CryptoAssetExposure,
@@ -591,8 +593,11 @@ export const BotDetailScreen: React.FC<BotDetailScreenProps> = ({
           {bot.module_type === 'poly_sport' && (
             <PolySportModule bot={bot} nowMs={countdownNowMs} />
           )}
+          {bot.module_type === 'poly_arb' && (
+            <PolyArbModule bot={bot} nowMs={countdownNowMs} />
+          )}
           {bot.module_type === 'poly_news' && <PolyNewsModule bot={bot} nowMs={countdownNowMs} />}
-          {!['poly_copy', 'poly_weather', 'poly_crypto', 'poly_sport', 'poly_news'].includes(
+          {!['poly_copy', 'poly_weather', 'poly_crypto', 'poly_sport', 'poly_arb', 'poly_news'].includes(
             bot.module_type
           ) && <GenericBotModule bot={bot} nowMs={countdownNowMs} />}
         </>
@@ -2287,6 +2292,539 @@ const PolySportModule: React.FC<{ bot: BotData; nowMs: number }> = ({ bot, nowMs
                   </td>
                 </tr>
               </tfoot>
+            </table>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+};
+
+/* 2D. POLY_ARB MODULE (Cross-Market Implication Pairs + NegRisk Baskets) */
+
+const PolyArbModule: React.FC<{ bot: BotData; nowMs: number }> = ({ bot, nowMs }) => {
+  const { t, tzShort } = useI18n();
+  const meta: Record<string, string> = bot.details?.meta || {};
+  const scanSummary: Record<string, any> = bot.details?.last_scan_summary || {};
+  const skipSummary: SkipSummaryItem[] = bot.details?.skip_summary || [];
+  const totalSkips: number = bot.details?.total_skips || 0;
+  const pairsStats: ArbPairsStats = bot.details?.arb_pairs_stats || {
+    total: 0,
+    confirmed_active: 0,
+    confirmed_total: 0,
+    rejected_total: 0,
+  };
+  const arbPairs: ArbPairItem[] = bot.details?.arb_pairs || [];
+  const arbTradesLog = (bot.details?.trades_log || []) as Array<Record<string, unknown>>;
+
+  const [posTab, setPosTab] = useState<'open' | 'closed'>('open');
+  const [settlementSort, setSettlementSort] = useState<'asc' | 'desc'>('asc');
+  const [skipsExpanded, setSkipsExpanded] = useState(true);
+  const [pairFilter, setPairFilter] = useState<'all' | 'confirmed' | 'rejected'>('all');
+
+  const openSortedPositions = useMemo(
+    () =>
+      [...bot.open_positions].sort((a, b) =>
+        comparePositionsBySettlement(a, b, nowMs, settlementSort)
+      ),
+    [bot.open_positions, nowMs, settlementSort]
+  );
+
+  const closedResolved = useMemo(
+    () => resolveClosedPositions(bot.closed_positions, arbTradesLog),
+    [bot.closed_positions, arbTradesLog]
+  );
+
+  const filteredPairs = useMemo(() => {
+    return arbPairs.filter((p) => {
+      const ok = p.strict_entailment && p.same_oracle && p.confidence >= 0.95;
+      if (pairFilter === 'confirmed') return ok;
+      if (pairFilter === 'rejected') return !ok;
+      return true;
+    });
+  }, [arbPairs, pairFilter]);
+
+  const relLabel = (rel: string): string => {
+    if (rel === 'IMPLICATION_A_TO_B') return 'A ⇒ B';
+    if (rel === 'IMPLICATION_B_TO_A') return 'B ⇒ A';
+    if (rel === 'MUTEX') return 'MUTEX (A ⊥ B)';
+    return 'NONE';
+  };
+
+  const stratBadge = (kind?: string): string => {
+    const k = String(kind || '').toUpperCase();
+    if (k === 'IMPLICATION_PAIR') return 'A ⇒ B';
+    if (k === 'MUTEX_PAIR') return 'MUTEX';
+    return 'NEGRISK';
+  };
+
+  const windowClosedCount = Number(bot.action_counts?.SKIP_WINDOW_CLOSED || 0);
+
+  return (
+    <div data-testid="poly-arb-module" className="space-y-6">
+      {/* 1. Arbitrage Detectors & Vertex AI Telemetry Card */}
+      <div className="glass-card p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+            {t.botDetail.arbScanTitle}
+          </h3>
+          <div className="flex items-center gap-2.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+            {bot.details?.accounting_ok !== false && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25 font-semibold text-[10px]">
+                accounting_ok
+              </span>
+            )}
+            {meta.last_scan_at && (
+              <span>
+                {t.botDetail.lastScan}: {fmtTimestamp(meta.last_scan_at)}
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 tabular-nums">
+          <div className="p-3.5 rounded-2xl bg-white/50 dark:bg-white/[0.045] border border-white/75 dark:border-white/10">
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+              {t.botDetail.arbNegRiskBaskets}
+            </div>
+            <div className="text-lg font-bold text-teal-600 dark:text-teal-300 mt-1">
+              {fmtInt(Number(scanSummary.negrisk_valid_complete || 0))}
+            </div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+              Events: {fmtInt(Number(scanSummary.events_scanned || 0))} · NegRisk:{' '}
+              {fmtInt(Number(scanSummary.negrisk_events || 0))}
+            </div>
+          </div>
+
+          <div className="p-3.5 rounded-2xl bg-white/50 dark:bg-white/[0.045] border border-white/75 dark:border-white/10">
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+              {t.botDetail.arbConfirmedPairs}
+            </div>
+            <div className="text-lg font-bold text-emerald-600 dark:text-emerald-400 mt-1">
+              {fmtInt(pairsStats.confirmed_active)}{' '}
+              <span className="text-xs font-normal text-slate-400">
+                / {fmtInt(pairsStats.total)}
+              </span>
+            </div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+              {t.botDetail.arbPairRejected}: {fmtInt(pairsStats.rejected_total)}
+            </div>
+          </div>
+
+          <div className="p-3.5 rounded-2xl bg-white/50 dark:bg-white/[0.045] border border-white/75 dark:border-white/10">
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+              {t.botDetail.arbWindowClosed}
+            </div>
+            <div className="text-lg font-bold text-slate-900 dark:text-white mt-1">
+              {fmtInt(windowClosedCount)}
+            </div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+              SKIP_WINDOW_CLOSED · 3.0s
+            </div>
+          </div>
+
+          <div className="p-3.5 rounded-2xl bg-white/50 dark:bg-white/[0.045] border border-white/75 dark:border-white/10">
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+              {t.botDetail.arbVertexBudget}
+            </div>
+            <div className="text-lg font-bold text-slate-900 dark:text-white mt-1">
+              {fmtInt(Number(scanSummary.vertex_calls_today ?? meta.vertex_calls_today ?? 0))}{' '}
+              <span className="text-xs font-normal text-slate-400">
+                / {fmtInt(Number(scanSummary.vertex_daily_limit || 180))}
+              </span>
+            </div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 font-mono truncate">
+              {String(scanSummary.vertex_model || 'gemini-3-flash-preview')}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* 2. Skip Funnel (SKIP_WINDOW_CLOSED, SKIP_EDGE, SKIP_LIQUIDITY, SKIP_VERTEX_REJECTED) */}
+      <section className="glass-card overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setSkipsExpanded((v) => !v)}
+          className="w-full px-5 py-3.5 flex items-center justify-between gap-3 hover:bg-white/40 dark:hover:bg-white/[0.03] transition-colors text-left focus:outline-none"
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="h-8 w-8 rounded-xl bg-teal-500/15 border border-teal-400/30 text-teal-600 dark:text-teal-300 flex items-center justify-center shrink-0">
+              <ShieldCheck size={16} />
+            </div>
+            <div className="min-w-0">
+              <div className="text-sm font-bold text-slate-900 dark:text-white flex flex-wrap items-center gap-x-1.5 tabular-nums">
+                <span>{t.financials.capitalProtectionTitle}</span>
+                <span className="text-slate-400 font-normal">·</span>
+                <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
+                  {t.financials.filteredOutPrefix}{' '}
+                  <strong className="text-slate-900 dark:text-white">{fmtInt(totalSkips)}</strong>{' '}
+                  {t.financials.riskyMarketsSuffix}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-600 dark:text-sky-300 shrink-0">
+            <span>
+              {skipsExpanded ? t.financials.collapseDetails : t.financials.expandDetails}
+            </span>
+            {skipsExpanded ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+          </span>
+        </button>
+
+        {skipsExpanded && (
+          <div className="px-5 pb-5 pt-2 border-t border-slate-200/60 dark:border-white/10">
+            {skipSummary.length === 0 ? (
+              <p className="text-xs text-slate-500 py-3">{t.botDetail.noSkips}</p>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 tabular-nums">
+                {skipSummary.map((item) => (
+                  <div
+                    key={item.action}
+                    className="p-3.5 rounded-2xl bg-white/50 dark:bg-white/[0.04] border border-white/75 dark:border-white/10 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span
+                        className={`px-2 py-0.5 rounded-md text-[11px] font-semibold ${actionBadgeClass(
+                          item.action
+                        )}`}
+                      >
+                        {humanActionLabel(item.action, t)}
+                      </span>
+                      <span className="text-slate-700 dark:text-slate-200 font-semibold">
+                        {fmtInt(item.count)}{' '}
+                        <span className="text-slate-400 font-normal">
+                          ({item.pct.toFixed(1)}%)
+                        </span>
+                      </span>
+                    </div>
+                    <div className="h-1.5 rounded-full bg-slate-200/80 dark:bg-white/10 overflow-hidden">
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-teal-500 to-cyan-400"
+                        style={{ width: `${Math.max(2, item.pct)}%` }}
+                      />
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                      {humanSkipDescription(item.action, t)}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* 3. Verified Logical Pairs Table (`arb_pairs`) */}
+      <section className="glass-card overflow-hidden">
+        <div className="p-5 border-b border-slate-200/60 dark:border-white/10 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-base font-bold text-slate-900 dark:text-white">
+              {t.botDetail.arbPairsTitle} ({pairsStats.total})
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              {t.botDetail.arbPairsSubtitle}
+            </p>
+          </div>
+          <div className="flex items-center p-1 rounded-xl bg-slate-200/55 dark:bg-white/[0.06] border border-white/70 dark:border-white/10 text-xs">
+            {(
+              [
+                { key: 'all', label: `${t.table.all} (${arbPairs.length})` },
+                { key: 'confirmed', label: `${t.botDetail.arbPairConfirmed} (${pairsStats.confirmed_total})` },
+                { key: 'rejected', label: `${t.botDetail.arbPairRejected} (${pairsStats.rejected_total})` },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.key}
+                type="button"
+                onClick={() => setPairFilter(opt.key)}
+                className={`px-3 py-1 rounded-lg font-medium focus:outline-none ${
+                  pairFilter === opt.key
+                    ? 'bg-white dark:bg-teal-600 text-slate-900 dark:text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {filteredPairs.length === 0 ? (
+          <div className="py-8 px-5 text-center text-xs text-slate-500 dark:text-slate-400">
+            {t.botDetail.arbNoPairs}
+          </div>
+        ) : (
+          <div className="overflow-x-auto max-h-[380px] overflow-y-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-slate-200/60 dark:border-white/10 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 bg-white/30 dark:bg-white/[0.03]">
+                  <th className="py-3 px-4">{t.botDetail.arbColPair}</th>
+                  <th className="py-3 px-3 whitespace-nowrap">{t.botDetail.arbColRelation}</th>
+                  <th className="py-3 px-3 text-right whitespace-nowrap">{t.botDetail.arbColConfidence}</th>
+                  <th className="py-3 px-4 text-right whitespace-nowrap">{t.botDetail.arbColStatus}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200/50 dark:divide-white/[0.07] tabular-nums">
+                {filteredPairs.map((pair) => {
+                  const isOk = pair.strict_entailment && pair.same_oracle && pair.confidence >= 0.95;
+                  return (
+                    <tr key={pair.id} className="hover:bg-white/45 dark:hover:bg-white/[0.04]">
+                      <td className="py-3 px-4 max-w-[460px]">
+                        <div className="font-medium text-slate-900 dark:text-slate-100 leading-snug">
+                          <span className="text-[10px] font-bold text-teal-600 dark:text-teal-300 mr-1.5">A</span>
+                          {pair.question_a}
+                        </div>
+                        <div className="text-slate-700 dark:text-slate-300 leading-snug mt-0.5">
+                          <span className="text-[10px] font-bold text-sky-600 dark:text-sky-300 mr-1.5">B</span>
+                          {pair.question_b}
+                        </div>
+                        {pair.reason && (
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 line-clamp-2">
+                            {pair.reason}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <span className="inline-flex px-2 py-0.5 rounded-md text-[11px] font-semibold bg-teal-500/15 text-teal-700 dark:text-teal-300 border border-teal-400/25">
+                          {relLabel(pair.relation_type)}
+                        </span>
+                      </td>
+                      <td className="py-3 px-3 text-right whitespace-nowrap font-semibold text-slate-800 dark:text-slate-100">
+                        {(pair.confidence * 100).toFixed(0)}%
+                      </td>
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <span
+                          className={`inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+                            isOk
+                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+                              : 'bg-slate-500/15 text-slate-600 dark:text-slate-300 border-slate-500/25'
+                          }`}
+                        >
+                          {isOk ? t.botDetail.arbPairConfirmed : t.botDetail.arbPairRejected}
+                        </span>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* 4. Arbitrage Positions / Legs Table (Open / Closed) */}
+      <section className="glass-card overflow-hidden">
+        <div className="p-5 border-b border-slate-200/60 dark:border-white/10 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-base font-bold text-slate-900 dark:text-white">
+              {t.botDetail.arbPosTitle}
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              {t.botDetail.arbPosSubtitle}
+            </p>
+          </div>
+          <div className="flex items-center p-1 rounded-xl bg-slate-200/55 dark:bg-white/[0.06] border border-white/70 dark:border-white/10 text-xs">
+            <button
+              type="button"
+              onClick={() => setPosTab('open')}
+              className={`px-3 py-1 rounded-lg font-medium focus:outline-none ${
+                posTab === 'open'
+                  ? 'bg-white dark:bg-teal-600 text-slate-900 dark:text-white shadow-sm'
+                  : 'text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              {t.botDetail.openTab} ({bot.open_positions.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setPosTab('closed')}
+              className={`px-3 py-1 rounded-lg font-medium focus:outline-none ${
+                posTab === 'closed'
+                  ? 'bg-white dark:bg-teal-600 text-slate-900 dark:text-white shadow-sm'
+                  : 'text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              {t.botDetail.closedTab} ({bot.closed_positions.length})
+            </button>
+          </div>
+        </div>
+
+        {(posTab === 'open' ? openSortedPositions.length : closedResolved.rows.length) === 0 ? (
+          <div className="py-10 text-center text-sm text-slate-500 dark:text-slate-400">
+            {posTab === 'open' ? t.table.emptyNoDeals : t.botDetail.noClosed}
+          </div>
+        ) : posTab === 'open' ? (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-slate-200/60 dark:border-white/10 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 bg-white/30 dark:bg-white/[0.03]">
+                  <th className="py-3 px-4">{t.botDetail.arbColStrategyGroup}</th>
+                  <th className="py-3 px-3">{t.table.colOutcome}</th>
+                  <th className="py-3 px-3 text-right">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSettlementSort((prev) => (prev === 'asc' ? 'desc' : 'asc'))
+                      }
+                      className="inline-flex items-center gap-1 uppercase tracking-wider font-semibold text-blue-600 dark:text-sky-300 hover:text-blue-500 focus:outline-none"
+                    >
+                      <span>
+                        {t.time.settlementColumn} ({tzShort})
+                      </span>
+                      {settlementSort === 'asc' ? <ArrowUp size={12} /> : <ArrowDown size={12} />}
+                    </button>
+                  </th>
+                  <th className="py-3 px-3 text-right">{t.table.colPrice}</th>
+                  <th className="py-3 px-3 text-right">{t.botDetail.colEdge}</th>
+                  <th className="py-3 px-3 text-right">{t.table.colAmount}</th>
+                  <th className="py-3 px-3 text-right">{t.table.colValuation}</th>
+                  <th className="py-3 px-4 text-right">{t.table.colForecast}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200/50 dark:divide-white/[0.07] tabular-nums">
+                {openSortedPositions.map((p) => (
+                  <tr key={p.id} className="hover:bg-white/45 dark:hover:bg-white/[0.04]">
+                    <td className="py-3 px-4">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="px-1.5 py-0.5 rounded bg-teal-500/15 text-teal-700 dark:text-teal-300 border border-teal-400/25 text-[10px] font-bold">
+                          {stratBadge(p.strategy_kind)}
+                        </span>
+                        {p.legs_total && (
+                          <span className="text-[10px] font-mono text-slate-400">
+                            #{(p.leg_index ?? 0) + 1}/{p.legs_total}
+                          </span>
+                        )}
+                        <span className="font-semibold text-slate-900 dark:text-white">
+                          {p.question || p.market_label}
+                        </span>
+                      </div>
+                      {p.arb_group_id && (
+                        <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+                          {p.arb_group_id}
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-3 px-3 whitespace-nowrap">
+                      <span
+                        className={`inline-flex px-2 py-0.5 rounded-md text-[11px] font-semibold ${outcomeBadgeClass(
+                          p.outcome
+                        )}`}
+                      >
+                        {p.outcome}
+                      </span>
+                    </td>
+                    <td className="py-3 px-3 text-right whitespace-nowrap">
+                      <SettlementCell pos={p} nowMs={nowMs} />
+                    </td>
+                    <td className="py-3 px-3 text-right whitespace-nowrap">
+                      <div>{fmtPrice(p.entry_vwap)}</div>
+                      {p.mtm_price !== undefined && (
+                        <div className="text-[10px] text-slate-400">
+                          → {fmtPrice(p.mtm_price)}
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-3 px-3 text-right whitespace-nowrap font-semibold text-emerald-600 dark:text-emerald-400">
+                      {p.edge_at_entry !== undefined ? `+${(p.edge_at_entry * 100).toFixed(2)}%` : '—'}
+                    </td>
+                    <td className="py-3 px-3 text-right whitespace-nowrap font-medium text-slate-800 dark:text-slate-100">
+                      {fmtUsd(p.cost_usd)}
+                    </td>
+                    <td className="py-3 px-3 text-right whitespace-nowrap">
+                      <div className="font-medium text-slate-800 dark:text-slate-100">
+                        {fmtUsd(p.mtm_value_usd ?? p.cost_usd)}
+                      </div>
+                      <div className={`text-[11px] font-semibold ${pnlColorClass(p.unrealized_pnl_usd)}`}>
+                        {fmtSignedUsd(p.unrealized_pnl_usd)}
+                      </div>
+                    </td>
+                    <td className="py-3 px-4 text-right whitespace-nowrap">
+                      <div className="font-bold text-emerald-600 dark:text-emerald-400">
+                        {fmtSignedUsd(p.win_potential?.net_profit_usd)}
+                      </div>
+                      <div className="text-[10px] text-slate-500">
+                        {t.table.revenuePrefix} {fmtUsd(p.win_potential?.payout_usd)}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-slate-200/60 dark:border-white/10 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 bg-white/30 dark:bg-white/[0.03]">
+                  <th className="py-3 px-4">{t.botDetail.arbColStrategyGroup}</th>
+                  <th className="py-3 px-3">{t.table.colOutcome}</th>
+                  <th className="py-3 px-3 text-right">{t.botDetail.colEdge}</th>
+                  <th className="py-3 px-3 text-right">{t.table.colAmount}</th>
+                  <th className="py-3 px-3 text-right">{t.botDetail.colStatus}</th>
+                  <th className="py-3 px-3 text-right">{t.botDetail.colPayout}</th>
+                  <th className="py-3 px-4 text-right">{t.botDetail.colFactPnl}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200/50 dark:divide-white/[0.07] tabular-nums">
+                {closedResolved.rows.map((row) => {
+                  const p = row.position;
+                  return (
+                    <tr key={p.id} className="hover:bg-white/45 dark:hover:bg-white/[0.04]">
+                      <td className="py-3 px-4 font-semibold text-slate-900 dark:text-white">
+                        <span className="px-1.5 py-0.5 rounded bg-teal-500/15 text-teal-700 dark:text-teal-300 border border-teal-400/25 text-[10px] font-bold mr-1.5">
+                          {stratBadge(p.strategy_kind)}
+                        </span>
+                        {p.question || p.market_label}
+                      </td>
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <span
+                          className={`inline-flex px-2 py-0.5 rounded-md text-[11px] font-semibold ${outcomeBadgeClass(
+                            p.outcome
+                          )}`}
+                        >
+                          {p.outcome}
+                        </span>
+                      </td>
+                      <td className="py-3 px-3 text-right whitespace-nowrap">
+                        {p.edge_at_entry !== undefined ? `+${(p.edge_at_entry * 100).toFixed(2)}%` : '—'}
+                      </td>
+                      <td className="py-3 px-3 text-right whitespace-nowrap font-medium text-slate-800 dark:text-slate-100">
+                        {fmtUsd(row.costUsd)}
+                      </td>
+                      <td className="py-3 px-3 text-right whitespace-nowrap">
+                        <div className="flex flex-col items-end gap-0.5">
+                          <ClosedStatusBadge kind={row.kind} />
+                          {p.closed_at && (
+                            <span className="text-[10px] text-slate-400">
+                              {fmtTimestamp(p.closed_at)}
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="py-3 px-3 text-right whitespace-nowrap font-semibold text-slate-900 dark:text-white">
+                        {row.payoutUsd !== null ? fmtUsd(row.payoutUsd) : '—'}
+                      </td>
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        {row.realizedPnlUsd !== null ? (
+                          <>
+                            <div className={`font-bold ${pnlColorClass(row.realizedPnlUsd)}`}>
+                              {fmtSignedUsd(row.realizedPnlUsd)}
+                            </div>
+                            {row.roiPct !== null && (
+                              <div className={`text-[10px] ${pnlColorClass(row.realizedPnlUsd)}`}>
+                                ({fmtSignedPct(row.roiPct)})
+                              </div>
+                            )}
+                          </>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
             </table>
           </div>
         )}

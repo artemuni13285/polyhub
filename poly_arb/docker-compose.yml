@@ -1,0 +1,18 @@
+services:
+  poly_arb:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: sim_poly_arb
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - /root/sim_bots/data:/app/data
+      - ./config.json:/app/config.json:ro
+      - /root/sim_bots/secrets/vertex_sa.json:/app/secrets/vertex_sa.json:ro
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"

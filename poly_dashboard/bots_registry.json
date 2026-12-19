@@ -75,6 +75,23 @@
       }
     },
     {
+      "id": "poly_arb",
+      "env": "paper",
+      "name": "Арбитраж",
+      "subtitle": "Логические пары и NegRisk",
+      "strategy_type": "Cross-Market Arb",
+      "module_type": "poly_arb",
+      "icon": "scale",
+      "accent_color": "#14b8a6",
+      "db_path": "/root/sim_bots/data/sim_arb.db",
+      "container_name": "sim_poly_arb",
+      "enabled": true,
+      "archived": false,
+      "extra_files": {
+        "config_path": "/root/sim_bots/poly_arb/config.json"
+      }
+    },
+    {
       "id": "poly_news",
       "env": "paper",
       "name": "Снайпер новостей",

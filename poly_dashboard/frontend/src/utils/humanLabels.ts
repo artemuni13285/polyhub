@@ -10,6 +10,8 @@ export function humanActionLabel(action: string | null | undefined, t: Translati
       return m.resolve;
     case 'TAKE_PROFIT':
       return m.takeProfit;
+    case 'ARB_EARLY_EXIT':
+      return m.arbEarlyExit;
     case 'SELL':
       return m.sell;
     case 'SKIP_SPREAD':
@@ -62,6 +64,10 @@ export function humanActionLabel(action: string | null | undefined, t: Translati
       return m.skipHighVig;
     case 'SKIP_CROSS_BOT_OPPOSITE':
       return m.skipCrossBotOpposite;
+    case 'SKIP_WINDOW_CLOSED':
+      return m.skipWindowClosed;
+    case 'SKIP_VERTEX_REJECTED':
+      return m.skipVertexRejected;
     default:
       if (a.startsWith('SKIP_')) return m.skipGeneric;
       return action || '—';
@@ -122,13 +128,17 @@ export function humanSkipDescription(action: string | null | undefined, t: Trans
       return d.highVig;
     case 'SKIP_CROSS_BOT_OPPOSITE':
       return d.crossBotOpposite;
+    case 'SKIP_WINDOW_CLOSED':
+      return d.windowClosed;
+    case 'SKIP_VERTEX_REJECTED':
+      return d.vertexRejected;
     default:
       return d.generic;
   }
 }
 
 const RAW_TECH_RE =
-  /(?:bias=|sig_eff=|spr=|depth3c=|levels=|whale_usd=|resolved_binary|gamma_closed|stage1_rejected|horizon_rejected|skeptic_hard_block|skeptic_rejected|manual_horizon_cleanup|slippage_exceeded|insufficient_liquidity|post_delay_|spread=|days_to_resolution=|opposite_position_open|cross_bot_opposite|whale_open_cap|spot=|fwd=|iv=|depth=|hours_to_expiry=|days_to_expiry=|feed_divergence=|barrier_up=|barrier_down=|exposure=|short_term_or_up_down|non_spot_price_topic|unrecognized_question|iv_out_of_bounds|target_T=|best_ask=|edge=|empty_asks|missing_or_invalid_end_date|percentage_market|multi_asset_|overround=|pre_match_window|ambiguous_sharp_match|suspect_edge=|book=|odds=|fair=)/i;
+  /(?:bias=|sig_eff=|spr=|depth3c=|levels=|whale_usd=|resolved_binary|gamma_closed|stage1_rejected|horizon_rejected|skeptic_hard_block|skeptic_rejected|manual_horizon_cleanup|slippage_exceeded|insufficient_liquidity|post_delay_|spread=|days_to_resolution=|opposite_position_open|cross_bot_opposite|whale_open_cap|spot=|fwd=|iv=|depth=|hours_to_expiry=|days_to_expiry=|feed_divergence=|barrier_up=|barrier_down=|exposure=|short_term_or_up_down|non_spot_price_topic|unrecognized_question|iv_out_of_bounds|target_T=|best_ask=|edge=|empty_asks|missing_or_invalid_end_date|percentage_market|multi_asset_|overround=|pre_match_window|ambiguous_sharp_match|suspect_edge=|book=|odds=|fair=|recheck_3s|set_cost=|top_cost=|thin_book|group=arb_|ARB_EARLY_EXIT)/i;
 
 export interface HumanizedNote {
   summary: string;
@@ -166,7 +176,7 @@ export function humanizeEventNote(
     return { summary, techDetails: raw || null };
   }
 
-  if (a === 'TAKE_PROFIT') {
+  if (a === 'TAKE_PROFIT' || a === 'ARB_EARLY_EXIT') {
     return { summary: t.actions.noteTakeProfit, techDetails: raw || null };
   }
 

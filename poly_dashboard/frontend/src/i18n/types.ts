@@ -53,6 +53,7 @@ export interface TranslationDict {
     poly_weather: { name: string; tag: string; subtitle: string };
     poly_crypto: { name: string; tag: string; subtitle: string };
     poly_sport: { name: string; tag: string; subtitle: string };
+    poly_arb: { name: string; tag: string; subtitle: string };
     poly_news: { name: string; tag: string; subtitle: string };
     generic: { tag: string };
   };
@@ -351,6 +352,24 @@ export interface TranslationDict {
     sportDiscovered: string;
     sportSharpLines: string;
     sportMatched: string;
+    // Arbitrage
+    arbScanTitle: string;
+    arbNegRiskBaskets: string;
+    arbConfirmedPairs: string;
+    arbWindowClosed: string;
+    arbVertexBudget: string;
+    arbPairsTitle: string;
+    arbPairsSubtitle: string;
+    arbNoPairs: string;
+    arbColPair: string;
+    arbColRelation: string;
+    arbColConfidence: string;
+    arbColStatus: string;
+    arbPairConfirmed: string;
+    arbPairRejected: string;
+    arbPosTitle: string;
+    arbPosSubtitle: string;
+    arbColStrategyGroup: string;
   };
   pricing: {
     currentDemoBadge: string;
@@ -621,6 +640,7 @@ export interface TranslationDict {
     buy: string;
     resolve: string;
     takeProfit: string;
+    arbEarlyExit: string;
     sell: string;
     skipSpread: string;
     skipSuspectEdge: string;
@@ -646,6 +666,8 @@ export interface TranslationDict {
     skipMatchAmbiguous: string;
     skipHighVig: string;
     skipCrossBotOpposite: string;
+    skipWindowClosed: string;
+    skipVertexRejected: string;
     skipGeneric: string;
     noteResolveWin: string;
     noteResolveLoss: string;
@@ -679,6 +701,8 @@ export interface TranslationDict {
     matchAmbiguous: string;
     highVig: string;
     crossBotOpposite: string;
+    windowClosed: string;
+    vertexRejected: string;
     generic: string;
   };
   financials: {

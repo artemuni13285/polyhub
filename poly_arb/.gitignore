@@ -1,0 +1,9 @@
+.env
+*.db
+*.db-shm
+*.db-wal
+data/
+secrets/
+__pycache__/
+.pytest_cache/
+*.pyc
