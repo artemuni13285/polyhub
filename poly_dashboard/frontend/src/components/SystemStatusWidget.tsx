@@ -88,7 +88,7 @@ export const SystemStatusWidget: React.FC<SystemStatusWidgetProps> = ({
   const geo = system.geoblock;
 
   const keyContainers = (system.containers || []).filter((c) =>
-    ['sim_poly_copy', 'sim_poly_weather', 'sim_poly_crypto', 'sim_poly_sport', 'sim_poly_arb', 'sim_poly_bonds', 'n8n'].includes(c.name)
+    ['sim_poly_copy', 'sim_poly_weather', 'sim_poly_crypto', 'sim_poly_sport', 'sim_poly_arb', 'sim_poly_bonds', 'sim_poly_trackers', 'n8n'].includes(c.name)
   );
 
   const vertexCalls = vertexAi?.today?.calls ?? 0;

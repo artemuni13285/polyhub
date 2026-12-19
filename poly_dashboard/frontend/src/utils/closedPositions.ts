@@ -87,7 +87,7 @@ function classifyClosedKind(
   const st = (status || '').toUpperCase();
   if (st.includes('MANUAL')) return 'manual';
   const act = (matchedAction || '').toUpperCase();
-  if (act === 'SELL' || act === 'TAKE_PROFIT' || act === 'ARB_EARLY_EXIT' || act === 'BOND_EARLY_EXIT' || act === 'BOND_DISPUTE_STOP') {
+  if (act === 'SELL' || act === 'TAKE_PROFIT' || act === 'ARB_EARLY_EXIT' || act === 'BOND_EARLY_EXIT' || act === 'BOND_DISPUTE_STOP' || act === 'TRACKER_TP') {
     if (realizedPnlUsd !== null) {
       if (realizedPnlUsd > 0.004) return 'sold_profit';
       if (realizedPnlUsd < -0.004) return 'sold_loss';
@@ -115,7 +115,7 @@ export function resolveClosedPositions(
   if (Array.isArray(tradesLog)) {
     tradesLog.forEach((raw, idx) => {
       const act = String(raw.action || '').toUpperCase();
-      if (act !== 'RESOLVE' && act !== 'SELL' && act !== 'TAKE_PROFIT' && act !== 'ARB_EARLY_EXIT' && act !== 'BOND_EARLY_EXIT' && act !== 'BOND_DISPUTE_STOP') return;
+      if (act !== 'RESOLVE' && act !== 'SELL' && act !== 'TAKE_PROFIT' && act !== 'ARB_EARLY_EXIT' && act !== 'BOND_EARLY_EXIT' && act !== 'BOND_DISPUTE_STOP' && act !== 'TRACKER_TP') return;
       const pnlVal = raw.pnl_usd;
       const pnlNum = pnlVal !== null && pnlVal !== undefined && Number.isFinite(Number(pnlVal))
         ? Number(pnlVal)

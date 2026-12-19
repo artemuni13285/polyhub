@@ -428,6 +428,41 @@ export interface BondVerificationsStats {
   not_confirmed: number;
 }
 
+export interface TrackerBucketEval {
+  label: string;
+  side: string;
+  p_model: number;
+  best_ask: number;
+  vwap: number;
+  net_edge: number;
+  dead: boolean;
+  ok: boolean;
+  reject?: string | null;
+}
+
+export interface TrackerSnapshotItem {
+  id: number;
+  event_slug: string;
+  event_title: string;
+  tracker_key: string;
+  platform: string;
+  window_start: string;
+  window_end: string;
+  current_count: number;
+  hours_elapsed: number;
+  hours_remaining: number;
+  proj_mean: number;
+  proj_std: number;
+  dispersion_k: number;
+  pace_multiplier: number;
+  best_edge: number | null;
+  best_bucket_label?: string | null;
+  best_side?: string | null;
+  last_synced_at?: string | null;
+  synced_at: string;
+  bucket_evals?: TrackerBucketEval[];
+}
+
 export interface ArchivedBotSummary {
   id: string;
   name: string;
@@ -452,7 +487,7 @@ export interface BotData {
   name: string;
   subtitle: string;
   strategy_type: string;
-  module_type: 'poly_copy' | 'poly_weather' | 'poly_crypto' | 'poly_sport' | 'poly_arb' | 'poly_bonds' | 'poly_news' | string;
+  module_type: 'poly_copy' | 'poly_weather' | 'poly_crypto' | 'poly_sport' | 'poly_arb' | 'poly_bonds' | 'poly_trackers' | 'poly_news' | string;
   icon: string;
   accent_color: string;
   db_path: string;

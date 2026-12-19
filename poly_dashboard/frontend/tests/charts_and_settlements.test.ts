@@ -2115,3 +2115,33 @@ test('Settlement Bonds (poly_bonds) 4-language labels, mobile strings, SKIP_DISP
   assert.ok(getMobileStrings('ru').strategy.bondsVerifSummary.length > 0);
   assert.ok(getMobileStrings('en').strategy.bondsVerifSummary.length > 0);
 });
+
+test('Count Trackers (poly_trackers) 4-language labels, mobile strings, SKIP_STALE_TRACKER / SKIP_WINDOW_EDGE / SKIP_EVENT_CAP & TRACKER_TP resolve cleanly', () => {
+  assert.equal(ru.strategies.poly_trackers.name, 'Трекеры');
+  assert.equal(ru.strategies.poly_trackers.tag, 'Счётчики и модель Пуассона');
+  assert.equal(en.strategies.poly_trackers.name, 'Count Trackers');
+
+  for (const dict of [ru, en, fr, vi]) {
+    assert.ok(dict.strategies.poly_trackers.name.length > 0);
+    assert.ok(dict.strategies.poly_trackers.tag.length > 0);
+    assert.ok(dict.strategies.poly_trackers.subtitle.length > 0);
+    assert.ok(humanActionLabel('SKIP_STALE_TRACKER', dict).length > 0);
+    assert.ok(humanActionLabel('SKIP_WINDOW_EDGE', dict).length > 0);
+    assert.ok(humanActionLabel('SKIP_EVENT_CAP', dict).length > 0);
+    assert.ok(humanActionLabel('TRACKER_TP', dict).length > 0);
+    assert.ok(humanSkipDescription('SKIP_STALE_TRACKER', dict).length > 10);
+    assert.ok(humanSkipDescription('SKIP_WINDOW_EDGE', dict).length > 10);
+    assert.ok(humanSkipDescription('SKIP_EVENT_CAP', dict).length > 10);
+  }
+
+  const hTp = humanizeEventNote('TRACKER_TP', 'TRACKER_TP;net_bid=0.6200;p_model_now=0.5500', 8.0, ru);
+  assert.equal(hTp.summary, ru.actions.noteTakeProfit);
+  assert.ok(hTp.techDetails?.includes('TRACKER_TP'));
+
+  const hStale = humanizeEventNote('SKIP_STALE_TRACKER', 'last_sync_age_min=35.0>max=20.0', null, ru);
+  assert.equal(hStale.summary, humanSkipDescription('SKIP_STALE_TRACKER', ru));
+  assert.ok(hStale.techDetails?.includes('last_sync_age_min='));
+
+  assert.ok(getMobileStrings('ru').strategy.trackersSummary.length > 0);
+  assert.ok(getMobileStrings('en').strategy.trackersSummary.length > 0);
+});

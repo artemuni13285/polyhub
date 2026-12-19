@@ -102,6 +102,10 @@ export interface MobileStrings {
     bondsApprovedShort: string;
     bondsHighRiskShort: string;
     bondsPrefilterShort: string;
+    trackersSummary: string;
+    trackersEventsShort: string;
+    trackersStaleShort: string;
+    trackersTpShort: string;
     vertexToday: string;
   };
   deals: {
@@ -276,6 +280,10 @@ const RU_MOBILE: MobileStrings = {
     bondsApprovedShort: 'Одобрено',
     bondsHighRiskShort: 'Риск спора',
     bondsPrefilterShort: 'Префильтр',
+    trackersSummary: 'Счётчики XTracker и модель Negative Binomial',
+    trackersEventsShort: 'Окон live',
+    trackersStaleShort: 'Фильтр / край',
+    trackersTpShort: 'Модельный TP',
     vertexToday: 'Vertex AI сегодня',
   },
   deals: {
@@ -462,6 +470,10 @@ const EN_MOBILE: MobileStrings = {
     bondsApprovedShort: 'Approved',
     bondsHighRiskShort: 'High risk',
     bondsPrefilterShort: 'Prefilter',
+    trackersSummary: 'XTracker Counters & Negative Binomial',
+    trackersEventsShort: 'Live windows',
+    trackersStaleShort: 'Stale / edge',
+    trackersTpShort: 'Model TP',
     vertexToday: 'Vertex AI today',
   },
   deals: {

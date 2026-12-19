@@ -179,7 +179,7 @@ def _extract_bot_trade_records(
         if not isinstance(row, dict):
             continue
         act = str(row.get("action") or "").upper()
-        if act not in ("BUY", "SELL", "RESOLVE", "TAKE_PROFIT", "ARB_EARLY_EXIT", "BOND_EARLY_EXIT", "BOND_DISPUTE_STOP"):
+        if act not in ("BUY", "SELL", "RESOLVE", "TAKE_PROFIT", "ARB_EARLY_EXIT", "BOND_EARLY_EXIT", "BOND_DISPUTE_STOP", "TRACKER_TP"):
             continue
         dt = parse_iso_utc(row.get("timestamp"))
         if dt is None or dt > now_utc:
@@ -221,7 +221,7 @@ def _extract_bot_trade_records(
             if str(ev.get("bot_id") or "") != bot_id:
                 continue
             act = str(ev.get("action") or "").upper()
-            if act not in ("BUY", "SELL", "RESOLVE", "TAKE_PROFIT", "ARB_EARLY_EXIT", "BOND_EARLY_EXIT", "BOND_DISPUTE_STOP"):
+            if act not in ("BUY", "SELL", "RESOLVE", "TAKE_PROFIT", "ARB_EARLY_EXIT", "BOND_EARLY_EXIT", "BOND_DISPUTE_STOP", "TRACKER_TP"):
                 continue
             dt = parse_iso_utc(ev.get("timestamp"))
             if dt is None or dt > now_utc:

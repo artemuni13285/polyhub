@@ -28,6 +28,7 @@ import type {
   DashboardSnapshot,
   SkipSummaryItem,
   StationBiasPayload,
+  TrackerSnapshotItem,
   UnifiedEvent,
   WalletStat,
   WhaleTier,
@@ -785,6 +786,7 @@ export const MobileStrategyDetailScreen: React.FC<MobileStrategyDetailScreenProp
   const bondVerifStats = bot.details?.bond_verifications_stats as BondVerificationsStats | undefined;
   const bondVerifs = (bot.details?.bond_verifications || []) as BondVerificationItem[];
   const bondScanSummary = (bot.details?.last_scan_summary || {}) as Record<string, any>;
+  const trackerSnapshots = (bot.details?.tracker_snapshots || []) as TrackerSnapshotItem[];
 
   return (
     <div data-testid={`mobile-strategy-detail-${bot.id}`} className="space-y-3.5">
@@ -1380,6 +1382,89 @@ export const MobileStrategyDetailScreen: React.FC<MobileStrategyDetailScreenProp
                               {v.source_url}
                             </a>
                           )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {bot.module_type === 'poly_trackers' && (
+            <div data-testid="mobile-trackers-metrics" className="space-y-3 tabular-nums">
+              <div className="m-card-sm p-4 space-y-2.5">
+                <div className="text-xs font-bold">{ms.strategy.trackersSummary}</div>
+                <div className="grid grid-cols-3 gap-2 text-xs">
+                  <div className="m-tile p-2.5">
+                    <div className="text-[10px] m-text-muted">{ms.strategy.trackersEventsShort}</div>
+                    <div className="font-bold mt-0.5 text-pink-500">
+                      {fmtInt(trackerSnapshots.length)}
+                    </div>
+                  </div>
+                  <div className="m-tile p-2.5">
+                    <div className="text-[10px] m-text-muted">{ms.strategy.trackersStaleShort}</div>
+                    <div className="font-bold mt-0.5 text-amber-500">
+                      {fmtInt(Number(bot.action_counts?.SKIP_STALE_TRACKER || 0) + Number(bot.action_counts?.SKIP_WINDOW_EDGE || 0))}
+                    </div>
+                  </div>
+                  <div className="m-tile p-2.5">
+                    <div className="text-[10px] m-text-muted">{ms.strategy.trackersTpShort}</div>
+                    <div className="font-bold mt-0.5 m-text-pos">
+                      {fmtInt(Number(bot.action_counts?.TRACKER_TP || 0))}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {skipSummary.length > 0 && (
+                <div className="m-card-sm p-4 space-y-2">
+                  <div className="text-xs font-bold">{ms.strategy.skipsSummary}</div>
+                  {skipSummary.slice(0, 6).map((item) => (
+                    <div key={item.action} className="flex items-center justify-between gap-2 text-xs">
+                      <span className="m-text-sec truncate">{humanActionLabel(item.action, t)}</span>
+                      <span className="font-semibold shrink-0">
+                        {fmtInt(item.count)} ({item.pct.toFixed(0)}%)
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {trackerSnapshots.length > 0 && (
+                <div className="m-card-sm p-4 space-y-2.5">
+                  <div className="text-xs font-bold">
+                    {t.botDetail.trackersTableTitle} ({trackerSnapshots.length})
+                  </div>
+                  <div className="space-y-2">
+                    {trackerSnapshots.slice(0, 8).map((sn) => {
+                      const edgePct = sn.best_edge !== null && sn.best_edge !== undefined ? sn.best_edge * 100 : null;
+                      return (
+                        <div key={sn.event_slug} className="m-tile p-3 space-y-1 text-[11.5px]">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-pink-500 truncate">
+                              @{sn.tracker_key} · N={fmtInt(sn.current_count)}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
+                                edgePct !== null && edgePct >= 6 ? 'm-pill-pos' : 'm-pill-neutral'
+                              }`}
+                            >
+                              {edgePct !== null ? `${edgePct >= 0 ? '+' : ''}${edgePct.toFixed(1)}%` : '—'}
+                            </span>
+                          </div>
+                          <div className="line-clamp-1 font-medium">{sn.event_title || sn.event_slug}</div>
+                          <div className="flex items-center justify-between gap-2 text-[10.5px] m-text-muted">
+                            <span>
+                              {sn.proj_mean.toFixed(0)} ± {sn.proj_std.toFixed(0)} (k={sn.dispersion_k.toFixed(1)})
+                            </span>
+                            <span className="shrink-0">
+                              {sn.hours_remaining >= 48
+                                ? `${(sn.hours_remaining / 24).toFixed(1)}d`
+                                : `${sn.hours_remaining.toFixed(1)}h`}
+                              {sn.best_bucket_label ? ` · ${sn.best_bucket_label}` : ''}
+                            </span>
+                          </div>
                         </div>
                       );
                     })}

@@ -200,6 +200,10 @@ class BotRegistry:
                     "description": "Пост-фактум (Выкуп свершившихся исходов $0.94–$0.992 в лаге UMA с верификацией Vertex AI + Google Search Grounding: bots_state, positions, bond_verifications, trades_log, skipped_signals)",
                 },
                 {
+                    "type": "poly_trackers",
+                    "description": "Трекеры (Детерминированные счётчики XTracker + модель Negative Binomial с почасовым профилем ET и байесовским shrinkage: bots_state, positions, tracker_snapshots, trades_log, skipped_signals)",
+                },
+                {
                     "type": "poly_news",
                     "description": "Новостной AI-снайпер — архивный шаблон (bots_state, positions, signals_log, seen_articles, feeds.json)",
                 },

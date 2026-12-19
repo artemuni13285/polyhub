@@ -109,6 +109,23 @@
       }
     },
     {
+      "id": "poly_trackers",
+      "env": "paper",
+      "name": "Трекеры",
+      "subtitle": "Счётчики и модель Пуассона",
+      "strategy_type": "Count Trackers",
+      "module_type": "poly_trackers",
+      "icon": "activity",
+      "accent_color": "#ec4899",
+      "db_path": "/root/sim_bots/data/sim_trackers.db",
+      "container_name": "sim_poly_trackers",
+      "enabled": true,
+      "archived": false,
+      "extra_files": {
+        "config_path": "/root/sim_bots/poly_trackers/config.json"
+      }
+    },
+    {
       "id": "poly_news",
       "env": "paper",
       "name": "Снайпер новостей",

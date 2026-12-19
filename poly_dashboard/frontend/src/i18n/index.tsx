@@ -93,6 +93,7 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (moduleType === 'poly_sport') return t.strategies.poly_sport.name;
       if (moduleType === 'poly_arb') return t.strategies.poly_arb.name;
       if (moduleType === 'poly_bonds') return t.strategies.poly_bonds.name;
+      if (moduleType === 'poly_trackers') return t.strategies.poly_trackers.name;
       if (moduleType === 'poly_news') return t.strategies.poly_news.name;
       return fallback;
     };
@@ -104,6 +105,7 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (moduleType === 'poly_sport') return t.strategies.poly_sport.tag;
       if (moduleType === 'poly_arb') return t.strategies.poly_arb.tag;
       if (moduleType === 'poly_bonds') return t.strategies.poly_bonds.tag;
+      if (moduleType === 'poly_trackers') return t.strategies.poly_trackers.tag;
       if (moduleType === 'poly_news') return t.strategies.poly_news.tag;
       return fallback || t.strategies.generic.tag;
     };
@@ -115,6 +117,7 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (moduleType === 'poly_sport') return t.strategies.poly_sport.subtitle;
       if (moduleType === 'poly_arb') return t.strategies.poly_arb.subtitle;
       if (moduleType === 'poly_bonds') return t.strategies.poly_bonds.subtitle;
+      if (moduleType === 'poly_trackers') return t.strategies.poly_trackers.subtitle;
       if (moduleType === 'poly_news') return t.strategies.poly_news.subtitle;
       return fallback || '';
     };

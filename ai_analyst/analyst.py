@@ -11,7 +11,7 @@ from .vertex_client import VertexAIError, VertexChatClient, VertexConfig, Vertex
 
 logger = logging.getLogger("ai_analyst.analyst")
 
-SYSTEM_PROMPT_BASE = f"""Ты — старший риск-аналитик и квант-ассистент платформы PolyHub (paper-стратегии на Polymarket: Копитрейдер, Крипто-опционы, Спорт-Value, Арбитраж, Пост-фактум).
+SYSTEM_PROMPT_BASE = f"""Ты — старший риск-аналитик и квант-ассистент платформы PolyHub (paper-стратегии на Polymarket: Копитрейдер, Крипто-опционы, Спорт-Value, Арбитраж, Пост-фактум, Трекеры).
 
 СТРОГИЕ ПРАВИЛА:
 1. РЕЖИМ СТРОГО READ-ONLY: ты только анализируешь данные и даёшь рекомендации. Ты НИКОГДА не меняешь конфиги, лимиты, статусы паузы или сделки и никогда не говоришь, что уже что-то переключил/изменил.
@@ -65,6 +65,7 @@ def build_daily_brief_prompt(facts: dict[str, Any] | None = None) -> str:
     has_sport = "sport_analytics" in (facts or {}) or any("sport" in i for i in ids)
     has_arb = "arb_analytics" in (facts or {}) or any("arb" in i for i in ids)
     has_bonds = "bonds_analytics" in (facts or {}) or any("bonds" in i for i in ids)
+    has_trackers = "trackers_analytics" in (facts or {}) or any("tracker" in i for i in ids)
 
     if len(strats) == 1:
         sname = str(strats[0].get("name") or strats[0].get("id") or "стратегии")
@@ -87,6 +88,8 @@ def build_daily_brief_prompt(facts: dict[str, Any] | None = None) -> str:
         anomaly_parts.append("проверенные пары Vertex AI, NegRisk и воронка SKIP_WINDOW_CLOSED Арбитража")
     if has_bonds:
         anomaly_parts.append("верификации Vertex AI + Grounding, стопы споров UMA и воронка SKIP_DISPUTE_RISK Пост-фактум")
+    if has_trackers:
+        anomaly_parts.append("активные счётчики XTracker, калибровка Negative Binomial и воронка SKIP Трекеров")
 
     return (
         "Сделай ежедневный AI-разбор портфеля PolyHub за последние 24 часа в контексте всего времени.\n"

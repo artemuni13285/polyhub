@@ -55,6 +55,7 @@ export interface TranslationDict {
     poly_sport: { name: string; tag: string; subtitle: string };
     poly_arb: { name: string; tag: string; subtitle: string };
     poly_bonds: { name: string; tag: string; subtitle: string };
+    poly_trackers: { name: string; tag: string; subtitle: string };
     poly_news: { name: string; tag: string; subtitle: string };
     generic: { tag: string };
   };
@@ -394,6 +395,23 @@ export interface TranslationDict {
     bondsPosTitle: string;
     bondsPosSubtitle: string;
     bondsColNetRoi: string;
+    // Count Trackers (Трекеры)
+    trackersScanTitle: string;
+    trackersLiveEventsLabel: string;
+    trackersStaleSkippedLabel: string;
+    trackersRecheckTpLabel: string;
+    trackersModelLabel: string;
+    trackersTableTitle: string;
+    trackersTableSubtitle: string;
+    trackersNoSnapshots: string;
+    trackersColEvent: string;
+    trackersColCount: string;
+    trackersColRemaining: string;
+    trackersColForecast: string;
+    trackersColBestEdge: string;
+    trackersPosTitle: string;
+    trackersPosSubtitle: string;
+    trackersColBucketEdge: string;
   };
   pricing: {
     currentDemoBadge: string;
@@ -667,6 +685,7 @@ export interface TranslationDict {
     arbEarlyExit: string;
     bondEarlyExit: string;
     bondDisputeStop: string;
+    trackerTp: string;
     sell: string;
     skipSpread: string;
     skipSuspectEdge: string;
@@ -697,6 +716,9 @@ export interface TranslationDict {
     skipDisputeRisk: string;
     skipNotConfirmed: string;
     skipNetRoi: string;
+    skipStaleTracker: string;
+    skipWindowEdge: string;
+    skipEventCap: string;
     skipGeneric: string;
     noteResolveWin: string;
     noteResolveLoss: string;
@@ -736,6 +758,9 @@ export interface TranslationDict {
     disputeRisk: string;
     notConfirmed: string;
     netRoi: string;
+    staleTracker: string;
+    windowEdge: string;
+    eventCap: string;
     generic: string;
   };
   financials: {

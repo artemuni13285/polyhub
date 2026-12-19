@@ -88,7 +88,7 @@ export const EventsScreen: React.FC<EventsScreenProps> = ({
       } else if (selectedAction === 'SKIPS') {
         if (!isSkip) return false;
       } else if (selectedAction === 'TAKE_PROFIT') {
-        if (act !== 'TAKE_PROFIT' && act !== 'ARB_EARLY_EXIT' && act !== 'BOND_EARLY_EXIT') return false;
+        if (act !== 'TAKE_PROFIT' && act !== 'ARB_EARLY_EXIT' && act !== 'BOND_EARLY_EXIT' && act !== 'TRACKER_TP') return false;
       } else if (selectedAction === 'SELL') {
         if (act !== 'SELL' && act !== 'BOND_DISPUTE_STOP') return false;
       } else if (act !== selectedAction) {

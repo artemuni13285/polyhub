@@ -97,6 +97,9 @@ def _enrich_db_extras(db_paths: dict[str, str]) -> dict[str, Any]:
         "bonds_skips": {},
         "bonds_feed": {},
         "bonds_verifications_stats": {},
+        "trackers_skips": {},
+        "trackers_feed": {},
+        "trackers_live_events": [],
         "buys_by_window": {"24h": 0, "7d": 0, "all": 0},
     }
     now_utc = datetime.now(timezone.utc)
@@ -398,6 +401,73 @@ def _enrich_db_extras(db_paths: dict[str, str]) -> dict[str, Any]:
         finally:
             bonds_conn.close()
 
+    # 6. poly_trackers: skip funnel, latest tracker_snapshots, scan summary & buys
+    tr_db_path = db_paths.get("poly_trackers") or ""
+    tr_conn = _open_sqlite_ro(tr_db_path)
+    if tr_conn is not None:
+        try:
+            tbls = _get_tables(tr_conn)
+            if "skipped_signals" in tbls:
+                skips_t: dict[str, int] = {}
+                for r in tr_conn.execute(
+                    "SELECT reason, COUNT(*) AS cnt FROM skipped_signals GROUP BY reason ORDER BY cnt DESC LIMIT 12"
+                ).fetchall():
+                    skips_t[str(r["reason"])] = _si(r["cnt"])
+                extras["trackers_skips"] = skips_t
+            if "trades_log" in tbls:
+                for r in tr_conn.execute("SELECT timestamp FROM trades_log WHERE action = 'BUY'").fetchall():
+                    dt = _parse_iso_utc(r["timestamp"])
+                    extras["buys_by_window"]["all"] += 1
+                    if dt and dt >= cut_7d:
+                        extras["buys_by_window"]["7d"] += 1
+                    if dt and dt >= cut_24h:
+                        extras["buys_by_window"]["24h"] += 1
+            if "tracker_snapshots" in tbls:
+                live_ev: list[dict[str, Any]] = []
+                for sr in tr_conn.execute(
+                    """
+                    SELECT ts.event_slug, ts.tracker_key, ts.current_count, ts.hours_remaining,
+                           ts.proj_mean, ts.proj_std, ts.dispersion_k, ts.best_edge, ts.best_bucket_label, ts.best_side
+                      FROM tracker_snapshots ts
+                      INNER JOIN (
+                          SELECT event_slug, MAX(id) AS max_id FROM tracker_snapshots GROUP BY event_slug
+                      ) latest ON ts.id = latest.max_id
+                     ORDER BY ts.hours_remaining ASC
+                     LIMIT 12
+                    """
+                ).fetchall():
+                    live_ev.append(
+                        {
+                            "event_slug": str(sr["event_slug"]),
+                            "tracker_key": str(sr["tracker_key"]),
+                            "current_count": _si(sr["current_count"]),
+                            "hours_remaining": _r2(_sf(sr["hours_remaining"])),
+                            "proj_mean": _r2(_sf(sr["proj_mean"])),
+                            "proj_std": _r2(_sf(sr["proj_std"])),
+                            "dispersion_k": _r2(_sf(sr["dispersion_k"])),
+                            "best_edge": _r2(_sf(sr["best_edge"]) * 100.0) if sr["best_edge"] is not None else None,
+                            "best_bucket": sr["best_bucket_label"],
+                            "best_side": sr["best_side"],
+                        }
+                    )
+                extras["trackers_live_events"] = live_ev
+            if "bot_meta" in tbls:
+                meta = {
+                    str(r["meta_key"]): str(r["meta_value"])
+                    for r in tr_conn.execute("SELECT meta_key, meta_value FROM bot_meta").fetchall()
+                }
+                if "last_scan_summary_json" in meta:
+                    try:
+                        extras["trackers_feed"] = json.loads(meta["last_scan_summary_json"])
+                    except Exception:
+                        pass
+                elif "last_scan_at" in meta:
+                    extras["trackers_feed"] = {"last_scan_at": meta["last_scan_at"]}
+        except Exception:
+            pass
+        finally:
+            tr_conn.close()
+
     return extras
 
 
@@ -489,6 +559,7 @@ def build_facts_from_snapshot(
     sport_detail: dict[str, Any] = {}
     arb_detail: dict[str, Any] = {}
     bonds_detail: dict[str, Any] = {}
+    trackers_detail: dict[str, Any] = {}
     weather_detail: dict[str, Any] = {}
     present_types: set[str] = set()
 
@@ -789,6 +860,46 @@ def build_facts_from_snapshot(
                 "skip_funnel": skips,
             }
 
+        elif bid in ("poly_trackers",) or mtype == "poly_trackers":
+            present_types.add("poly_trackers")
+            skips = extras["trackers_skips"] or {
+                str(s.get("action")): _si(s.get("count"))
+                for s in (det.get("skip_summary") or [])
+                if isinstance(s, dict)
+            }
+            feed = extras["trackers_feed"] or det.get("last_scan_summary") or {}
+            live_evs = extras["trackers_live_events"] or [
+                {
+                    "event_slug": s.get("event_slug"),
+                    "tracker_key": s.get("tracker_key"),
+                    "current_count": s.get("current_count"),
+                    "hours_remaining": s.get("hours_remaining"),
+                    "proj_mean": s.get("proj_mean"),
+                    "proj_std": s.get("proj_std"),
+                    "best_edge_pct": _r2(_sf(s.get("best_edge")) * 100.0) if s.get("best_edge") is not None else None,
+                    "best_bucket": s.get("best_bucket_label"),
+                    "best_side": s.get("best_side"),
+                }
+                for s in (det.get("tracker_snapshots") or [])[:12]
+                if isinstance(s, dict)
+            ]
+            trackers_detail = {
+                "open_positions_count": _si(m.get("open_positions_count")),
+                "closed_positions_count": w_all["closed_trades"],
+                "live_trackers": live_evs,
+                "scan_status": {
+                    "active_trackings": feed.get("active_trackings"),
+                    "events_evaluated": feed.get("events_evaluated"),
+                    "events_stale": feed.get("events_stale"),
+                    "events_window_edge": feed.get("events_window_edge"),
+                    "entries_opened": feed.get("entries_opened"),
+                    "recheck_closed": feed.get("recheck_closed"),
+                    "take_profits": feed.get("take_profits"),
+                    "ts": feed.get("ts"),
+                },
+                "skip_funnel": skips,
+            }
+
     init_total = _sf(summary.get("initial_balance_usd"), sum(s["initial_deposit_usd"] for s in strategies_summary))
     realized_total = _sf(summary.get("realized_pnl_usd"), sum(s["realized_pnl_usd"] for s in strategies_summary))
     unreal_total = _sf(summary.get("unrealized_pnl_usd"), sum(s["unrealized_pnl_usd"] for s in strategies_summary))
@@ -871,6 +982,8 @@ def build_facts_from_snapshot(
         facts_out["arb_analytics"] = arb_detail
     if "poly_bonds" in present_types:
         facts_out["bonds_analytics"] = bonds_detail
+    if "poly_trackers" in present_types:
+        facts_out["trackers_analytics"] = trackers_detail
     facts_out["recent_25_closed"] = all_closed_sorted[:25]
     facts_out["top_10_open_movers"] = top_10_open[:10]
     return facts_out
