@@ -545,11 +545,11 @@ class TestWeatherCityTotalExposureCap(unittest.TestCase):
             for w in copy_raw["tracked_wallets"]
             if w.get("is_active")
         }
-        self.assertEqual(active_labels, {"Richidd", "Limousin", "CORGII", "Liquidifier"})
+        self.assertEqual(active_labels, {"Limousin", "CORGII", "Liquidifier"})
         for w in copy_raw["tracked_wallets"]:
             if w.get("is_active"):
                 self.assertIs(w.get("ignore_whale_sells"), True, w["label"])
-        for off_name in ("GetsOnBase", "LuckyLoo", "cornboy"):
+        for off_name in ("GetsOnBase", "LuckyLoo", "cornboy", "Richidd"):
             off_w = next(w for w in copy_raw["tracked_wallets"] if off_name in w["label"])
             self.assertFalse(off_w["is_active"], off_name)
         # Liquidifier address/metadata must mirror the Paper (sim_poly_copy) root config.json
@@ -1240,7 +1240,7 @@ class TestSetupLiveWalletCli(unittest.TestCase):
         self.assertAlmostEqual(float(live_cfg["min_whale_price"]), 0.40)
         self.assertAlmostEqual(float(live_cfg["max_whale_price"]), 0.65)
         active_wallets = [w for w in live_cfg["tracked_wallets"] if w.get("is_active")]
-        self.assertEqual(len(active_wallets), 4)
+        self.assertEqual(len(active_wallets), 3)
 
         # Verify low lottery prices ($0.05 / $0.19) are rejected while $0.20..$0.82 pass
         with tempfile.TemporaryDirectory() as td_px:

@@ -9,15 +9,17 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 
 from .config import VertexBondConfig
+from .polymarket_api import parse_iso_utc
 from .prefilter import BondCandidate
 
 logger = logging.getLogger("poly_bonds.vertex")
@@ -34,6 +36,7 @@ CRITICAL RULES:
 - "Almost certain to win", "expected tomorrow", "leading in polls", or "likely" is NOT confirmed -> fact_confirmed=false!
 - ONLY set fact_confirmed=true if the event has ALREADY occurred/concluded AND official/authoritative confirmation exists now.
 - Check whether the deadline/cutoff timestamp in the Resolution Criteria has already been satisfied or passed.
+- NEVER treat a price candle, cutoff, or deadline as closed/finalized if the time specified in the Resolution Criteria (in ET/EST/EDT or UTC) is LATER than the current time provided in the prompt! Always compare ET times against Current US Eastern and UTC times against Current UTC — NEVER confuse UTC with US Eastern!
 - Include the single best official or authoritative news URL you found in source_url.
 
 Respond ONLY with a valid JSON object matching the schema:
@@ -54,6 +57,7 @@ You receive:
 Your job is to audit EVERY fine-print risk:
 - Does the Stage 1 fact strictly match the EXACT Resolution Source / Oracle required in the Resolution Criteria?
 - Are there any timezone/cutoff ambiguities, pending appeals, recounts, VAR/referee reviews, void/cancellation/postponement clauses, or subjective wording?
+- NEVER treat a price candle, cutoff, or deadline as closed/finalized if the time specified in the Resolution Criteria (in ET/EST/EDT or UTC) is LATER than the current time provided in the prompt! Always compare ET times against Current US Eastern and UTC times against Current UTC — NEVER confuse UTC with US Eastern!
 - Could an adversarial UMA voter reasonably argue the opposite outcome or trigger a dispute?
 - If the event has NOT strictly occurred yet, or is merely "very likely", you MUST return fact_confirmed=false, confirmed_outcome="NONE".
 - Set dispute_risk="LOW" and confidence >= 0.98 ONLY when the official result is 100% finalized, unambiguous, matches the exact resolution source, and has negligible dispute risk.
@@ -286,12 +290,42 @@ def parse_bond_verdict_json(
     )
 
 
+def format_utc_and_eastern(dt_utc: datetime) -> str:
+    """Format a UTC timestamp simultaneously in UTC and US Eastern (`EST`/`EDT`) to prevent UTC/ET confusion."""
+    utc = dt_utc.astimezone(timezone.utc) if dt_utc.tzinfo is not None else dt_utc.replace(tzinfo=timezone.utc)
+    try:
+        et_tz = ZoneInfo("America/New_York")
+        et = utc.astimezone(et_tz)
+        et_abbr = et.tzname() or "ET"
+    except ZoneInfoNotFoundError:
+        # Deterministic US Eastern fallback if host lacks tzdata: EST (UTC-5) Nov-Feb, EDT (UTC-4) Apr-Oct
+        is_dst = 4 <= utc.month <= 10
+        et_tz_fb = timezone(timedelta(hours=-4 if is_dst else -5))
+        et = utc.astimezone(et_tz_fb)
+        et_abbr = "EDT" if is_dst else "EST"
+    return (
+        f"Current UTC: {utc.strftime('%Y-%m-%d %H:%M UTC')} | "
+        f"Current US Eastern: {et.strftime('%Y-%m-%d %H:%M')} {et_abbr}"
+    )
+
+
+def _format_end_date_dual(end_date_raw: str) -> str:
+    end_dt = parse_iso_utc(end_date_raw)
+    if end_dt is None:
+        return end_date_raw or "unspecified"
+    dual = format_utc_and_eastern(end_dt)
+    parts = dual.replace("Current UTC: ", "").replace("Current US Eastern: ", "")
+    return parts
+
+
 def build_stage1_prompt(cand: BondCandidate, now_utc: datetime) -> str:
     return (
-        f"Current UTC Timestamp: {now_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}\n"
+        f"{format_utc_and_eastern(now_utc)}\n"
+        f"STRICT TIMEZONE RULE: NEVER treat a candle or deadline as closed if the time specified in the "
+        f"Resolution Criteria in ET/UTC is later than the current time above.\n"
         f"Market Question: {cand.question}\n"
         f"Target Outcome to Verify: {cand.target_outcome} (current price ~${cand.gamma_target_price:.3f})\n"
-        f"Market End Date (UTC): {cand.end_date or 'unspecified'}\n"
+        f"Market End Date (UTC | US Eastern): {_format_end_date_dual(cand.end_date)}\n"
         f"UMA Resolution Status: {cand.uma_status or 'none'}\n"
         f"Resolution Criteria:\n{cand.description[:2200]}\n\n"
         f"Use Google Search to verify whether this event has ALREADY definitively occurred and been officially "
@@ -309,10 +343,12 @@ def build_stage2_lawyer_prompt(
 ) -> str:
     urls_text = "\n".join(f"- {u}" for u in stage1_urls[:6]) if stage1_urls else "- (none)"
     return (
-        f"Current UTC Timestamp: {now_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}\n"
+        f"{format_utc_and_eastern(now_utc)}\n"
+        f"STRICT TIMEZONE RULE: NEVER treat a candle or deadline as closed if the time specified in the "
+        f"Resolution Criteria in ET/UTC is later than the current time above.\n"
         f"Market Question: {cand.question}\n"
         f"Target Outcome Being Bought: {cand.target_outcome} (price ~${cand.gamma_target_price:.3f})\n"
-        f"Market End Date (UTC): {cand.end_date or 'unspecified'}\n"
+        f"Market End Date (UTC | US Eastern): {_format_end_date_dual(cand.end_date)}\n"
         f"UMA Resolution Status: {cand.uma_status or 'none'}\n"
         f"Full Resolution Criteria:\n{cand.description[:2400]}\n\n"
         f"--- Stage 1 Google Search Grounded Findings ---\n"

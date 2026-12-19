@@ -12,6 +12,9 @@ from src.bond_verifier import (
     BondVerificationResult,
     VertexBondError,
     VertexBondVerifier,
+    build_stage1_prompt,
+    build_stage2_lawyer_prompt,
+    format_utc_and_eastern,
     parse_bond_verdict_json,
 )
 from src.config import BondsConfig, VertexBondConfig
@@ -23,7 +26,12 @@ from src.orderbook import (
     simulate_buy_bond,
     taker_fee_per_dollar_stake,
 )
-from src.prefilter import check_book_dispute_signals, extract_bond_candidates
+from src.prefilter import (
+    DeadlineReject,
+    check_book_dispute_signals,
+    extract_bond_candidates,
+    is_deadline_reached_or_proposed,
+)
 
 NOW = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -182,15 +190,18 @@ def test_anti_dispute_prefilter_rejects_disputed_wide_spread_and_opposite_bid() 
         _make_gamma_market("0xfar_away", uma_status="", yes_price=0.96, hours_from_now=240.0, volume=500000.0),
         _make_gamma_market("0xlow_vol", uma_status="", yes_price=0.97, hours_from_now=-2.0, volume=5000.0),
     ]
-    cands, disputes = extract_bond_candidates(markets, now_utc=NOW)
+    deadline_rejects: list[DeadlineReject] = []
+    cands, disputes = extract_bond_candidates(markets, now_utc=NOW, deadline_rejects_out=deadline_rejects)
     assert [d.condition_id for d in disputes] == ["0xdisputed"]
     cand_ids = [c.condition_id for c in cands]
     assert "0xdisputed" not in cand_ids
+    assert "0xnear72h" not in cand_ids
     assert "0xfar_away" not in cand_ids
     assert "0xlow_vol" not in cand_ids
-    # Tier 1 (`proposed` + recent `past_end`) must precede Tier 2 (`near72h`)
-    assert set(cand_ids) == {"0xproposed", "0xpast_end", "0xnear72h"}
-    assert cand_ids[-1] == "0xnear72h"
+    # Strictly ONLY `uma_proposed` or `now_utc >= end_date` pass!
+    assert set(cand_ids) == {"0xproposed", "0xpast_end"}
+    # Pre-deadline markets (`near72h` and `far_away`) are blocked with DeadlineReject (`SKIP_BEFORE_DEADLINE`)
+    assert set(r.condition_id for r in deadline_rejects) == {"0xnear72h", "0xfar_away"}
 
     # Wide spread (> $0.03) -> SKIP_DISPUTE_RISK
     ok_spr, reason_spr = check_book_dispute_signals(
@@ -549,3 +560,173 @@ async def test_risk_caps_and_kill_switch_daily_8pct_peak_12pct_and_api_errors(tm
     ok3, reason3 = await engine.check_kill_switch_and_watermarks(NOW)
     assert ok3 is False and "api_errors" in (reason3 or "")
     await db.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. Hard UTC/ET Deadline Lock (`SKIP_BEFORE_DEADLINE`) & Dual-Timezone Prompts
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_hard_deadline_lock_blocks_eth_pos3_before_deadline_and_allows_past_or_proposed(tmp_path: Path) -> None:
+    """Reproduces 2026-12-19 pos#3 incident: ETH > $1,600 (endDate 17:00 UTC) evaluated at 12:34 UTC MUST be blocked."""
+    incident_now = datetime(2026, 12, 19, 12, 34, 50, tzinfo=timezone.utc)
+    eth_end_iso = "2026-12-19T17:00:00Z"
+
+    # 1) Pure Python guard checks
+    ok_before, detail_before = is_deadline_reached_or_proposed(
+        end_date=eth_end_iso, uma_status="", now_utc=incident_now
+    )
+    assert ok_before is False
+    assert "2026-12-19T12:34:50Z<end_date=2026-12-19T17:00:00Z" in (detail_before or "")
+
+    # Exact boundary now_utc == end_date -> ALLOWED
+    ok_exact, _ = is_deadline_reached_or_proposed(
+        end_date=eth_end_iso, uma_status="", now_utc=datetime(2026, 12, 19, 17, 0, 0, tzinfo=timezone.utc)
+    )
+    assert ok_exact is True
+
+    # After deadline -> ALLOWED
+    ok_after, _ = is_deadline_reached_or_proposed(
+        end_date=eth_end_iso, uma_status="", now_utc=datetime(2026, 12, 19, 17, 5, 0, tzinfo=timezone.utc)
+    )
+    assert ok_after is True
+
+    # UMA proposed before end_date -> ALLOWED
+    ok_prop, _ = is_deadline_reached_or_proposed(
+        end_date=eth_end_iso, uma_status="proposed", now_utc=incident_now
+    )
+    assert ok_prop is True
+
+    # Missing end_date without proposed -> BLOCKED
+    ok_miss, _ = is_deadline_reached_or_proposed(end_date="", uma_status="", now_utc=incident_now)
+    assert ok_miss is False
+
+    # 2) End-to-end engine test: reproduces ETH > $1,600 Dec 19 at 12:34:50 UTC -> 0 Vertex calls, 0 positions, SKIP_BEFORE_DEADLINE!
+    eth_market = {
+        "conditionId": "0xeth1600_pos3",
+        "slug": "ethereum-above-1600-on-december-19-2026",
+        "events": [{"slug": "ethereum-above-on-december-19-2026"}],
+        "question": "Will the price of Ethereum be above $1,600 on December 19?",
+        "description": "Resolves YES if Binance ETH/USDT 1m candle at 12:00 PM ET (17:00 UTC) closes >= $1,600.",
+        "outcomes": '["Yes", "No"]',
+        "outcomePrices": '["0.054", "0.946"]',
+        "clobTokenIds": '["eth_yes", "eth_no"]',
+        "volumeNum": 500000.0,
+        "endDate": eth_end_iso,
+        "umaResolutionStatus": "",
+        "active": True,
+        "closed": False,
+        "acceptingOrders": True,
+        "enableOrderBook": True,
+        "feesEnabled": True,
+        "feeSchedule": {"rate": 0.01, "exponent": 1.0},
+    }
+    books = {
+        "eth_no": _book([(0.946, 500.0)], [(0.940, 500.0)]),
+        "eth_yes": _book([(0.060, 500.0)], [(0.050, 500.0)]),
+    }
+
+    cfg = BondsConfig(db_path=str(tmp_path / "deadline_guard.db"), recheck_delay_seconds=0.0)
+    db = BondsDB(cfg.db_path, bot_id=cfg.bot_id)
+    await db.connect(initial_balance_usd=2000.0)
+
+    vertex_calls: list[str] = []
+
+    async def hallucinating_vertex(cand: Any, now_utc: datetime) -> BondVerificationResult:
+        vertex_calls.append(cand.condition_id)
+        return BondVerificationResult(
+            fact_confirmed=True,
+            confirmed_outcome=cand.target_outcome,
+            dispute_risk="LOW",
+            confidence=0.99,
+            source_url="https://www.binance.com/en/trade/ETH_USDT",
+            expected_settlement_hours=1.0,
+            reason="Hallucinated 12:34 ET when it was 12:34 UTC",
+            model_name="gemini-3-flash-preview",
+            used_grounding=True,
+        )
+
+    verifier = VertexBondVerifier(VertexBondConfig(), transport_override=hallucinating_vertex)
+    api = _FakeBondsAPI([eth_market], [books, books, books])
+    current_clock = [incident_now]
+    engine = BondsEngine(cfg=cfg, db=db, api=api, verifier=verifier, now_fn=lambda: current_clock[0])
+
+    # Run at 12:34:50 UTC (4.4h before 17:00 UTC) -> HARD BLOCKED!
+    res_before = await engine.run_cycle()
+    assert res_before["before_deadline_rejected"] == 1
+    assert res_before["prefilter_candidates"] == 0
+    assert res_before["verifications_live"] == 0
+    assert res_before["opened_positions"] == 0
+    assert vertex_calls == []
+    assert await db.get_open_positions() == []
+    cur = await db.conn.execute("SELECT reason, details FROM skipped_signals WHERE condition_id = '0xeth1600_pos3'")
+    rows = await cur.fetchall()
+    assert len(rows) == 1
+    assert rows[0]["reason"] == "SKIP_BEFORE_DEADLINE"
+    assert "2026-12-19T17:00:00Z" in rows[0]["details"]
+
+    # Advance clock to 17:01:00 UTC (after deadline) -> NOW allowed to verify & open!
+    current_clock[0] = datetime(2026, 12, 19, 17, 1, 0, tzinfo=timezone.utc)
+    res_after = await engine.run_cycle()
+    assert res_after["before_deadline_rejected"] == 0
+    assert res_after["prefilter_candidates"] == 1
+    assert res_after["verifications_live"] == 1
+    assert res_after["opened_positions"] == 1
+    assert vertex_calls == ["0xeth1600_pos3"]
+    assert len(await db.get_open_positions()) == 1
+
+    # Also test umaResolutionStatus == "proposed" BEFORE deadline -> ALLOWED!
+    eth_proposed = dict(eth_market)
+    eth_proposed["conditionId"] = "0xeth_proposed"
+    eth_proposed["events"] = [{"slug": "ethereum-proposed-event"}]
+    eth_proposed["clobTokenIds"] = '["ethp_yes", "ethp_no"]'
+    eth_proposed["umaResolutionStatus"] = "proposed"
+    books_prop = {
+        "ethp_no": _book([(0.946, 500.0)], [(0.940, 500.0)]),
+        "ethp_yes": _book([(0.060, 500.0)], [(0.050, 500.0)]),
+    }
+    api_prop = _FakeBondsAPI([eth_proposed], [books_prop, books_prop])
+    current_clock[0] = incident_now
+    engine_prop = BondsEngine(cfg=cfg, db=db, api=api_prop, verifier=verifier, now_fn=lambda: current_clock[0])
+    res_prop = await engine_prop.run_cycle()
+    assert res_prop["before_deadline_rejected"] == 0
+    assert res_prop["prefilter_candidates"] == 1
+    assert res_prop["opened_positions"] == 1
+    await db.close()
+
+
+def test_bond_verifier_prompts_include_explicit_utc_and_us_eastern_timestamps() -> None:
+    """Both Stage 1 and Stage 2 prompts must show exact UTC + US Eastern (EST/EDT) time and anti-confusion rule."""
+    winter_utc = datetime(2026, 12, 19, 12, 34, 0, tzinfo=timezone.utc)
+    dual_winter = format_utc_and_eastern(winter_utc)
+    assert "Current UTC: 2026-12-19 12:34 UTC" in dual_winter
+    assert "Current US Eastern: 2026-12-19 07:34 EST" in dual_winter
+
+    summer_utc = datetime(2026, 7, 15, 16, 0, 0, tzinfo=timezone.utc)
+    dual_summer = format_utc_and_eastern(summer_utc)
+    assert "Current UTC: 2026-07-15 16:00 UTC" in dual_summer
+    assert "Current US Eastern: 2026-07-15 12:00 EDT" in dual_summer
+
+    cands, _ = extract_bond_candidates(
+        [_make_gamma_market("0xprompt_test", hours_from_now=-1.0)],
+        now_utc=NOW,
+    )
+    assert len(cands) == 1
+    cand = cands[0]
+
+    p1 = build_stage1_prompt(cand, winter_utc)
+    assert "Current UTC: 2026-12-19 12:34 UTC" in p1
+    assert "Current US Eastern: 2026-12-19 07:34 EST" in p1
+    assert "NEVER treat a candle or deadline as closed" in p1
+
+    p2 = build_stage2_lawyer_prompt(
+        cand,
+        winter_utc,
+        stage1_evidence="Official source checked.",
+        stage1_outcome="YES",
+        stage1_urls=["https://example.com/official"],
+    )
+    assert "Current UTC: 2026-12-19 12:34 UTC" in p2
+    assert "Current US Eastern: 2026-12-19 07:34 EST" in p2
+    assert "NEVER treat a candle or deadline as closed" in p2

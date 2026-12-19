@@ -29,8 +29,8 @@ class BondCandidate:
     gamma_opposite_price: float
     fee_rate: float
     fee_exponent: float
-    settlement_cue: str  # "uma_proposed" | "past_end_date" | "near_expiry_72h"
-    priority_tier: int  # 1 (highest: proposed or ended <=96h ago), 2 (<=72h left), 3 (ended >96h ago)
+    settlement_cue: str  # "uma_proposed" | "past_end_date"
+    priority_tier: int  # 1 (highest: proposed or ended <=96h ago), 3 (ended >96h ago)
 
 
 @dataclass(slots=True)
@@ -41,6 +41,19 @@ class DisputeReject:
     outcome: str
     price: float
     volume_usd: float
+    details: str
+
+
+@dataclass(slots=True)
+class DeadlineReject:
+    condition_id: str
+    event_slug: str
+    question: str
+    outcome: str
+    price: float
+    volume_usd: float
+    end_date: str
+    hours_to_end: float
     details: str
 
 
@@ -61,7 +74,46 @@ def is_uma_disputed(uma_status: str | None) -> bool:
 
 def is_uma_proposed(uma_status: str | None) -> bool:
     s = str(uma_status or "").strip().lower()
-    return s == "proposed" or "propos" in s
+    return s == "proposed"
+
+
+def is_deadline_reached_or_proposed(
+    *,
+    end_date: str | datetime | None,
+    uma_status: str | None,
+    now_utc: datetime,
+) -> tuple[bool, str | None]:
+    """Hard Python deadline lock preventing pre-deadline LLM hallucinations (UTC/ET mixups).
+
+    Allows verification/entry STRICTLY ONLY if:
+      1. `umaResolutionStatus == "proposed"`, OR
+      2. `now_utc >= end_date` (UTC market deadline has already been reached/passed).
+
+    Otherwise returns `(False, detail)` for `SKIP_BEFORE_DEADLINE`.
+    """
+    if is_uma_proposed(uma_status):
+        return True, None
+
+    now = now_utc.astimezone(timezone.utc) if now_utc.tzinfo is not None else now_utc.replace(tzinfo=timezone.utc)
+    if isinstance(end_date, datetime):
+        end_dt: datetime | None = (
+            end_date.astimezone(timezone.utc) if end_date.tzinfo is not None else end_date.replace(tzinfo=timezone.utc)
+        )
+    else:
+        end_dt = parse_iso_utc(str(end_date) if end_date else None)
+
+    if end_dt is None:
+        return False, f"missing_end_date;uma_status={str(uma_status or 'none').strip() or 'none'}"
+
+    if now >= end_dt:
+        return True, None
+
+    rem_hours = (end_dt - now).total_seconds() / 3600.0
+    return (
+        False,
+        f"now_utc={now.strftime('%Y-%m-%dT%H:%M:%SZ')}<end_date={end_dt.strftime('%Y-%m-%dT%H:%M:%SZ')}"
+        f"(rem={rem_hours:.2f}h);uma_status={str(uma_status or 'none').strip() or 'none'}",
+    )
 
 
 def _extract_event_slug(market: Mapping[str, Any]) -> str:
@@ -83,13 +135,16 @@ def extract_bond_candidates(
     max_hours_to_end: float = 72.0,
     default_fee_rate: float = 0.01,
     default_fee_exponent: float = 1.0,
+    deadline_rejects_out: list[DeadlineReject] | None = None,
 ) -> tuple[list[BondCandidate], list[DisputeReject]]:
     """Step 1 Python prefilter (zero LLM calls).
 
     Returns `(candidates, immediate_dispute_rejects)`:
     - Filters active binary Yes/No markets with `volume >= $10,000`.
     - Immediately flags any high-prob market with `umaResolutionStatus` containing `disputed` as `DisputeReject`.
-    - Requires settlement proximity cue: `umaResolutionStatus == "proposed"` OR `endDate <= now` OR `hours_to_end <= 72h`.
+    - Hard Python deadline lock: passes STRICTLY ONLY when `umaResolutionStatus == "proposed"` OR `now_utc >= endDate`
+      (no `<=72h` pre-deadline exception; rejected pre-deadline markets are appended to `deadline_rejects_out` for
+      `SKIP_BEFORE_DEADLINE`).
     - Uses a narrow Gamma pre-window `[min_price - 0.02, min(0.997, max_price + 0.005)]` before exact CLOB VWAP validation.
     """
     now = now_utc or datetime.now(timezone.utc)
@@ -176,19 +231,35 @@ def extract_bond_candidates(
             )
             continue
 
-        # Completion / proximity cue check
-        proposed = is_uma_proposed(uma_status)
-        if proposed:
+        # Hard Python deadline lock: allow STRICTLY ONLY `umaResolutionStatus == "proposed"` OR `now_utc >= end_date`
+        deadline_ok, deadline_detail = is_deadline_reached_or_proposed(
+            end_date=end_dt,
+            uma_status=uma_status,
+            now_utc=now,
+        )
+        if not deadline_ok:
+            if deadline_rejects_out is not None:
+                deadline_rejects_out.append(
+                    DeadlineReject(
+                        condition_id=cid,
+                        event_slug=event_slug,
+                        question=question,
+                        outcome=target_outcome,
+                        price=target_px,
+                        volume_usd=vol,
+                        end_date=end_dt.strftime("%Y-%m-%dT%H:%M:%SZ") if end_dt else "",
+                        hours_to_end=round(hours_to_end, 2),
+                        details=deadline_detail or "before_deadline",
+                    )
+                )
+            continue
+
+        if is_uma_proposed(uma_status):
             cue = "uma_proposed"
             tier = 1
-        elif end_dt is not None and hours_to_end <= 0.0:
+        else:
             cue = "past_end_date"
             tier = 1 if abs(hours_to_end) <= 96.0 else 3
-        elif end_dt is not None and hours_to_end <= max_hours_to_end and target_px >= min_price - 0.015:
-            cue = "near_expiry_72h"
-            tier = 2
-        else:
-            continue
 
         fee_rate, fee_exp = extract_fee_schedule(
             m,

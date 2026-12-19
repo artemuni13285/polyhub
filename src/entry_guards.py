@@ -22,6 +22,8 @@ from typing import Any, Iterable, Mapping
 
 _SECONDARY_EVENT_SLUG_SUFFIXES: tuple[str, ...] = (
     "-more-markets",
+    "-total-corners",
+    "-corners",
     "-player-props",
     "-team-props",
     "-alt-lines",

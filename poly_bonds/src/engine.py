@@ -20,7 +20,13 @@ from .orderbook import (
     simulate_sell_shares,
 )
 from .polymarket_api import PolymarketAPIError, PolymarketBondsClient, resolve_position_from_sources
-from .prefilter import check_book_dispute_signals, extract_bond_candidates, is_uma_disputed
+from .prefilter import (
+    DeadlineReject,
+    check_book_dispute_signals,
+    extract_bond_candidates,
+    is_deadline_reached_or_proposed,
+    is_uma_disputed,
+)
 
 logger = logging.getLogger("poly_bonds.engine")
 
@@ -378,6 +384,7 @@ class BondsEngine:
                 max_pages_top=self.cfg.max_markets_pages_top,
                 per_page=self.cfg.markets_per_page,
             )
+            before_deadline_rejects: list[DeadlineReject] = []
             candidates, gamma_disputes = extract_bond_candidates(
                 raw_markets,
                 now_utc=now_utc,
@@ -387,6 +394,7 @@ class BondsEngine:
                 max_hours_to_end=self.cfg.max_hours_to_end,
                 default_fee_rate=self.cfg.default_fee_rate,
                 default_fee_exponent=self.cfg.default_fee_exponent,
+                deadline_rejects_out=before_deadline_rejects,
             )
 
             for dr in gamma_disputes:
@@ -399,6 +407,26 @@ class BondsEngine:
                     price=dr.price,
                     volume_usd=dr.volume_usd,
                     details=dr.details,
+                )
+
+            for bdr in before_deadline_rejects:
+                await self._log_skip_throttled(
+                    reason="SKIP_BEFORE_DEADLINE",
+                    condition_id=bdr.condition_id,
+                    event_slug=bdr.event_slug,
+                    question=bdr.question,
+                    outcome=bdr.outcome,
+                    price=bdr.price,
+                    volume_usd=bdr.volume_usd,
+                    details=bdr.details,
+                )
+            if before_deadline_rejects:
+                sample = before_deadline_rejects[0]
+                logger.info(
+                    "SKIP_BEFORE_DEADLINE blocked %d pre-deadline market(s) before Vertex AI (e.g. '%s' %s)",
+                    len(before_deadline_rejects),
+                    sample.question[:58],
+                    sample.details,
                 )
 
             # 4. Batch fetch CLOB books for candidate target + opposite tokens
@@ -482,6 +510,26 @@ class BondsEngine:
 
             # 5. Step 2 Two-Stage Vertex AI + Google Search Grounding verification + Step 3 RECHECK_3S
             for cand, initial_quote in passed_book_stage:
+                # Defense-in-depth hard lock BEFORE cache lookup / Vertex AI call
+                dl_ok, dl_detail = is_deadline_reached_or_proposed(
+                    end_date=cand.end_date,
+                    uma_status=cand.uma_status,
+                    now_utc=now_utc,
+                )
+                if not dl_ok:
+                    await self._log_skip_throttled(
+                        reason="SKIP_BEFORE_DEADLINE",
+                        condition_id=cand.condition_id,
+                        event_slug=cand.event_slug,
+                        question=cand.question,
+                        outcome=cand.target_outcome,
+                        price=initial_quote.entry_vwap,
+                        net_roi=initial_quote.net_roi,
+                        volume_usd=cand.volume_usd,
+                        details=f"PRE_VERTEX:{dl_detail}",
+                    )
+                    continue
+
                 # Re-check capital & exposure caps before spending Vertex credits / entering
                 state = await self.db.get_bot_state()
                 total_open_cost, by_event = await self.db.get_open_exposure_totals()
@@ -664,6 +712,28 @@ class BondsEngine:
                     )
                     continue
 
+                # Final defense-in-depth hard deadline lock immediately BEFORE opening position
+                exec_now_utc = self._now_fn()
+                exec_dl_ok, exec_dl_detail = is_deadline_reached_or_proposed(
+                    end_date=cand.end_date,
+                    uma_status=cand.uma_status,
+                    now_utc=exec_now_utc,
+                )
+                if not exec_dl_ok:
+                    await self._log_skip_throttled(
+                        reason="SKIP_BEFORE_DEADLINE",
+                        condition_id=cand.condition_id,
+                        event_slug=cand.event_slug,
+                        question=cand.question,
+                        outcome=cand.target_outcome,
+                        price=live_quote.entry_vwap,
+                        net_roi=live_quote.net_roi,
+                        volume_usd=cand.volume_usd,
+                        details=f"PRE_OPEN:{exec_dl_detail}",
+                        force=True,
+                    )
+                    continue
+
                 # Open paper position atomically!
                 pos_id, cash_after = await self.db.open_bond_position(
                     condition_id=cand.condition_id,
@@ -709,6 +779,7 @@ class BondsEngine:
                 "markets_scanned": len(raw_markets),
                 "prefilter_candidates": len(candidates),
                 "gamma_disputes_rejected": len(gamma_disputes),
+                "before_deadline_rejected": len(before_deadline_rejects),
                 "book_passed_candidates": len(passed_book_stage),
                 "verifications_live": verified_live,
                 "verifications_cache_hits": cache_hits,

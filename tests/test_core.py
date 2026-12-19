@@ -258,11 +258,13 @@ class TestSQLiteAccounting(unittest.IsolatedAsyncioTestCase):
             ],
         )
         self.assertTrue(all(w.category for w in cfg.tracked_wallets))
-        # Audit 2026-12-18 cleanup: sinasinner, fg383dgjdflk2, LuckyLoo, iagoWFLD disabled -> 14/27 active
-        self.assertEqual(sum(1 for w in cfg.tracked_wallets if w.is_active), 14)
+        # Audit 2026-12-19 cleanup: Richidd disabled alongside sinasinner/fg383/LuckyLoo/iagoWFLD -> 13/27 active
+        self.assertEqual(sum(1 for w in cfg.tracked_wallets if w.is_active), 13)
         by_name = {w.label.split(" · ")[0]: w for w in cfg.tracked_wallets}
-        for disabled_name in ("sinasinner", "fg383dgjdflk2", "LuckyLoo", "iagoWFLD"):
+        for disabled_name in ("Richidd", "sinasinner", "fg383dgjdflk2", "LuckyLoo", "iagoWFLD"):
             self.assertFalse(by_name[disabled_name].is_active, f"{disabled_name} must be disabled")
+        for new5_name in ("cosmicxbt", "JhonAlexanderHinestroza", "skk1ch", "0xb14d_nba", "PeruvianPuffPepper"):
+            self.assertTrue(by_name[new5_name].is_active, f"{new5_name} must remain active")
         self.assertTrue(by_name["Liquidifier"].is_active)
         self.assertTrue(by_name["Liquidifier"].ignore_whale_sells)
         self.assertTrue(cfg.wallet_ignores_sells(by_name["Liquidifier"].address))
@@ -348,12 +350,12 @@ class TestSQLiteAccounting(unittest.IsolatedAsyncioTestCase):
                 cfg.tracked_wallets + [_WC(address="0xdead00000000000000000000000000000000beef", label="Dormant")],
                 now_ts=1797000005,
             )
-            self.assertEqual(len(await db.get_active_wallets()), 15)
+            self.assertEqual(len(await db.get_active_wallets()), 14)
             active_after_prune = await db.sync_tracked_wallets(cfg.tracked_wallets, now_ts=1797000010)
-            self.assertEqual(len(active_after_prune), 14)
+            self.assertEqual(len(active_after_prune), 13)
 
             wstats = await db.get_wallet_stats("poly_copy")
-            # All 14 active tracked wallets appear, sorted by realized PnL desc
+            # 13 active tracked wallets + 1 disabled wallet with historical trades (Richidd) = 14 entries
             self.assertEqual(len(wstats), 14)
             self.assertEqual(wstats[0]["label"], "COMEONDUDE · Спорт")
             self.assertAlmostEqual(wstats[0]["realized_pnl_usd"], 58.5, places=4)

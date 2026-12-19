@@ -813,6 +813,9 @@ class TestEndToEndCopyEntryGuards(unittest.IsolatedAsyncioTestCase):
         # 1) Pure slug normalization cases
         self.assertEqual(normalize_event_slug("aus-syd-per-2026-12-18-more-markets"), "aus-syd-per-2026-12-18")
         self.assertEqual(normalize_event_slug("AUS-SYD-PER-2026-12-18-MORE-MARKETS "), "aus-syd-per-2026-12-18")
+        self.assertEqual(normalize_event_slug("sea-fro-laz-2026-12-18-total-corners"), "sea-fro-laz-2026-12-18")
+        self.assertEqual(normalize_event_slug("SEA-FRO-LAZ-2026-12-18-TOTAL-CORNERS"), "sea-fro-laz-2026-12-18")
+        self.assertEqual(normalize_event_slug("epl-ars-che-2026-12-20-corners"), "epl-ars-che-2026-12-20")
         self.assertEqual(normalize_event_slug("nba-atl-den-2026-12-17-player-props"), "nba-atl-den-2026-12-17")
         self.assertEqual(normalize_event_slug("nba-atl-den-2026-12-17-alt-lines"), "nba-atl-den-2026-12-17")
         self.assertEqual(normalize_event_slug("epl-mac-hul-2026-12-19"), "epl-mac-hul-2026-12-19")
@@ -821,12 +824,28 @@ class TestEndToEndCopyEntryGuards(unittest.IsolatedAsyncioTestCase):
             canonical_event_key("aus-syd-per-2026-12-18"),
         )
         self.assertEqual(
+            canonical_event_key("sea-fro-laz-2026-12-18-total-corners"),
+            canonical_event_key("sea-fro-laz-2026-12-18"),
+        )
+        self.assertEqual(
+            canonical_event_key("sea-fro-laz-2026-12-18-corners"),
+            canonical_event_key("sea-fro-laz-2026-12-18"),
+        )
+        self.assertEqual(
             extract_event_meta_from_event({"eventSlug": "aus-syd-per-2026-12-18-more-markets"})[0],
             "aus-syd-per-2026-12-18",
         )
         self.assertEqual(
+            extract_event_meta_from_event({"eventSlug": "sea-fro-laz-2026-12-18-total-corners"})[0],
+            "sea-fro-laz-2026-12-18",
+        )
+        self.assertEqual(
             extract_event_meta_from_gamma({"events": [{"slug": "spl-hil-abh-2026-12-17-more-markets"}]})[0],
             "spl-hil-abh-2026-12-17",
+        )
+        self.assertEqual(
+            extract_event_meta_from_gamma({"events": [{"slug": "sea-fro-laz-2026-12-18-total-corners"}]})[0],
+            "sea-fro-laz-2026-12-18",
         )
 
         # 2) End-to-end DB + PolyCopyBot event_exposure_cap check (including legacy unnormalized DB row)

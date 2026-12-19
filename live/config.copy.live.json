@@ -46,7 +46,7 @@
       "address": "0x934a375567da25fb5b8989b870d62087fd4ca684",
       "label": "Richidd · Спорт/Кибер",
       "category": "Спорт/Кибер",
-      "is_active": true,
+      "is_active": false,
       "ignore_whale_sells": true
     },
     {
