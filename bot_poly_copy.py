@@ -33,6 +33,7 @@ from src.entry_guards import (
     normalize_event_slug,
 )
 from src.orderbook import (
+    get_best_ask,
     get_best_bid,
     simulate_buy_from_book,
     simulate_sell_from_book,
@@ -506,7 +507,7 @@ class PositionValuation:
     mark_price: float
     mark_value_usd: float
     unrealized_pnl_usd: float
-    price_source: str  # "best_bid" | "resolved" | "fallback_entry"
+    price_source: str  # "best_bid" | "resolved" | "empty_bids_zero" | "fallback_api_error" | "fallback_entry"
 
 
 @dataclass(slots=True)
@@ -631,6 +632,9 @@ class PolyCopyBot:
         self._consecutive_api_errors: int = 0
         self._consecutive_rate_limits: int = 0
         self._rate_limit_backoff_sec: float = 0.0
+        self._ks_mtm_debounce_ticks: int = 3
+        self._ks_daily_mtm_breach_ticks: int = 0
+        self._ks_dd_mtm_breach_ticks: int = 0
         self._wallet_labels: dict[str, str] = {}
         self._live_usdc_cache: tuple[float, float] | None = None
 
@@ -1090,6 +1094,8 @@ class PolyCopyBot:
     ) -> None:
         await self.db.set_bot_active(self.cfg.bot_id, is_active=False, pause_reason=reason)
         self._consecutive_api_errors = 0
+        self._ks_daily_mtm_breach_ticks = 0
+        self._ks_dd_mtm_breach_ticks = 0
         logger.critical("KILL-SWITCH СРАБОТАЛ: %s", reason)
 
         if snapshot is None:
@@ -1152,7 +1158,8 @@ class PolyCopyBot:
             if best_bid is not None:
                 mark_price = best_bid
             else:
-                # If CLOB book is missing/empty (e.g., market just closed), inspect CLOB & Gamma before defaulting
+                # If CLOB book is missing (API error) or has no bids (e.g., losing token waiting for resolution),
+                # inspect CLOB & Gamma resolution before valuing.
                 if pos.condition_id not in clob_market_cache:
                     try:
                         clob_market_cache[pos.condition_id] = await self.api.get_clob_market(
@@ -1180,7 +1187,17 @@ class PolyCopyBot:
                 if is_res and settle_px is not None:
                     mark_price = settle_px
                     price_source = "resolved"
+                elif book is None:
+                    # API failure fetching CLOB orderbook: safe fallback to entry price
+                    mark_price = pos.avg_entry_price
+                    price_source = "fallback_api_error"
+                elif get_best_ask(book) is not None:
+                    # Valid CLOB book with empty bids and active asks (e.g., dead token ask=$0.001):
+                    # liquidation value is $0.00 — NEVER inflate back to avg_entry_price!
+                    mark_price = 0.0
+                    price_source = "empty_bids_zero"
                 else:
+                    # Valid book with both bids and asks empty and market not resolved yet
                     mark_price = pos.avg_entry_price
                     price_source = "fallback_entry"
 
@@ -1196,11 +1213,13 @@ class PolyCopyBot:
                 )
             )
 
+        realized_equity_usd = state.cash_usd + open_cost_usd
         equity_usd = state.cash_usd + open_value_usd
 
-        # Midnight local-time reset for daily_start_equity_usd & peak watermark update
+        # Midnight local-time reset for daily_start_equity_usd (honest MTM)
+        # & High-Water Mark peak update strictly from realized_equity (immune to 1-min live MTM spikes)
         today_str = self._today_local_str()
-        peak_equity = max(state.peak_equity_usd, equity_usd)
+        peak_equity = max(state.peak_equity_usd, realized_equity_usd)
         daily_start = state.daily_start_equity_usd
         reset_date = state.daily_reset_date or today_str
 
@@ -1525,7 +1544,14 @@ class PolyCopyBot:
             async def _fetch_bid(tid: str) -> tuple[str, float | None]:
                 try:
                     book = await self.api.get_orderbook(tid)
-                    return tid, get_best_bid(book)
+                    if book is None:
+                        return tid, None
+                    bid = get_best_bid(book)
+                    if bid is not None:
+                        return tid, bid
+                    if get_best_ask(book) is not None:
+                        return tid, 0.0
+                    return tid, None
                 except Exception:
                     return tid, None
 
@@ -3908,39 +3934,143 @@ class PolyCopyBot:
     # ------------------------------------------------------------------
     # Loop 3: Kill-Switch Monitor (every 60s)
     # ------------------------------------------------------------------
+    async def _evaluate_kill_switch_snapshot(self, snap: PortfolioSnapshot) -> bool:
+        """Evaluate daily loss and max drawdown against Kill-Switch limits.
+
+        Realized ("Факт") breaches trigger immediately; floating MTM breaches
+        require ``self._ks_mtm_debounce_ticks`` (default 3) consecutive ticks
+        to filter out transient live-match / thin-book dips.
+        """
+        if not snap.state.is_active:
+            self._ks_daily_mtm_breach_ticks = 0
+            self._ks_dd_mtm_breach_ticks = 0
+            return False
+
+        debounce_ticks = max(1, int(getattr(self, "_ks_mtm_debounce_ticks", 3)))
+        realized_eq = snap.state.cash_usd + snap.open_cost_usd
+        realized_pnl_total = realized_eq - snap.state.initial_balance_usd
+        mode_tag = "MTM / плавающий" if snap.unrealized_pnl_usd < -0.01 else "Факт"
+
+        daily_start = snap.state.daily_start_equity_usd
+        realized_daily_pct = (
+            ((realized_eq - daily_start) / daily_start * 100.0) if daily_start > 0 else 0.0
+        )
+        peak_eq = snap.state.peak_equity_usd
+        realized_dd_pct = (
+            (max(0.0, peak_eq - realized_eq) / peak_eq * 100.0) if peak_eq > 0 else 0.0
+        )
+
+        # 1. Daily loss limit check (honest MTM equity)
+        if snap.daily_pnl_pct <= -self.cfg.daily_loss_limit_pct:
+            is_fact_daily = realized_daily_pct <= -self.cfg.daily_loss_limit_pct
+            if is_fact_daily:
+                reason = (
+                    f"Daily loss limit breached (Факт): "
+                    f"${daily_start:,.2f} -> ${snap.equity_usd:,.2f} "
+                    f"({snap.daily_pnl_pct:+.1f}% <= -{self.cfg.daily_loss_limit_pct:.1f}%, "
+                    f"delta={snap.daily_pnl_usd:+.2f}$, realized={realized_pnl_total:+.2f}$, "
+                    f"mtm={snap.unrealized_pnl_usd:+.2f}$)"
+                )
+                await self._trigger_kill_switch(reason, snapshot=snap)
+                return True
+
+            self._ks_daily_mtm_breach_ticks += 1
+            if self._ks_daily_mtm_breach_ticks >= debounce_ticks:
+                reason = (
+                    f"Daily loss limit breached ({mode_tag}, {self._ks_daily_mtm_breach_ticks}/{debounce_ticks} тиков): "
+                    f"${daily_start:,.2f} -> ${snap.equity_usd:,.2f} "
+                    f"({snap.daily_pnl_pct:+.1f}% <= -{self.cfg.daily_loss_limit_pct:.1f}%, "
+                    f"delta={snap.daily_pnl_usd:+.2f}$, realized={realized_pnl_total:+.2f}$, "
+                    f"mtm={snap.unrealized_pnl_usd:+.2f}$)"
+                )
+                await self._trigger_kill_switch(reason, snapshot=snap)
+                return True
+            logger.warning(
+                "KILL-SWITCH предупреждение (Daily MTM тик %d/%d): $%.2f -> $%.2f (%.1f%% <= -%.1f%%, realized=%+.2f$, mtm=%+.2f$)",
+                self._ks_daily_mtm_breach_ticks,
+                debounce_ticks,
+                daily_start,
+                snap.equity_usd,
+                snap.daily_pnl_pct,
+                self.cfg.daily_loss_limit_pct,
+                realized_pnl_total,
+                snap.unrealized_pnl_usd,
+            )
+        elif self._ks_daily_mtm_breach_ticks > 0:
+            logger.info(
+                "KILL-SWITCH Daily MTM предупреждение снято (был тик %d/%d): equity=$%.2f (%.1f%% > -%.1f%%)",
+                self._ks_daily_mtm_breach_ticks,
+                debounce_ticks,
+                snap.equity_usd,
+                snap.daily_pnl_pct,
+                self.cfg.daily_loss_limit_pct,
+            )
+            self._ks_daily_mtm_breach_ticks = 0
+
+        # 2. Max drawdown limit check (realized HWM peak vs honest MTM equity)
+        if snap.drawdown_pct >= self.cfg.max_drawdown_pct:
+            is_fact_dd = realized_dd_pct >= self.cfg.max_drawdown_pct
+            if is_fact_dd:
+                reason = (
+                    f"Max drawdown breached (Факт): "
+                    f"peak ${peak_eq:,.2f} -> ${snap.equity_usd:,.2f} "
+                    f"(-{snap.drawdown_pct:.1f}% >= -{self.cfg.max_drawdown_pct:.1f}%, "
+                    f"dd=-{snap.drawdown_usd:.2f}$, realized={realized_pnl_total:+.2f}$, "
+                    f"mtm={snap.unrealized_pnl_usd:+.2f}$)"
+                )
+                await self._trigger_kill_switch(reason, snapshot=snap)
+                return True
+
+            self._ks_dd_mtm_breach_ticks += 1
+            if self._ks_dd_mtm_breach_ticks >= debounce_ticks:
+                reason = (
+                    f"Max drawdown breached ({mode_tag}, {self._ks_dd_mtm_breach_ticks}/{debounce_ticks} тиков): "
+                    f"peak ${peak_eq:,.2f} -> ${snap.equity_usd:,.2f} "
+                    f"(-{snap.drawdown_pct:.1f}% >= -{self.cfg.max_drawdown_pct:.1f}%, "
+                    f"dd=-{snap.drawdown_usd:.2f}$, realized={realized_pnl_total:+.2f}$, "
+                    f"mtm={snap.unrealized_pnl_usd:+.2f}$)"
+                )
+                await self._trigger_kill_switch(reason, snapshot=snap)
+                return True
+            logger.warning(
+                "KILL-SWITCH предупреждение (Drawdown MTM тик %d/%d): peak $%.2f -> $%.2f (-%.1f%% >= -%.1f%%, dd=-%.2f$, realized=%+.2f$, mtm=%+.2f$)",
+                self._ks_dd_mtm_breach_ticks,
+                debounce_ticks,
+                peak_eq,
+                snap.equity_usd,
+                snap.drawdown_pct,
+                self.cfg.max_drawdown_pct,
+                snap.drawdown_usd,
+                realized_pnl_total,
+                snap.unrealized_pnl_usd,
+            )
+        elif self._ks_dd_mtm_breach_ticks > 0:
+            logger.info(
+                "KILL-SWITCH Drawdown MTM предупреждение снято (был тик %d/%d): peak $%.2f -> $%.2f (-%.1f%% < -%.1f%%)",
+                self._ks_dd_mtm_breach_ticks,
+                debounce_ticks,
+                peak_eq,
+                snap.equity_usd,
+                snap.drawdown_pct,
+                self.cfg.max_drawdown_pct,
+            )
+            self._ks_dd_mtm_breach_ticks = 0
+
+        return False
+
     async def kill_switch_loop(self) -> None:
         logger.info(
-            "Запущен мониторинг Kill-Switch (интервал %.0f сек; дневной лимит -%.1f%%, макс. просадка -%.1f%%)",
+            "Запущен мониторинг Kill-Switch (интервал %.0f сек; дневной лимит -%.1f%%, макс. просадка -%.1f%%, peak=realized, mtm_debounce=%d тика)",
             self.cfg.kill_switch_check_interval_sec,
             self.cfg.daily_loss_limit_pct,
             self.cfg.max_drawdown_pct,
+            self._ks_mtm_debounce_ticks,
         )
         await self._sleep_cancelable(10.0)
         while not self.stop_event.is_set():
             try:
                 snap = await self.compute_portfolio_snapshot(update_watermarks=True)
-                if snap.state.is_active:
-                    realized_eq = snap.state.cash_usd + snap.open_cost_usd
-                    realized_pnl_total = realized_eq - snap.state.initial_balance_usd
-                    mode_tag = "MTM / плавающий" if snap.unrealized_pnl_usd < -0.01 else "Факт"
-                    if snap.daily_pnl_pct <= -self.cfg.daily_loss_limit_pct:
-                        reason = (
-                            f"Daily loss limit breached ({mode_tag}): "
-                            f"${snap.state.daily_start_equity_usd:,.2f} -> ${snap.equity_usd:,.2f} "
-                            f"({snap.daily_pnl_pct:+.1f}% <= -{self.cfg.daily_loss_limit_pct:.1f}%, "
-                            f"delta={snap.daily_pnl_usd:+.2f}$, realized={realized_pnl_total:+.2f}$, "
-                            f"mtm={snap.unrealized_pnl_usd:+.2f}$)"
-                        )
-                        await self._trigger_kill_switch(reason, snapshot=snap)
-                    elif snap.drawdown_pct >= self.cfg.max_drawdown_pct:
-                        reason = (
-                            f"Max drawdown breached ({mode_tag}): "
-                            f"peak ${snap.state.peak_equity_usd:,.2f} -> ${snap.equity_usd:,.2f} "
-                            f"(-{snap.drawdown_pct:.1f}% >= -{self.cfg.max_drawdown_pct:.1f}%, "
-                            f"dd=-{snap.drawdown_usd:.2f}$, realized={realized_pnl_total:+.2f}$, "
-                            f"mtm={snap.unrealized_pnl_usd:+.2f}$)"
-                        )
-                        await self._trigger_kill_switch(reason, snapshot=snap)
+                await self._evaluate_kill_switch_snapshot(snap)
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -4527,14 +4657,17 @@ class PolyCopyBot:
         prev_reason = (state.pause_reason or "") if state else ""
 
         self._consecutive_api_errors = 0
+        self._ks_daily_mtm_breach_ticks = 0
+        self._ks_dd_mtm_breach_ticks = 0
         await self.db.advance_all_wallets_ts(int(time.time()))
 
         snap = await self.compute_portfolio_snapshot(update_watermarks=False)
+        realized_eq = snap.state.cash_usd + snap.open_cost_usd
         reset_note = ""
         if "Daily loss" in prev_reason:
             await self.db.update_equity_watermarks(
                 bot_id=self.cfg.bot_id,
-                peak_equity_usd=max(snap.state.peak_equity_usd, snap.equity_usd),
+                peak_equity_usd=max(snap.state.peak_equity_usd, realized_eq),
                 daily_start_equity_usd=snap.equity_usd,
                 daily_reset_date=self._today_local_str(),
             )
@@ -4542,11 +4675,11 @@ class PolyCopyBot:
         elif "Max drawdown" in prev_reason:
             await self.db.update_equity_watermarks(
                 bot_id=self.cfg.bot_id,
-                peak_equity_usd=snap.equity_usd,
+                peak_equity_usd=realized_eq,
                 daily_start_equity_usd=snap.state.daily_start_equity_usd,
                 daily_reset_date=self._today_local_str(),
             )
-            reset_note = f"\nПик equity сброшен на текущую equity (${snap.equity_usd:,.2f})."
+            reset_note = f"\nПик equity сброшен на текущий реализованный капитал (${realized_eq:,.2f})."
 
         await self.db.set_bot_active(self.cfg.bot_id, is_active=True, pause_reason=None)
         logger.info("Бот возобновлён через Telegram (prev_reason=%r).", prev_reason)

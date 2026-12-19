@@ -1470,5 +1470,292 @@ class TestSetupLiveWalletCli(unittest.TestCase):
             self.assertAlmostEqual(ex.cfg.max_order_pct or 0.0, 4.0)
 
 
+class TestPortfolioSnapshotAndKillSwitchHardening(unittest.TestCase):
+    """Tests for empty-bids MTM fix, realized-only peak HWM, and 3-tick MTM KS debounce."""
+
+    def _make_bot(self, tmpdir: str, *, max_dd_pct: float = 20.0, daily_loss_pct: float = 15.0):
+        from bot_poly_copy import PolyCopyBot
+        from src.config import BotConfig
+
+        cfg = BotConfig(
+            bot_id="live_poly_copy",
+            db_path=str(Path(tmpdir) / "live_test.db"),
+            execution_mode="PAPER",
+            sizing_mode="percent",
+            initial_balance_usd=396.06,
+            max_drawdown_pct=max_dd_pct,
+            daily_loss_limit_pct=daily_loss_pct,
+            timezone="Asia/Tomsk",
+        )
+        bot = PolyCopyBot(cfg)
+        bot.tg.notify_kill_switch = AsyncMock()
+        return bot
+
+    async def _seed_position(
+        self,
+        bot,
+        *,
+        condition_id: str,
+        market_question: str,
+        token_id: str,
+        outcome: str,
+        shares: float,
+        cost_usd: float,
+        source_wallet: str = "0xwhale",
+    ) -> None:
+        avg_px = cost_usd / shares
+        await bot.db.conn.execute(
+            """
+            INSERT INTO positions (
+                bot_id, condition_id, market_question, token_id, outcome,
+                shares, avg_entry_price, cost_usd, source_wallet, status,
+                opened_at, buy_count, execution_status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', '2026-12-19T15:00:00Z', 1, 'FILLED')
+            """,
+            (
+                bot.cfg.bot_id,
+                condition_id,
+                market_question,
+                token_id,
+                outcome,
+                shares,
+                avg_px,
+                cost_usd,
+                source_wallet,
+            ),
+        )
+        await bot.db.conn.commit()
+
+    async def _set_cash(self, bot, cash_usd: float) -> None:
+        await bot.db.conn.execute(
+            "UPDATE bots_state SET cash_usd = ? WHERE bot_id = ?",
+            (cash_usd, bot.cfg.bot_id),
+        )
+        await bot.db.conn.commit()
+
+    def test_empty_bids_with_asks_zero_vs_api_error_fallback_and_midnight_reset(self) -> None:
+        from src.polymarket_api import PolymarketAPIError
+
+        with tempfile.TemporaryDirectory() as td:
+            bot = self._make_bot(td)
+
+            async def _run():
+                await bot.db.connect()
+                try:
+                    await bot.db.ensure_bot_state("live_poly_copy", 396.06, "2026-12-19")
+                    # Open 3 positions:
+                    # 1) Active live market with real bid ($0.50)
+                    await self._seed_position(
+                        bot,
+                        condition_id="0xcond_live",
+                        market_question="Live match",
+                        token_id="tok_live",
+                        outcome="Yes",
+                        shares=20.0,
+                        cost_usd=10.0,
+                    )
+                    # 2) Dead losing market (reproduces #54 Travaglia / #45 Osasuna):
+                    #    CLOB book returned validly with bids=[] and asks=[0.001], not resolved yet
+                    await self._seed_position(
+                        bot,
+                        condition_id="0xcond_dead",
+                        market_question="Dead losing match (#54/#45)",
+                        token_id="tok_dead",
+                        outcome="Under",
+                        shares=18.1875,
+                        cost_usd=11.64,
+                    )
+                    # 3) Token whose orderbook request fails with PolymarketAPIError (book is None)
+                    await self._seed_position(
+                        bot,
+                        condition_id="0xcond_err",
+                        market_question="API outage token",
+                        token_id="tok_err",
+                        outcome="No",
+                        shares=20.0,
+                        cost_usd=12.0,
+                    )
+                    # Adjust cash to match open buys: 396.06 - (10 + 11.64 + 12) = 362.42
+                    await self._set_cash(bot, 362.42)
+                    # Force midnight date rollover by setting daily_reset_date to yesterday
+                    await bot.db.update_equity_watermarks(
+                        "live_poly_copy",
+                        peak_equity_usd=396.06,
+                        daily_start_equity_usd=396.06,
+                        daily_reset_date="2026-12-18",
+                    )
+
+                    async def fake_orderbook(tid: str):
+                        if tid == "tok_live":
+                            return {"bids": [{"price": "0.50", "size": "100"}], "asks": [{"price": "0.51", "size": "100"}]}
+                        if tid == "tok_dead":
+                            return {"bids": [], "asks": [{"price": "0.001", "size": "5000"}]}
+                        raise PolymarketAPIError("503 temporary outage")
+
+                    bot.api.get_orderbook = AsyncMock(side_effect=fake_orderbook)
+                    bot.api.get_clob_market = AsyncMock(return_value={"closed": False, "tokens": []})
+                    bot.api.get_market_by_condition = AsyncMock(return_value={"closed": False})
+
+                    snap = await bot.compute_portfolio_snapshot(update_watermarks=True)
+                    by_tid = {v.position.token_id: v for v in snap.valuations}
+
+                    # Live token -> best_bid ($0.50 -> $10.00)
+                    self.assertEqual(by_tid["tok_live"].price_source, "best_bid")
+                    self.assertAlmostEqual(by_tid["tok_live"].mark_price, 0.50)
+                    self.assertAlmostEqual(by_tid["tok_live"].mark_value_usd, 10.00)
+
+                    # Dead token with empty bids & active asks -> $0.00 (empty_bids_zero), NEVER $11.64!
+                    self.assertEqual(by_tid["tok_dead"].price_source, "empty_bids_zero")
+                    self.assertAlmostEqual(by_tid["tok_dead"].mark_price, 0.0)
+                    self.assertAlmostEqual(by_tid["tok_dead"].mark_value_usd, 0.0)
+
+                    # API failure (book is None) -> safe fallback_api_error at avg_entry_price ($0.60 -> $12.00)
+                    self.assertEqual(by_tid["tok_err"].price_source, "fallback_api_error")
+                    self.assertAlmostEqual(by_tid["tok_err"].mark_price, 0.60)
+                    self.assertAlmostEqual(by_tid["tok_err"].mark_value_usd, 12.00)
+
+                    # Total honest MTM = cash ($362.42) + $10.00 + $0.00 + $12.00 = $384.42 (NOT $396.06!)
+                    self.assertAlmostEqual(snap.equity_usd, 384.42, places=2)
+                    # Midnight daily_start_equity_usd must store honest MTM ($384.42), zero phantom inflation
+                    self.assertAlmostEqual(snap.state.daily_start_equity_usd, 384.42, places=2)
+
+                    # Also verify _compute_effective_equity_usd does NOT inflate dead empty-bids token
+                    bot._mtm_bid_cache.clear()
+                    eff_eq = await bot._compute_effective_equity_usd(cache_ttl_sec=0.0)
+                    self.assertAlmostEqual(eff_eq, 384.42, places=2)
+                finally:
+                    await bot.db.close()
+
+            asyncio.run(_run())
+
+    def test_peak_equity_tracks_only_realized_equity_and_ignores_1min_mtm_spike(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bot = self._make_bot(td)
+
+            async def _run():
+                await bot.db.connect()
+                try:
+                    today = bot._today_local_str()
+                    await bot.db.ensure_bot_state("live_poly_copy", 396.06, today)
+                    await self._seed_position(
+                        bot,
+                        condition_id="0xcond_epl",
+                        market_question="Man City live match",
+                        token_id="tok_epl",
+                        outcome="Yes",
+                        shares=100.0,
+                        cost_usd=50.0,
+                    )
+                    # cash=$390.00 + open_cost=$50.00 -> realized_equity = $440.00
+                    await self._set_cash(bot, 390.00)
+                    await bot.db.update_equity_watermarks("live_poly_copy", 440.00, 440.00, today)
+
+                    # 1-minute live match MTM spike: bid jumps from $0.50 to $0.90 -> MTM = $390 + $90 = $480!
+                    bot.api.get_orderbook = AsyncMock(
+                        return_value={"bids": [{"price": "0.90", "size": "200"}], "asks": [{"price": "0.91", "size": "200"}]}
+                    )
+                    snap_spike = await bot.compute_portfolio_snapshot(update_watermarks=True)
+                    self.assertAlmostEqual(snap_spike.equity_usd, 480.00, places=2)
+                    # CRITICAL: peak_equity_usd MUST remain at realized $440.00 (NOT $480.00!)
+                    self.assertAlmostEqual(snap_spike.state.peak_equity_usd, 440.00, places=2)
+                    st_db = await bot.db.get_bot_state("live_poly_copy")
+                    self.assertAlmostEqual(st_db.peak_equity_usd, 440.00, places=2)
+
+                    # Now simulate a realized profit (cash rises to $410 -> realized_equity = $460 > $440)
+                    await self._set_cash(bot, 410.00)
+                    bot.api.get_orderbook = AsyncMock(
+                        return_value={"bids": [{"price": "0.50", "size": "200"}], "asks": [{"price": "0.51", "size": "200"}]}
+                    )
+                    snap_real = await bot.compute_portfolio_snapshot(update_watermarks=True)
+                    self.assertAlmostEqual(snap_real.state.peak_equity_usd, 460.00, places=2)
+                    st_db2 = await bot.db.get_bot_state("live_poly_copy")
+                    self.assertAlmostEqual(st_db2.peak_equity_usd, 460.00, places=2)
+                finally:
+                    await bot.db.close()
+
+            asyncio.run(_run())
+
+    def test_mtm_kill_switch_requires_3_consecutive_ticks_and_resets_on_bounce(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bot = self._make_bot(td, max_dd_pct=20.0, daily_loss_pct=30.0)
+
+            async def _run():
+                await bot.db.connect()
+                try:
+                    today = bot._today_local_str()
+                    await bot.db.ensure_bot_state("live_poly_copy", 396.06, today)
+                    # Open position cost=$100 (200 shares @ $0.50), cash=$300 -> realized=$400 (< 20% dd from peak $440)
+                    # -20% floor from peak $440.00 = $352.00
+                    await self._seed_position(
+                        bot,
+                        condition_id="0xcond_dd",
+                        market_question="Volatile match",
+                        token_id="tok_dd",
+                        outcome="Yes",
+                        shares=200.0,
+                        cost_usd=100.0,
+                    )
+                    await self._set_cash(bot, 300.00)
+                    await bot.db.update_equity_watermarks("live_poly_copy", 440.00, 400.00, today)
+
+                    async def tick_with_bid(bid_px: float) -> bool:
+                        bot.api.get_orderbook = AsyncMock(
+                            return_value={
+                                "bids": [{"price": f"{bid_px:.2f}", "size": "500"}],
+                                "asks": [{"price": f"{min(0.99, bid_px + 0.01):.2f}", "size": "500"}],
+                            }
+                        )
+                        snap = await bot.compute_portfolio_snapshot(update_watermarks=True)
+                        return await bot._evaluate_kill_switch_snapshot(snap)
+
+                    # Tick 1 below floor: bid=$0.25 -> MTM=$350.00 (-20.45% >= 20%) -> WARNING only, NOT paused
+                    with self.assertLogs("poly_copy", level="WARNING") as cm1:
+                        tripped1 = await tick_with_bid(0.25)
+                    self.assertFalse(tripped1)
+                    self.assertEqual(bot._ks_dd_mtm_breach_ticks, 1)
+                    self.assertTrue(any("тик 1/3" in m for m in cm1.output))
+                    self.assertTrue((await bot.db.get_bot_state("live_poly_copy")).is_active)
+
+                    # Tick 2 below floor: bid=$0.24 -> MTM=$348.00 (-20.91%) -> WARNING 2/3, NOT paused
+                    with self.assertLogs("poly_copy", level="WARNING") as cm2:
+                        tripped2 = await tick_with_bid(0.24)
+                    self.assertFalse(tripped2)
+                    self.assertEqual(bot._ks_dd_mtm_breach_ticks, 2)
+                    self.assertTrue(any("тик 2/3" in m for m in cm2.output))
+                    self.assertTrue((await bot.db.get_bot_state("live_poly_copy")).is_active)
+
+                    # Bounce back above floor: bid=$0.30 -> MTM=$360.00 (-18.18%) -> resets counter to 0!
+                    tripped_bounce = await tick_with_bid(0.30)
+                    self.assertFalse(tripped_bounce)
+                    self.assertEqual(bot._ks_dd_mtm_breach_ticks, 0)
+                    self.assertTrue((await bot.db.get_bot_state("live_poly_copy")).is_active)
+
+                    # Now 3 consecutive ticks below floor MUST trip Kill-Switch strictly on tick 3
+                    self.assertFalse(await tick_with_bid(0.25))  # 1/3
+                    self.assertFalse(await tick_with_bid(0.25))  # 2/3
+                    self.assertTrue((await bot.db.get_bot_state("live_poly_copy")).is_active)
+                    self.assertTrue(await tick_with_bid(0.25))   # 3/3 -> PAUSE!
+
+                    st = await bot.db.get_bot_state("live_poly_copy")
+                    self.assertFalse(st.is_active)
+                    self.assertIn("Max drawdown breached", st.pause_reason or "")
+                    self.assertIn("3/3 тиков", st.pause_reason or "")
+                    self.assertEqual(bot._ks_dd_mtm_breach_ticks, 0)
+                    self.assertEqual(bot.tg.notify_kill_switch.await_count, 1)
+
+                    # Also verify a REALIZED ("Факт") drawdown breach trips immediately on tick 1
+                    await bot.db.set_bot_active("live_poly_copy", True, None)
+                    await self._set_cash(bot, 240.00)  # realized = 240 + 100 = $340 <= $352 (-22.7%)
+                    tripped_fact = await tick_with_bid(0.50)  # open_val=$100 -> MTM=$340 = realized
+                    self.assertTrue(tripped_fact)
+                    st_fact = await bot.db.get_bot_state("live_poly_copy")
+                    self.assertFalse(st_fact.is_active)
+                    self.assertIn("Факт", st_fact.pause_reason or "")
+                finally:
+                    await bot.db.close()
+
+            asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main()
