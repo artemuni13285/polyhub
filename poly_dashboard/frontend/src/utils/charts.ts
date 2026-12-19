@@ -484,7 +484,7 @@ function extractBotTradeData(
 
   for (const row of rawLog) {
     const act = String(row.action || '').toUpperCase();
-    if (act !== 'BUY' && act !== 'SELL' && act !== 'RESOLVE' && act !== 'TAKE_PROFIT' && act !== 'ARB_EARLY_EXIT') continue;
+    if (act !== 'BUY' && act !== 'SELL' && act !== 'RESOLVE' && act !== 'TAKE_PROFIT' && act !== 'ARB_EARLY_EXIT' && act !== 'BOND_EARLY_EXIT' && act !== 'BOND_DISPUTE_STOP') continue;
     const ms = parseIsoMs(typeof row.timestamp === 'string' ? row.timestamp : null);
     if (ms === null || ms > nowMs) continue;
     const rawTitle =
@@ -516,7 +516,7 @@ function extractBotTradeData(
     for (const ev of fallbackEvents) {
       if (ev.bot_id !== bot.id) continue;
       const act = (ev.action || '').toUpperCase();
-      if (act !== 'BUY' && act !== 'SELL' && act !== 'RESOLVE' && act !== 'TAKE_PROFIT' && act !== 'ARB_EARLY_EXIT') continue;
+      if (act !== 'BUY' && act !== 'SELL' && act !== 'RESOLVE' && act !== 'TAKE_PROFIT' && act !== 'ARB_EARLY_EXIT' && act !== 'BOND_EARLY_EXIT' && act !== 'BOND_DISPUTE_STOP') continue;
       const ms = parseIsoMs(ev.timestamp);
       if (ms === null || ms > nowMs) continue;
       const title = shortenEventTitle(ev.title);
@@ -1299,7 +1299,7 @@ export function buildPortfolioProfitWindow(
     if (act === 'BUY') {
       buyTimestamps.push(ms);
     } else if (
-      (act === 'RESOLVE' || act === 'TAKE_PROFIT' || act === 'ARB_EARLY_EXIT' || act === 'SELL') &&
+      (act === 'RESOLVE' || act === 'TAKE_PROFIT' || act === 'ARB_EARLY_EXIT' || act === 'BOND_EARLY_EXIT' || act === 'BOND_DISPUTE_STOP' || act === 'SELL') &&
       ev.pnl_usd !== null &&
       ev.pnl_usd !== undefined
     ) {

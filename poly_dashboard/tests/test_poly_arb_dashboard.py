@@ -200,7 +200,7 @@ def test_production_registry_visibility_4_paper_and_1_live(monkeypatch: pytest.M
     paper_bots = [b for b in reg.get_bots(env="paper") if not b.get("archived")]
     live_bots = [b for b in reg.get_bots(env="live") if not b.get("archived")]
 
-    assert [b["id"] for b in paper_bots] == ["poly_copy", "poly_crypto", "poly_sport", "poly_arb"]
+    assert [b["id"] for b in paper_bots] == ["poly_copy", "poly_crypto", "poly_sport", "poly_arb", "poly_bonds"]
     assert [b["id"] for b in live_bots] == ["live_poly_copy"]
 
     arb = reg.get_bot("poly_arb", env="paper")

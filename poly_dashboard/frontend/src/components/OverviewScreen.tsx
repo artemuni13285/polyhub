@@ -106,7 +106,9 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
         ? 'grid grid-cols-1 md:grid-cols-2 gap-5'
         : bots.length === 3
           ? 'grid grid-cols-1 md:grid-cols-3 gap-5'
-          : 'grid grid-cols-1 md:grid-cols-2 min-[1720px]:grid-cols-4 gap-5';
+          : bots.length === 4
+            ? 'grid grid-cols-1 md:grid-cols-2 min-[1720px]:grid-cols-4 gap-5'
+            : 'grid grid-cols-1 md:grid-cols-2 min-[1720px]:grid-cols-3 gap-5';
 
   // Strictly separated financial metrics (Fact vs Floating vs Max Potential) — scoped to MICRO_LIVE when hybrid
   const scopedInitialBalanceUsd = useMemo(() => {
@@ -418,7 +420,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
                 </div>
 
                 <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-300/80 tabular-nums">
-                  <div className="flex items-center gap-3 truncate">
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
                     {scopedAllocation.map((seg) => (
                       <span key={seg.id} className="inline-flex items-center gap-1 shrink-0">
                         <span

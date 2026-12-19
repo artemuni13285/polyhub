@@ -141,8 +141,17 @@ export function actionBadgeClass(action: string): string {
   if (a === 'BUY') {
     return 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30';
   }
-  if (a === 'RESOLVE' || a === 'TAKE_PROFIT' || a === 'ARB_EARLY_EXIT' || a === 'SELL') {
+  if (a === 'RESOLVE' || a === 'TAKE_PROFIT' || a === 'ARB_EARLY_EXIT' || a === 'BOND_EARLY_EXIT' || a === 'SELL') {
     return 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-500/30';
+  }
+  if (a === 'BOND_DISPUTE_STOP' || a === 'SKIP_DISPUTE_RISK') {
+    return 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30';
+  }
+  if (a === 'SKIP_NOT_CONFIRMED') {
+    return 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30';
+  }
+  if (a === 'SKIP_NET_ROI') {
+    return 'bg-lime-500/15 text-lime-700 dark:text-lime-300 border border-lime-500/30';
   }
   if (a === 'SKIP_WINDOW_CLOSED') {
     return 'bg-teal-500/15 text-teal-700 dark:text-teal-300 border border-teal-500/30';

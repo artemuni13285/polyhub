@@ -18,6 +18,8 @@ import { useI18n } from '../i18n';
 import type {
   ArbPairItem,
   ArbPairsStats,
+  BondVerificationItem,
+  BondVerificationsStats,
   BotData,
   BotSettingField,
   BotSettingsPayload,
@@ -780,6 +782,9 @@ export const MobileStrategyDetailScreen: React.FC<MobileStrategyDetailScreenProp
   const arbPairsStats = bot.details?.arb_pairs_stats as ArbPairsStats | undefined;
   const arbPairs = (bot.details?.arb_pairs || []) as ArbPairItem[];
   const arbScanSummary = (bot.details?.last_scan_summary || {}) as Record<string, any>;
+  const bondVerifStats = bot.details?.bond_verifications_stats as BondVerificationsStats | undefined;
+  const bondVerifs = (bot.details?.bond_verifications || []) as BondVerificationItem[];
+  const bondScanSummary = (bot.details?.last_scan_summary || {}) as Record<string, any>;
 
   return (
     <div data-testid={`mobile-strategy-detail-${bot.id}`} className="space-y-3.5">
@@ -1292,6 +1297,89 @@ export const MobileStrategyDetailScreen: React.FC<MobileStrategyDetailScreenProp
                           </div>
                           <div className="line-clamp-1 font-medium">A: {pair.question_a}</div>
                           <div className="line-clamp-1 m-text-sec">B: {pair.question_b}</div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {bot.module_type === 'poly_bonds' && (
+            <div data-testid="mobile-bonds-metrics" className="space-y-3 tabular-nums">
+              <div className="m-card-sm p-4 space-y-2.5">
+                <div className="text-xs font-bold">{ms.strategy.bondsVerifSummary}</div>
+                <div className="grid grid-cols-3 gap-2 text-xs">
+                  <div className="m-tile p-2.5">
+                    <div className="text-[10px] m-text-muted">{ms.strategy.bondsPrefilterShort}</div>
+                    <div className="font-bold mt-0.5 text-lime-500">
+                      {fmtInt(Number(bondScanSummary.prefilter_candidates || 0))}
+                    </div>
+                  </div>
+                  <div className="m-tile p-2.5">
+                    <div className="text-[10px] m-text-muted">{ms.strategy.bondsApprovedShort}</div>
+                    <div className="font-bold mt-0.5 m-text-pos">
+                      {fmtInt(bondVerifStats?.approved ?? 0)}
+                    </div>
+                  </div>
+                  <div className="m-tile p-2.5">
+                    <div className="text-[10px] m-text-muted">{ms.strategy.bondsHighRiskShort}</div>
+                    <div className="font-bold mt-0.5 text-rose-500">
+                      {fmtInt(bondVerifStats?.high_risk ?? 0)}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {skipSummary.length > 0 && (
+                <div className="m-card-sm p-4 space-y-2">
+                  <div className="text-xs font-bold">{ms.strategy.skipsSummary}</div>
+                  {skipSummary.slice(0, 6).map((item) => (
+                    <div key={item.action} className="flex items-center justify-between gap-2 text-xs">
+                      <span className="m-text-sec truncate">{humanActionLabel(item.action, t)}</span>
+                      <span className="font-semibold shrink-0">
+                        {fmtInt(item.count)} ({item.pct.toFixed(0)}%)
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {bondVerifs.length > 0 && (
+                <div className="m-card-sm p-4 space-y-2.5">
+                  <div className="text-xs font-bold">
+                    {t.botDetail.bondsVerifTitle} ({bondVerifStats?.total ?? bondVerifs.length})
+                  </div>
+                  <div className="space-y-2">
+                    {bondVerifs.slice(0, 8).map((v) => {
+                      const approved =
+                        v.fact_confirmed && String(v.dispute_risk).toUpperCase() === 'LOW' && v.confidence >= 0.98;
+                      return (
+                        <div key={v.id} className="m-tile p-3 space-y-1 text-[11.5px]">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-lime-500">
+                              {v.outcome} · {v.dispute_risk}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                approved ? 'm-pill-pos' : 'm-pill-neutral'
+                              }`}
+                            >
+                              {v.fact_confirmed ? `${(v.confidence * 100).toFixed(0)}%` : t.botDetail.bondsFactNo}
+                            </span>
+                          </div>
+                          <div className="line-clamp-2 font-medium">{v.question}</div>
+                          {v.source_url && v.source_url.startsWith('http') && (
+                            <a
+                              href={v.source_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-block text-[10.5px] text-sky-400 underline truncate max-w-full"
+                            >
+                              {v.source_url}
+                            </a>
+                          )}
                         </div>
                       );
                     })}

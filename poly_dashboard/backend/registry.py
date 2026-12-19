@@ -196,6 +196,10 @@ class BotRegistry:
                     "description": "Арбитраж (Логические пары A ⇒ B / MUTEX через Vertex AI + мульти-исходные бакеты NegRisk: bots_state, positions, arb_groups, arb_pairs, trades_log, skipped_signals)",
                 },
                 {
+                    "type": "poly_bonds",
+                    "description": "Пост-фактум (Выкуп свершившихся исходов $0.94–$0.992 в лаге UMA с верификацией Vertex AI + Google Search Grounding: bots_state, positions, bond_verifications, trades_log, skipped_signals)",
+                },
+                {
                     "type": "poly_news",
                     "description": "Новостной AI-снайпер — архивный шаблон (bots_state, positions, signals_log, seen_articles, feeds.json)",
                 },

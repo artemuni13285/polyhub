@@ -12,6 +12,10 @@ export function humanActionLabel(action: string | null | undefined, t: Translati
       return m.takeProfit;
     case 'ARB_EARLY_EXIT':
       return m.arbEarlyExit;
+    case 'BOND_EARLY_EXIT':
+      return m.bondEarlyExit;
+    case 'BOND_DISPUTE_STOP':
+      return m.bondDisputeStop;
     case 'SELL':
       return m.sell;
     case 'SKIP_SPREAD':
@@ -68,6 +72,12 @@ export function humanActionLabel(action: string | null | undefined, t: Translati
       return m.skipWindowClosed;
     case 'SKIP_VERTEX_REJECTED':
       return m.skipVertexRejected;
+    case 'SKIP_DISPUTE_RISK':
+      return m.skipDisputeRisk;
+    case 'SKIP_NOT_CONFIRMED':
+      return m.skipNotConfirmed;
+    case 'SKIP_NET_ROI':
+      return m.skipNetRoi;
     default:
       if (a.startsWith('SKIP_')) return m.skipGeneric;
       return action || '—';
@@ -132,13 +142,19 @@ export function humanSkipDescription(action: string | null | undefined, t: Trans
       return d.windowClosed;
     case 'SKIP_VERTEX_REJECTED':
       return d.vertexRejected;
+    case 'SKIP_DISPUTE_RISK':
+      return d.disputeRisk;
+    case 'SKIP_NOT_CONFIRMED':
+      return d.notConfirmed;
+    case 'SKIP_NET_ROI':
+      return d.netRoi;
     default:
       return d.generic;
   }
 }
 
 const RAW_TECH_RE =
-  /(?:bias=|sig_eff=|spr=|depth3c=|levels=|whale_usd=|resolved_binary|gamma_closed|stage1_rejected|horizon_rejected|skeptic_hard_block|skeptic_rejected|manual_horizon_cleanup|slippage_exceeded|insufficient_liquidity|post_delay_|spread=|days_to_resolution=|opposite_position_open|cross_bot_opposite|whale_open_cap|spot=|fwd=|iv=|depth=|hours_to_expiry=|days_to_expiry=|feed_divergence=|barrier_up=|barrier_down=|exposure=|short_term_or_up_down|non_spot_price_topic|unrecognized_question|iv_out_of_bounds|target_T=|best_ask=|edge=|empty_asks|missing_or_invalid_end_date|percentage_market|multi_asset_|overround=|pre_match_window|ambiguous_sharp_match|suspect_edge=|book=|odds=|fair=|recheck_3s|set_cost=|top_cost=|thin_book|group=arb_|ARB_EARLY_EXIT)/i;
+  /(?:bias=|sig_eff=|spr=|depth3c=|levels=|whale_usd=|resolved_binary|gamma_closed|stage1_rejected|horizon_rejected|skeptic_hard_block|skeptic_rejected|manual_horizon_cleanup|slippage_exceeded|insufficient_liquidity|post_delay_|spread=|days_to_resolution=|opposite_position_open|cross_bot_opposite|whale_open_cap|spot=|fwd=|iv=|depth=|hours_to_expiry=|days_to_expiry=|feed_divergence=|barrier_up=|barrier_down=|exposure=|short_term_or_up_down|non_spot_price_topic|unrecognized_question|iv_out_of_bounds|target_T=|best_ask=|edge=|empty_asks|missing_or_invalid_end_date|percentage_market|multi_asset_|overround=|pre_match_window|ambiguous_sharp_match|suspect_edge=|book=|odds=|fair=|recheck_3s|set_cost=|top_cost=|thin_book|group=arb_|ARB_EARLY_EXIT|BOND_BUY|BOND_EARLY_EXIT|BOND_DISPUTE_STOP|BOND_RESOLVE|gamma_uma_status=|wide_spread=|opposite_best_bid=|risk=|conf=)/i;
 
 export interface HumanizedNote {
   summary: string;
@@ -176,8 +192,11 @@ export function humanizeEventNote(
     return { summary, techDetails: raw || null };
   }
 
-  if (a === 'TAKE_PROFIT' || a === 'ARB_EARLY_EXIT') {
+  if (a === 'TAKE_PROFIT' || a === 'ARB_EARLY_EXIT' || a === 'BOND_EARLY_EXIT') {
     return { summary: t.actions.noteTakeProfit, techDetails: raw || null };
+  }
+  if (a === 'BOND_DISPUTE_STOP') {
+    return { summary: t.actions.noteDisputeStop, techDetails: raw || null };
   }
 
   if (a === 'SELL') {

@@ -98,6 +98,10 @@ export interface MobileStrings {
     arbConfirmedShort: string;
     arbRejectedShort: string;
     arbNegRiskShort: string;
+    bondsVerifSummary: string;
+    bondsApprovedShort: string;
+    bondsHighRiskShort: string;
+    bondsPrefilterShort: string;
     vertexToday: string;
   };
   deals: {
@@ -268,6 +272,10 @@ const RU_MOBILE: MobileStrings = {
     arbConfirmedShort: 'Подтверждено пар',
     arbRejectedShort: 'Отклонено пар',
     arbNegRiskShort: 'NegRisk бакеты',
+    bondsVerifSummary: 'Верификация факта (Vertex AI Grounding) и UMA',
+    bondsApprovedShort: 'Одобрено',
+    bondsHighRiskShort: 'Риск спора',
+    bondsPrefilterShort: 'Префильтр',
     vertexToday: 'Vertex AI сегодня',
   },
   deals: {
@@ -450,6 +458,10 @@ const EN_MOBILE: MobileStrings = {
     arbConfirmedShort: 'Confirmed pairs',
     arbRejectedShort: 'Rejected pairs',
     arbNegRiskShort: 'NegRisk baskets',
+    bondsVerifSummary: 'Fact & UMA Verification (Vertex AI Grounding)',
+    bondsApprovedShort: 'Approved',
+    bondsHighRiskShort: 'High risk',
+    bondsPrefilterShort: 'Prefilter',
     vertexToday: 'Vertex AI today',
   },
   deals: {

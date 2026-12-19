@@ -2085,3 +2085,33 @@ test('Arbitrage (poly_arb) 4-language labels, mobile strings, SKIP_WINDOW_CLOSED
   assert.ok(getMobileStrings('ru').strategy.arbPairsSummary.length > 0);
   assert.ok(getMobileStrings('en').strategy.arbPairsSummary.length > 0);
 });
+
+test('Settlement Bonds (poly_bonds) 4-language labels, mobile strings, SKIP_DISPUTE_RISK / SKIP_NOT_CONFIRMED / SKIP_NET_ROI & BOND_DISPUTE_STOP resolve cleanly', () => {
+  assert.equal(ru.strategies.poly_bonds.name, 'Пост-фактум');
+  assert.equal(ru.strategies.poly_bonds.tag, 'Выкуп свершившихся исходов');
+  assert.equal(en.strategies.poly_bonds.name, 'Settlement Bonds');
+  assert.equal(en.strategies.poly_bonds.tag, 'Post-Factum Outcomes');
+
+  for (const dict of [ru, en, fr, vi]) {
+    assert.ok(dict.strategies.poly_bonds.name.length > 0);
+    assert.ok(dict.strategies.poly_bonds.tag.length > 0);
+    assert.ok(dict.strategies.poly_bonds.subtitle.length > 0);
+    assert.ok(humanActionLabel('SKIP_DISPUTE_RISK', dict).length > 0);
+    assert.ok(humanActionLabel('SKIP_NOT_CONFIRMED', dict).length > 0);
+    assert.ok(humanActionLabel('SKIP_NET_ROI', dict).length > 0);
+    assert.ok(humanActionLabel('BOND_EARLY_EXIT', dict).length > 0);
+    assert.ok(humanActionLabel('BOND_DISPUTE_STOP', dict).length > 0);
+    assert.ok(humanSkipDescription('SKIP_DISPUTE_RISK', dict).length > 10);
+    assert.ok(humanSkipDescription('SKIP_NOT_CONFIRMED', dict).length > 10);
+    assert.ok(humanSkipDescription('SKIP_NET_ROI', dict).length > 10);
+  }
+
+  const hStop = humanizeEventNote('BOND_DISPUTE_STOP', 'BOND_DISPUTE_STOP;best_bid=0.8000<0.85', -13.2, ru);
+  assert.equal(hStop.summary, ru.actions.noteDisputeStop);
+  assert.ok(hStop.techDetails?.includes('best_bid=0.8000'));
+
+  const hEarly = humanizeEventNote('BOND_EARLY_EXIT', 'BOND_EARLY_EXIT;net_bid=0.9980>=0.997', 2.4, ru);
+  assert.equal(hEarly.summary, ru.actions.noteTakeProfit);
+  assert.ok(getMobileStrings('ru').strategy.bondsVerifSummary.length > 0);
+  assert.ok(getMobileStrings('en').strategy.bondsVerifSummary.length > 0);
+});

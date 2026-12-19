@@ -54,6 +54,7 @@ export interface TranslationDict {
     poly_crypto: { name: string; tag: string; subtitle: string };
     poly_sport: { name: string; tag: string; subtitle: string };
     poly_arb: { name: string; tag: string; subtitle: string };
+    poly_bonds: { name: string; tag: string; subtitle: string };
     poly_news: { name: string; tag: string; subtitle: string };
     generic: { tag: string };
   };
@@ -370,6 +371,29 @@ export interface TranslationDict {
     arbPosTitle: string;
     arbPosSubtitle: string;
     arbColStrategyGroup: string;
+    // Settlement Bonds (Пост-фактум)
+    bondsScanTitle: string;
+    bondsPrefilterLabel: string;
+    bondsVerifiedApproved: string;
+    bondsDisputeShield: string;
+    bondsVertexBudget: string;
+    bondsVerifTitle: string;
+    bondsVerifSubtitle: string;
+    bondsNoVerifs: string;
+    bondsColMarketOutcome: string;
+    bondsColFact: string;
+    bondsColDisputeRisk: string;
+    bondsColConfidence: string;
+    bondsColSource: string;
+    bondsFilterAll: string;
+    bondsFilterConfirmed: string;
+    bondsFilterDispute: string;
+    bondsFilterUnconfirmed: string;
+    bondsFactYes: string;
+    bondsFactNo: string;
+    bondsPosTitle: string;
+    bondsPosSubtitle: string;
+    bondsColNetRoi: string;
   };
   pricing: {
     currentDemoBadge: string;
@@ -641,6 +665,8 @@ export interface TranslationDict {
     resolve: string;
     takeProfit: string;
     arbEarlyExit: string;
+    bondEarlyExit: string;
+    bondDisputeStop: string;
     sell: string;
     skipSpread: string;
     skipSuspectEdge: string;
@@ -668,11 +694,15 @@ export interface TranslationDict {
     skipCrossBotOpposite: string;
     skipWindowClosed: string;
     skipVertexRejected: string;
+    skipDisputeRisk: string;
+    skipNotConfirmed: string;
+    skipNetRoi: string;
     skipGeneric: string;
     noteResolveWin: string;
     noteResolveLoss: string;
     noteResolveNeutral: string;
     noteTakeProfit: string;
+    noteDisputeStop: string;
     noteManualCleanup: string;
     noteMarketSell: string;
   };
@@ -703,6 +733,9 @@ export interface TranslationDict {
     crossBotOpposite: string;
     windowClosed: string;
     vertexRejected: string;
+    disputeRisk: string;
+    notConfirmed: string;
+    netRoi: string;
     generic: string;
   };
   financials: {

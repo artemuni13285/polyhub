@@ -26,6 +26,7 @@ services:
       - /root/sim_bots/poly_sport:/root/sim_bots/poly_sport
       - /root/sim_bots/data:/root/sim_bots/data:ro
       - /root/sim_bots/poly_arb:/root/sim_bots/poly_arb:ro
+      - /root/sim_bots/poly_bonds:/root/sim_bots/poly_bonds:ro
       - /root/sim_bots/poly_news:/root/sim_bots/poly_news:ro
       # Strict read-only live bot telemetry mounts (NO secrets, NO src_repo, NO backups, NO docker.sock — P0-3)
       - /root/live_bots/poly_copy/data:/root/live_bots/poly_copy/data:ro

@@ -399,6 +399,35 @@ export interface ArbPairsStats {
   rejected_total: number;
 }
 
+export interface BondVerificationItem {
+  id: number;
+  condition_id: string;
+  outcome: string;
+  question: string;
+  event_slug: string;
+  end_date: string;
+  uma_status: string;
+  target_price: number;
+  fact_confirmed: boolean;
+  confirmed_outcome: 'YES' | 'NO' | 'NONE' | string;
+  dispute_risk: 'LOW' | 'MEDIUM' | 'HIGH' | string;
+  confidence: number;
+  source_url: string;
+  expected_settlement_hours?: number | null;
+  reason: string;
+  model_name: string;
+  used_grounding: boolean;
+  checked_at: string;
+  ttl_until?: string | null;
+}
+
+export interface BondVerificationsStats {
+  total: number;
+  approved: number;
+  high_risk: number;
+  not_confirmed: number;
+}
+
 export interface ArchivedBotSummary {
   id: string;
   name: string;
@@ -423,7 +452,7 @@ export interface BotData {
   name: string;
   subtitle: string;
   strategy_type: string;
-  module_type: 'poly_copy' | 'poly_weather' | 'poly_crypto' | 'poly_sport' | 'poly_arb' | 'poly_news' | string;
+  module_type: 'poly_copy' | 'poly_weather' | 'poly_crypto' | 'poly_sport' | 'poly_arb' | 'poly_bonds' | 'poly_news' | string;
   icon: string;
   accent_color: string;
   db_path: string;

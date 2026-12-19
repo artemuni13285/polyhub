@@ -92,6 +92,23 @@
       }
     },
     {
+      "id": "poly_bonds",
+      "env": "paper",
+      "name": "Пост-фактум",
+      "subtitle": "Выкуп свершившихся исходов",
+      "strategy_type": "Settlement Bonds",
+      "module_type": "poly_bonds",
+      "icon": "shield-check",
+      "accent_color": "#84cc16",
+      "db_path": "/root/sim_bots/data/sim_bonds.db",
+      "container_name": "sim_poly_bonds",
+      "enabled": true,
+      "archived": false,
+      "extra_files": {
+        "config_path": "/root/sim_bots/poly_bonds/config.json"
+      }
+    },
+    {
       "id": "poly_news",
       "env": "paper",
       "name": "Снайпер новостей",

@@ -94,6 +94,9 @@ def _enrich_db_extras(db_paths: dict[str, str]) -> dict[str, Any]:
         "arb_skips": {},
         "arb_feed": {},
         "arb_pairs_stats": {},
+        "bonds_skips": {},
+        "bonds_feed": {},
+        "bonds_verifications_stats": {},
         "buys_by_window": {"24h": 0, "7d": 0, "all": 0},
     }
     now_utc = datetime.now(timezone.utc)
@@ -339,6 +342,62 @@ def _enrich_db_extras(db_paths: dict[str, str]) -> dict[str, Any]:
         finally:
             arb_conn.close()
 
+    # 5. poly_bonds: skip funnel, bond_verifications stats, scan summary & buys
+    bonds_db_path = db_paths.get("poly_bonds") or ""
+    bonds_conn = _open_sqlite_ro(bonds_db_path)
+    if bonds_conn is not None:
+        try:
+            tbls = _get_tables(bonds_conn)
+            if "skipped_signals" in tbls:
+                skips_b: dict[str, int] = {}
+                for r in bonds_conn.execute(
+                    "SELECT reason, COUNT(*) AS cnt FROM skipped_signals GROUP BY reason ORDER BY cnt DESC LIMIT 12"
+                ).fetchall():
+                    skips_b[str(r["reason"])] = _si(r["cnt"])
+                extras["bonds_skips"] = skips_b
+            if "trades_log" in tbls:
+                for r in bonds_conn.execute("SELECT timestamp FROM trades_log WHERE action = 'BUY'").fetchall():
+                    dt = _parse_iso_utc(r["timestamp"])
+                    extras["buys_by_window"]["all"] += 1
+                    if dt and dt >= cut_7d:
+                        extras["buys_by_window"]["7d"] += 1
+                    if dt and dt >= cut_24h:
+                        extras["buys_by_window"]["24h"] += 1
+            if "bond_verifications" in tbls:
+                vr = bonds_conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS total,
+                        SUM(CASE WHEN fact_confirmed = 1 AND UPPER(dispute_risk) = 'LOW' AND confidence >= 0.98 THEN 1 ELSE 0 END) AS approved,
+                        SUM(CASE WHEN UPPER(dispute_risk) = 'HIGH' THEN 1 ELSE 0 END) AS high_risk,
+                        SUM(CASE WHEN fact_confirmed = 0 THEN 1 ELSE 0 END) AS not_confirmed
+                      FROM bond_verifications
+                    """
+                ).fetchone()
+                if vr:
+                    extras["bonds_verifications_stats"] = {
+                        "total": _si(vr["total"]),
+                        "approved": _si(vr["approved"]),
+                        "high_risk": _si(vr["high_risk"]),
+                        "not_confirmed": _si(vr["not_confirmed"]),
+                    }
+            if "bot_meta" in tbls:
+                meta = {
+                    str(r["meta_key"]): str(r["meta_value"])
+                    for r in bonds_conn.execute("SELECT meta_key, meta_value FROM bot_meta").fetchall()
+                }
+                if "last_scan_summary_json" in meta:
+                    try:
+                        extras["bonds_feed"] = json.loads(meta["last_scan_summary_json"])
+                    except Exception:
+                        pass
+                elif "last_scan_at" in meta:
+                    extras["bonds_feed"] = {"last_scan_at": meta["last_scan_at"]}
+        except Exception:
+            pass
+        finally:
+            bonds_conn.close()
+
     return extras
 
 
@@ -429,6 +488,7 @@ def build_facts_from_snapshot(
     crypto_detail: dict[str, Any] = {}
     sport_detail: dict[str, Any] = {}
     arb_detail: dict[str, Any] = {}
+    bonds_detail: dict[str, Any] = {}
     weather_detail: dict[str, Any] = {}
     present_types: set[str] = set()
 
@@ -627,6 +687,33 @@ def build_facts_from_snapshot(
                 "skip_funnel": skips,
             }
 
+        elif bid in ("poly_bonds",) or mtype == "poly_bonds":
+            present_types.add("poly_bonds")
+            skips = extras["bonds_skips"] or {
+                str(s.get("action")): _si(s.get("count"))
+                for s in (det.get("skip_summary") or [])
+                if isinstance(s, dict)
+            }
+            feed = extras["bonds_feed"] or det.get("last_scan_summary") or {}
+            v_stats = extras["bonds_verifications_stats"] or det.get("bond_verifications_stats") or {}
+            bonds_detail = {
+                "open_positions_count": _si(m.get("open_positions_count")),
+                "closed_positions_count": w_all["closed_trades"],
+                "verifications_stats": v_stats,
+                "scan_status": {
+                    "status": feed.get("status"),
+                    "markets_scanned": feed.get("markets_scanned"),
+                    "prefilter_candidates": feed.get("prefilter_candidates"),
+                    "book_passed_candidates": feed.get("book_passed_candidates"),
+                    "verifications_approved": feed.get("verifications_approved"),
+                    "window_closed_recheck": feed.get("window_closed_recheck"),
+                    "dispute_stops": feed.get("dispute_stops"),
+                    "vertex_verifications_today": feed.get("vertex_verifications_today"),
+                    "scanned_at": feed.get("scanned_at"),
+                },
+                "skip_funnel": skips,
+            }
+
         elif bid in ("poly_sport", "live_poly_sport") or mtype == "poly_sport":
             present_types.add("poly_sport")
             skips = extras["sport_skips"] or {
@@ -670,6 +757,33 @@ def build_facts_from_snapshot(
                     "pairs_confirmed_active": feed.get("pairs_confirmed_active"),
                     "window_closed_recheck": feed.get("window_closed_recheck"),
                     "vertex_calls_today": feed.get("vertex_calls_today"),
+                    "scanned_at": feed.get("scanned_at"),
+                },
+                "skip_funnel": skips,
+            }
+
+        elif bid in ("poly_bonds",) or mtype == "poly_bonds":
+            present_types.add("poly_bonds")
+            skips = extras["bonds_skips"] or {
+                str(s.get("action")): _si(s.get("count"))
+                for s in (det.get("skip_summary") or [])
+                if isinstance(s, dict)
+            }
+            feed = extras["bonds_feed"] or det.get("last_scan_summary") or {}
+            v_stats = extras["bonds_verifications_stats"] or det.get("bond_verifications_stats") or {}
+            bonds_detail = {
+                "open_positions_count": _si(m.get("open_positions_count")),
+                "closed_positions_count": w_all["closed_trades"],
+                "verifications_stats": v_stats,
+                "scan_status": {
+                    "status": feed.get("status"),
+                    "markets_scanned": feed.get("markets_scanned"),
+                    "prefilter_candidates": feed.get("prefilter_candidates"),
+                    "book_passed_candidates": feed.get("book_passed_candidates"),
+                    "verifications_approved": feed.get("verifications_approved"),
+                    "window_closed_recheck": feed.get("window_closed_recheck"),
+                    "dispute_stops": feed.get("dispute_stops"),
+                    "vertex_verifications_today": feed.get("vertex_verifications_today"),
                     "scanned_at": feed.get("scanned_at"),
                 },
                 "skip_funnel": skips,
@@ -755,6 +869,8 @@ def build_facts_from_snapshot(
         facts_out["sport_analytics"] = sport_detail
     if "poly_arb" in present_types:
         facts_out["arb_analytics"] = arb_detail
+    if "poly_bonds" in present_types:
+        facts_out["bonds_analytics"] = bonds_detail
     facts_out["recent_25_closed"] = all_closed_sorted[:25]
     facts_out["top_10_open_movers"] = top_10_open[:10]
     return facts_out

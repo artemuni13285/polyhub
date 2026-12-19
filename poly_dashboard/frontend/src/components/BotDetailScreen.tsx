@@ -24,6 +24,8 @@ import { useI18n } from '../i18n';
 import type {
   ArbPairItem,
   ArbPairsStats,
+  BondVerificationItem,
+  BondVerificationsStats,
   BotData,
   ContourEnv,
   CryptoAssetExposure,
@@ -596,8 +598,11 @@ export const BotDetailScreen: React.FC<BotDetailScreenProps> = ({
           {bot.module_type === 'poly_arb' && (
             <PolyArbModule bot={bot} nowMs={countdownNowMs} />
           )}
+          {bot.module_type === 'poly_bonds' && (
+            <PolyBondsModule bot={bot} nowMs={countdownNowMs} />
+          )}
           {bot.module_type === 'poly_news' && <PolyNewsModule bot={bot} nowMs={countdownNowMs} />}
-          {!['poly_copy', 'poly_weather', 'poly_crypto', 'poly_sport', 'poly_arb', 'poly_news'].includes(
+          {!['poly_copy', 'poly_weather', 'poly_crypto', 'poly_sport', 'poly_arb', 'poly_bonds', 'poly_news'].includes(
             bot.module_type
           ) && <GenericBotModule bot={bot} nowMs={countdownNowMs} />}
         </>
@@ -2801,6 +2806,536 @@ const PolyArbModule: React.FC<{ bot: BotData; nowMs: number }> = ({ bot, nowMs }
                             </span>
                           )}
                         </div>
+                      </td>
+                      <td className="py-3 px-3 text-right whitespace-nowrap font-semibold text-slate-900 dark:text-white">
+                        {row.payoutUsd !== null ? fmtUsd(row.payoutUsd) : '—'}
+                      </td>
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        {row.realizedPnlUsd !== null ? (
+                          <>
+                            <div className={`font-bold ${pnlColorClass(row.realizedPnlUsd)}`}>
+                              {fmtSignedUsd(row.realizedPnlUsd)}
+                            </div>
+                            {row.roiPct !== null && (
+                              <div className={`text-[10px] ${pnlColorClass(row.realizedPnlUsd)}`}>
+                                ({fmtSignedPct(row.roiPct)})
+                              </div>
+                            )}
+                          </>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+};
+
+/* 2.9 POLY_BONDS MODULE (Settlement Bonds: UMA Lag + Vertex AI Grounding) */
+
+const PolyBondsModule: React.FC<{ bot: BotData; nowMs: number }> = ({ bot, nowMs }) => {
+  const { t, tzShort } = useI18n();
+  const meta: Record<string, string> = bot.details?.meta || {};
+  const scanSummary: Record<string, any> = bot.details?.last_scan_summary || {};
+  const skipSummary: SkipSummaryItem[] = bot.details?.skip_summary || [];
+  const totalSkips: number = bot.details?.total_skips || 0;
+  const verifStats: BondVerificationsStats = bot.details?.bond_verifications_stats || {
+    total: 0,
+    approved: 0,
+    high_risk: 0,
+    not_confirmed: 0,
+  };
+  const verifications: BondVerificationItem[] = bot.details?.bond_verifications || [];
+  const bondsTradesLog = (bot.details?.trades_log || []) as Array<Record<string, unknown>>;
+
+  const [posTab, setPosTab] = useState<'open' | 'closed'>('open');
+  const [settlementSort, setSettlementSort] = useState<'asc' | 'desc'>('asc');
+  const [skipsExpanded, setSkipsExpanded] = useState(true);
+  const [verifFilter, setVerifFilter] = useState<'all' | 'confirmed' | 'dispute' | 'unconfirmed'>('all');
+
+  const openSortedPositions = useMemo(
+    () =>
+      [...bot.open_positions].sort((a, b) =>
+        comparePositionsBySettlement(a, b, nowMs, settlementSort)
+      ),
+    [bot.open_positions, nowMs, settlementSort]
+  );
+
+  const closedResolved = useMemo(
+    () => resolveClosedPositions(bot.closed_positions, bondsTradesLog),
+    [bot.closed_positions, bondsTradesLog]
+  );
+
+  const filteredVerifs = useMemo(() => {
+    return verifications.filter((v) => {
+      const risk = String(v.dispute_risk || '').toUpperCase();
+      if (verifFilter === 'confirmed') return v.fact_confirmed && risk === 'LOW' && v.confidence >= 0.98;
+      if (verifFilter === 'dispute') return risk === 'HIGH' || risk === 'MEDIUM';
+      if (verifFilter === 'unconfirmed') return !v.fact_confirmed;
+      return true;
+    });
+  }, [verifications, verifFilter]);
+
+  const disputeSkippedCount = Number(bot.action_counts?.SKIP_DISPUTE_RISK || 0);
+  const disputeStopCount = Number(bot.action_counts?.BOND_DISPUTE_STOP || 0);
+
+  const riskBadgeClass = (risk: string): string => {
+    const r = (risk || '').toUpperCase();
+    if (r === 'LOW') return 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30';
+    if (r === 'MEDIUM') return 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30';
+    return 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30';
+  };
+
+  const formatSourceHost = (url: string): string => {
+    if (!url) return '—';
+    try {
+      const parsed = new URL(url);
+      const host = parsed.hostname.replace(/^www\./, '');
+      return host.includes('vertexaisearch') ? 'Google Grounding' : host;
+    } catch {
+      return 'Source';
+    }
+  };
+
+  return (
+    <div data-testid="poly-bonds-module" className="space-y-6">
+      {/* 1. Verifier & UMA Scanner Telemetry */}
+      <div className="glass-card p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+            {t.botDetail.bondsScanTitle}
+          </h3>
+          <div className="flex items-center gap-2.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+            {bot.details?.accounting_ok !== false && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25 font-semibold text-[10px]">
+                accounting_ok
+              </span>
+            )}
+            {meta.last_scan_at && (
+              <span>
+                {t.botDetail.lastScan}: {fmtTimestamp(meta.last_scan_at)}
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 tabular-nums">
+          <div className="p-3.5 rounded-2xl bg-white/50 dark:bg-white/[0.045] border border-white/75 dark:border-white/10">
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+              {t.botDetail.bondsPrefilterLabel}
+            </div>
+            <div className="text-lg font-bold text-lime-600 dark:text-lime-400 mt-1">
+              {fmtInt(Number(scanSummary.prefilter_candidates || 0))}
+            </div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+              Markets: {fmtInt(Number(scanSummary.markets_scanned || 0))} · Book OK:{' '}
+              {fmtInt(Number(scanSummary.book_passed_candidates || 0))}
+            </div>
+          </div>
+
+          <div className="p-3.5 rounded-2xl bg-white/50 dark:bg-white/[0.045] border border-white/75 dark:border-white/10">
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+              {t.botDetail.bondsVerifiedApproved}
+            </div>
+            <div className="text-lg font-bold text-emerald-600 dark:text-emerald-400 mt-1">
+              {fmtInt(verifStats.approved)}{' '}
+              <span className="text-xs font-normal text-slate-400">
+                / {fmtInt(verifStats.total)}
+              </span>
+            </div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+              {t.botDetail.bondsFilterUnconfirmed}: {fmtInt(verifStats.not_confirmed)}
+            </div>
+          </div>
+
+          <div className="p-3.5 rounded-2xl bg-white/50 dark:bg-white/[0.045] border border-white/75 dark:border-white/10">
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+              {t.botDetail.bondsDisputeShield}
+            </div>
+            <div className="text-lg font-bold text-rose-600 dark:text-rose-400 mt-1">
+              {fmtInt(disputeSkippedCount)}{' '}
+              <span className="text-xs font-normal text-slate-400">
+                / {fmtInt(disputeStopCount)}
+              </span>
+            </div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+              HIGH risk: {fmtInt(verifStats.high_risk)} · RECHECK_3S: {fmtInt(Number(bot.action_counts?.SKIP_WINDOW_CLOSED || 0))}
+            </div>
+          </div>
+
+          <div className="p-3.5 rounded-2xl bg-white/50 dark:bg-white/[0.045] border border-white/75 dark:border-white/10">
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+              {t.botDetail.bondsVertexBudget}
+            </div>
+            <div className="text-lg font-bold text-slate-900 dark:text-white mt-1">
+              {fmtInt(Number(scanSummary.vertex_verifications_today ?? meta.vertex_verifications_today ?? 0))}{' '}
+              <span className="text-xs font-normal text-slate-400">
+                / {fmtInt(Number(scanSummary.vertex_daily_limit || 150))}
+              </span>
+            </div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 font-mono truncate">
+              {String(scanSummary.vertex_model || 'gemini-3-flash-preview')} + Grounding
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* 2. Skip Funnel (SKIP_DISPUTE_RISK, SKIP_NOT_CONFIRMED, SKIP_NET_ROI, SKIP_WINDOW_CLOSED) */}
+      <section className="glass-card overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setSkipsExpanded((v) => !v)}
+          className="w-full px-5 py-3.5 flex items-center justify-between gap-3 hover:bg-white/40 dark:hover:bg-white/[0.03] transition-colors text-left focus:outline-none"
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="h-8 w-8 rounded-xl bg-lime-500/15 border border-lime-400/30 text-lime-600 dark:text-lime-400 flex items-center justify-center shrink-0">
+              <ShieldCheck size={16} />
+            </div>
+            <div className="min-w-0">
+              <div className="text-sm font-bold text-slate-900 dark:text-white flex flex-wrap items-center gap-x-1.5 tabular-nums">
+                <span>{t.financials.capitalProtectionTitle}</span>
+                <span className="text-slate-400 font-normal">·</span>
+                <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
+                  {t.financials.filteredOutPrefix}{' '}
+                  <strong className="text-slate-900 dark:text-white">{fmtInt(totalSkips)}</strong>{' '}
+                  {t.financials.riskyMarketsSuffix}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-600 dark:text-sky-300 shrink-0">
+            <span>
+              {skipsExpanded ? t.financials.collapseDetails : t.financials.expandDetails}
+            </span>
+            {skipsExpanded ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+          </span>
+        </button>
+
+        {skipsExpanded && (
+          <div className="px-5 pb-5 pt-2 border-t border-slate-200/60 dark:border-white/10">
+            {skipSummary.length === 0 ? (
+              <p className="text-xs text-slate-500 py-3">{t.botDetail.noSkips}</p>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 tabular-nums">
+                {skipSummary.map((item) => (
+                  <div
+                    key={item.action}
+                    className="p-3.5 rounded-2xl bg-white/50 dark:bg-white/[0.04] border border-white/75 dark:border-white/10 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span
+                        className={`px-2 py-0.5 rounded-md text-[11px] font-semibold ${actionBadgeClass(
+                          item.action
+                        )}`}
+                      >
+                        {humanActionLabel(item.action, t)}
+                      </span>
+                      <span className="text-slate-700 dark:text-slate-200 font-semibold">
+                        {fmtInt(item.count)}{' '}
+                        <span className="text-slate-400 font-normal">
+                          ({item.pct.toFixed(1)}%)
+                        </span>
+                      </span>
+                    </div>
+                    <div className="h-1.5 rounded-full bg-slate-200/80 dark:bg-white/10 overflow-hidden">
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-lime-500 to-emerald-400"
+                        style={{ width: `${Math.max(2, item.pct)}%` }}
+                      />
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                      {humanSkipDescription(item.action, t)}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* 3. Recent Vertex AI + Grounding Verifications Table (`bond_verifications`) */}
+      <section className="glass-card overflow-hidden">
+        <div className="p-5 border-b border-slate-200/60 dark:border-white/10 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-base font-bold text-slate-900 dark:text-white">
+              {t.botDetail.bondsVerifTitle} ({verifStats.total})
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              {t.botDetail.bondsVerifSubtitle}
+            </p>
+          </div>
+          <div className="flex items-center p-1 rounded-xl bg-slate-200/55 dark:bg-white/[0.06] border border-white/70 dark:border-white/10 text-xs flex-wrap gap-0.5">
+            {(
+              [
+                { key: 'all', label: `${t.botDetail.bondsFilterAll} (${verifications.length})` },
+                { key: 'confirmed', label: `${t.botDetail.bondsFilterConfirmed} (${verifStats.approved})` },
+                { key: 'dispute', label: `${t.botDetail.bondsFilterDispute} (${verifStats.high_risk})` },
+                { key: 'unconfirmed', label: `${t.botDetail.bondsFilterUnconfirmed} (${verifStats.not_confirmed})` },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.key}
+                type="button"
+                onClick={() => setVerifFilter(opt.key)}
+                className={`px-2.5 py-1 rounded-lg font-medium focus:outline-none ${
+                  verifFilter === opt.key
+                    ? 'bg-white dark:bg-lime-600 text-slate-900 dark:text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {filteredVerifs.length === 0 ? (
+          <div className="py-8 px-5 text-center text-xs text-slate-500 dark:text-slate-400">
+            {t.botDetail.bondsNoVerifs}
+          </div>
+        ) : (
+          <div className="overflow-x-auto max-h-[400px] overflow-y-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-slate-200/60 dark:border-white/10 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 bg-white/30 dark:bg-white/[0.03]">
+                  <th className="py-3 px-4">{t.botDetail.bondsColMarketOutcome}</th>
+                  <th className="py-3 px-3 whitespace-nowrap">{t.botDetail.bondsColFact}</th>
+                  <th className="py-3 px-3 whitespace-nowrap">{t.botDetail.bondsColDisputeRisk}</th>
+                  <th className="py-3 px-3 text-right whitespace-nowrap">{t.botDetail.bondsColConfidence}</th>
+                  <th className="py-3 px-4 text-right whitespace-nowrap">{t.botDetail.bondsColSource}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200/50 dark:divide-white/[0.07]">
+                {filteredVerifs.map((v) => {
+                  const approved = v.fact_confirmed && String(v.dispute_risk).toUpperCase() === 'LOW' && v.confidence >= 0.98;
+                  return (
+                    <tr key={v.id} className="hover:bg-white/45 dark:hover:bg-white/[0.04]">
+                      <td className="py-3 px-4 max-w-[440px]">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className={`inline-flex px-1.5 py-0.5 rounded text-[10px] font-bold ${outcomeBadgeClass(v.outcome)}`}>
+                            {v.outcome}
+                          </span>
+                          {v.target_price > 0 && (
+                            <span className="text-[10.5px] font-mono text-slate-500 dark:text-slate-400">
+                              {fmtPrice(v.target_price)}
+                            </span>
+                          )}
+                          <span className="font-semibold text-slate-900 dark:text-white leading-snug">
+                            {v.question}
+                          </span>
+                        </div>
+                        {v.reason && (
+                          <div className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1 line-clamp-2">
+                            {v.reason}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <span
+                          className={`inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                            approved
+                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
+                              : v.fact_confirmed
+                                ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-500/30'
+                                : 'bg-slate-500/15 text-slate-600 dark:text-slate-300 border border-slate-500/25'
+                          }`}
+                        >
+                          {v.fact_confirmed ? `${t.botDetail.bondsFactYes} (${v.confirmed_outcome})` : t.botDetail.bondsFactNo}
+                        </span>
+                      </td>
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <span className={`inline-flex px-2 py-0.5 rounded-md text-[11px] font-semibold ${riskBadgeClass(v.dispute_risk)}`}>
+                          {v.dispute_risk}
+                        </span>
+                      </td>
+                      <td className="py-3 px-3 text-right whitespace-nowrap tabular-nums font-semibold text-slate-800 dark:text-slate-100">
+                        {(v.confidence * 100).toFixed(0)}%
+                      </td>
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        {v.source_url && v.source_url.startsWith('http') ? (
+                          <a
+                            href={v.source_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/50 dark:bg-white/[0.06] border border-slate-200/70 dark:border-white/10 text-blue-600 dark:text-sky-300 hover:underline text-[11px]"
+                          >
+                            <span>{formatSourceHost(v.source_url)}</span>
+                            <ExternalLink size={10} />
+                          </a>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* 4. Open / Closed Bond Positions */}
+      <section className="glass-card overflow-hidden">
+        <div className="p-5 border-b border-slate-200/60 dark:border-white/10 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-base font-bold text-slate-900 dark:text-white">
+              {t.botDetail.bondsPosTitle}
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              {t.botDetail.bondsPosSubtitle}
+            </p>
+          </div>
+          <div className="flex items-center p-1 rounded-xl bg-slate-200/55 dark:bg-white/[0.06] border border-white/70 dark:border-white/10 text-xs">
+            <button
+              type="button"
+              onClick={() => setPosTab('open')}
+              className={`px-3 py-1 rounded-lg font-medium focus:outline-none ${
+                posTab === 'open'
+                  ? 'bg-white dark:bg-lime-600 text-slate-900 dark:text-white shadow-sm'
+                  : 'text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              {t.botDetail.openTab} ({bot.open_positions.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setPosTab('closed')}
+              className={`px-3 py-1 rounded-lg font-medium focus:outline-none ${
+                posTab === 'closed'
+                  ? 'bg-white dark:bg-lime-600 text-slate-900 dark:text-white shadow-sm'
+                  : 'text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              {t.botDetail.closedTab} ({bot.closed_positions.length})
+            </button>
+          </div>
+        </div>
+
+        {posTab === 'open' ? (
+          openSortedPositions.length === 0 ? (
+            <div className="py-10 text-center text-sm text-slate-500 dark:text-slate-400">
+              {t.table.emptyNoDeals}
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs tabular-nums">
+                <thead>
+                  <tr className="border-b border-slate-200/60 dark:border-white/10 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 bg-white/30 dark:bg-white/[0.03]">
+                    <th className="py-3 px-4">{t.botDetail.colMarket}</th>
+                    <th className="py-3 px-3">{t.table.colOutcome}</th>
+                    <th className="py-3 px-3 text-right">
+                      <button
+                        type="button"
+                        onClick={() => setSettlementSort((d) => (d === 'asc' ? 'desc' : 'asc'))}
+                        className="inline-flex items-center gap-1 uppercase tracking-wider hover:text-slate-800 dark:hover:text-white focus:outline-none"
+                      >
+                        <span>
+                          {t.time.settlementColumn} ({tzShort})
+                        </span>
+                        {settlementSort === 'asc' ? <ArrowUp size={12} /> : <ArrowDown size={12} />}
+                      </button>
+                    </th>
+                    <th className="py-3 px-3 text-right">{t.table.colPrice}</th>
+                    <th className="py-3 px-3 text-right">{t.botDetail.bondsColNetRoi}</th>
+                    <th className="py-3 px-3 text-right">{t.table.colAmount}</th>
+                    <th className="py-3 px-3 text-right">{t.table.colValuation}</th>
+                    <th className="py-3 px-4 text-right">{t.table.colForecast}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200/50 dark:divide-white/[0.07]">
+                  {openSortedPositions.map((p) => (
+                    <tr key={p.id} className="hover:bg-white/45 dark:hover:bg-white/[0.04]">
+                      <td className="py-3 px-4 max-w-[340px]">
+                        <div className="font-semibold text-slate-900 dark:text-white line-clamp-2">
+                          {p.market_label}
+                        </div>
+                      </td>
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <span className={`inline-flex px-2 py-0.5 rounded-md text-[11px] font-semibold ${outcomeBadgeClass(p.outcome)}`}>
+                          {p.outcome}
+                        </span>
+                      </td>
+                      <td className="py-3 px-3 text-right whitespace-nowrap">
+                        <SettlementCell pos={p} nowMs={nowMs} />
+                      </td>
+                      <td className="py-3 px-3 text-right whitespace-nowrap font-medium">
+                        {fmtPrice(p.entry_vwap)}
+                      </td>
+                      <td className="py-3 px-3 text-right whitespace-nowrap font-semibold text-lime-600 dark:text-lime-400">
+                        {(p as any).expected_net_roi !== undefined
+                          ? `+${(Number((p as any).expected_net_roi) * 100).toFixed(2)}%`
+                          : '—'}
+                      </td>
+                      <td className="py-3 px-3 text-right whitespace-nowrap font-medium">
+                        {fmtUsd(p.cost_usd)}
+                      </td>
+                      <td className="py-3 px-3 text-right whitespace-nowrap">
+                        <div className="font-semibold text-slate-900 dark:text-white">
+                          {fmtUsd(p.mtm_value_usd ?? p.cost_usd)}
+                        </div>
+                        <div className={`text-[11px] ${pnlColorClass(p.unrealized_pnl_usd)}`}>
+                          {fmtSignedUsd(p.unrealized_pnl_usd ?? 0)}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <div className="font-semibold text-emerald-700 dark:text-emerald-300">
+                          {fmtSignedUsd(p.win_potential.net_profit_usd)}
+                        </div>
+                        <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                          {t.table.revenuePrefix} {fmtUsd(p.win_potential.payout_usd)}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )
+        ) : closedResolved.rows.length === 0 ? (
+          <div className="py-10 text-center text-sm text-slate-500 dark:text-slate-400">
+            {t.botDetail.noClosed}
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs tabular-nums">
+              <thead>
+                <tr className="border-b border-slate-200/60 dark:border-white/10 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 bg-white/30 dark:bg-white/[0.03]">
+                  <th className="py-3 px-4">{t.botDetail.colMarket}</th>
+                  <th className="py-3 px-3">{t.table.colOutcome}</th>
+                  <th className="py-3 px-3 text-right">{t.table.colPrice}</th>
+                  <th className="py-3 px-3 text-right">{t.table.colAmount}</th>
+                  <th className="py-3 px-3 text-right">{t.botDetail.colStatus}</th>
+                  <th className="py-3 px-3 text-right">{t.botDetail.colPayout}</th>
+                  <th className="py-3 px-4 text-right">{t.botDetail.colFactPnl}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200/50 dark:divide-white/[0.07]">
+                {closedResolved.rows.map((row) => {
+                  const p = row.position;
+                  return (
+                    <tr key={p.id} className="hover:bg-white/45 dark:hover:bg-white/[0.04]">
+                      <td className="py-3 px-4 font-medium text-slate-900 dark:text-slate-100 max-w-[340px]">
+                        <div className="line-clamp-2">{p.market_label}</div>
+                      </td>
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <span className={`px-2 py-0.5 rounded-md text-[11px] font-semibold ${outcomeBadgeClass(p.outcome)}`}>
+                          {p.outcome}
+                        </span>
+                      </td>
+                      <td className="py-3 px-3 text-right whitespace-nowrap">{fmtPrice(p.entry_vwap)}</td>
+                      <td className="py-3 px-3 text-right whitespace-nowrap font-medium">{fmtUsd(row.costUsd)}</td>
+                      <td className="py-3 px-3 text-right whitespace-nowrap">
+                        <ClosedStatusBadge kind={row.kind} />
                       </td>
                       <td className="py-3 px-3 text-right whitespace-nowrap font-semibold text-slate-900 dark:text-white">
                         {row.payoutUsd !== null ? fmtUsd(row.payoutUsd) : '—'}
