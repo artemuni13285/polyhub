@@ -330,7 +330,7 @@ export const OpenPositionsTable: React.FC<OpenPositionsTableProps> = ({
 
                     <td className="py-3 px-2 text-right tabular-nums whitespace-nowrap text-slate-700 dark:text-slate-200 font-medium">
                       <div>{fmtPrice(pos.entry_vwap)}</div>
-                      {pos.mtm_source === 'clob_mid' && pos.mtm_price !== undefined && (
+                      {(pos.mtm_source === 'clob_mid' || pos.mtm_source === 'empty_bids_zero') && pos.mtm_price !== undefined && (
                         <div className="text-[10px] text-slate-400">
                           {t.table.nowPrice} {fmtPrice(pos.mtm_price)}
                         </div>

@@ -28,7 +28,10 @@ from backend.wallet import (  # noqa: E402
     NEG_RISK_EXCHANGE_V2_CONTRACT,
     POSITION_MANAGER_CONTRACT,
     PUSD_CONTRACT,
+    POLYGON_RPC_URLS,
     PolygonRpcReader,
+    RPC_CACHE_TTL_SECONDS,
+    RPC_STALE_FALLBACK_SECONDS,
     SecretVault,
     USDC_E_CONTRACT,
     WalletStore,
@@ -877,3 +880,75 @@ def test_hybrid_live_summary_and_analytics_exclude_dry_run_bots(tmp_path: Path) 
     assert snap2["summary"]["initial_balance_usd"] == 596.06
     assert snap2["summary"]["excluded_dry_run_count"] == 0
     assert snap2["summary"]["micro_live_bots_count"] == 2
+
+
+def test_polygon_rpc_reader_stale_fallback_never_zeroes_balance_and_no_dead_endpoints() -> None:
+    """When all RPCs fail temporarily after a prior success, PolygonRpcReader MUST serve
+    the cached real balance with stale=True (up to 15m) instead of flashing $0.00 pUSD / 0.00 POL."""
+    assert "https://polygon-rpc.com" not in POLYGON_RPC_URLS
+    assert "https://polygon.drpc.org" not in POLYGON_RPC_URLS
+    assert RPC_CACHE_TTL_SECONDS >= 60.0
+    assert RPC_STALE_FALLBACK_SECONDS == 900.0
+
+    clock = [1_000_000.0]
+    fail_all = [False]
+    transport_ok, calls = _mock_rpc_batch_ok(
+        pol_wei=int(84.6734 * 1e18),
+        pusd_units=int(328.00 * 1e6),
+    )
+
+    async def flaky_all(url: str, batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if fail_all[0]:
+            raise RuntimeError(f"rpc_down:{url}")
+        return await transport_ok(url, batch)
+
+    reader = PolygonRpcReader(
+        rpc_urls=("https://rpc-primary.test", "https://rpc-secondary.test"),
+        cache_ttl=90.0,
+        stale_ttl=900.0,
+        rpc_transport=flaky_all,
+        now_fn=lambda: clock[0],
+    )
+    addr = "0x5515e4eaedfc468649111dc530bd47f16ade944e"
+
+    # 1) Initial fresh read succeeds
+    r1 = asyncio.run(reader.read_wallet_onchain(addr))
+    assert r1["ok"] is True
+    assert r1["stale"] is False
+    assert r1["cached"] is False
+    assert r1["pusd_balance"] == 328.0
+    assert r1["pol_balance"] == 84.6734
+
+    # 2) Within 90s fresh TTL -> cached=True, stale=False, no new RPC call
+    clock[0] += 45.0
+    r2 = asyncio.run(reader.read_wallet_onchain(addr))
+    assert r2["ok"] is True
+    assert r2["cached"] is True
+    assert r2["stale"] is False
+    assert len(calls) == 1
+
+    # 3) After 120s (> 90s fresh TTL, <= 900s stale TTL) with ALL RPCs down -> returns REAL balance with stale=True!
+    clock[0] += 75.0
+    fail_all[0] = True
+    r3 = asyncio.run(reader.read_wallet_onchain(addr))
+    assert r3["ok"] is True
+    assert r3["cached"] is True
+    assert r3["stale"] is True
+    assert r3["pusd_balance"] == 328.0
+    assert r3["pol_balance"] == 84.6734
+    assert r3["stale_age_seconds"] == 120.0
+    assert "rpc_down" in str(r3["error"])
+
+    # 4) Even force_refresh=True during outage STILL preserves stale balance (never $0.00!)
+    r4 = asyncio.run(reader.read_wallet_onchain(addr, force_refresh=True))
+    assert r4["ok"] is True
+    assert r4["stale"] is True
+    assert r4["pusd_balance"] == 328.0
+    assert r4["pol_balance"] == 84.6734
+
+    # 5) After 901s (> 15m stale_ttl) with all RPCs still down -> finally returns ok=False
+    clock[0] += 800.0
+    r5 = asyncio.run(reader.read_wallet_onchain(addr))
+    assert r5["ok"] is False
+    assert r5["stale"] is False
+    assert r5["pusd_balance"] == 0.0

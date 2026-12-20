@@ -273,7 +273,7 @@ def parse_bond_verdict_json(
     source_url = _pick_best_url(str(parsed.get("source_url") or ""), g_urls)
     reason = str(parsed.get("reason") or "").strip()[:350]
 
-    return BondVerificationResult(
+    result = BondVerificationResult(
         fact_confirmed=fact_confirmed,
         confirmed_outcome=outcome,
         dispute_risk=risk,
@@ -288,6 +288,57 @@ def parse_bond_verdict_json(
         grounding_urls=g_urls,
         latency_ms=latency_ms,
     )
+    return enforce_unfinished_reason_guard(result)
+
+
+UNFINISHED_REASON_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("before_full_time", re.compile(r"\bbefore\s+full[\s-]?time\b", re.IGNORECASE)),
+    ("still_in_progress", re.compile(r"\bstill\s+in\s+progress\b", re.IGNORECASE)),
+    ("in_progress", re.compile(r"\bin\s+progress\b", re.IGNORECASE)),
+    ("not_yet_ended", re.compile(r"\bnot\s+yet\s+ended\b", re.IGNORECASE)),
+    ("has_not_ended", re.compile(r"\b(?:has|have)\s+not\s+ended\b", re.IGNORECASE)),
+    ("ongoing", re.compile(r"\bongoing\b", re.IGNORECASE)),
+    ("in_play", re.compile(r"\bin[\s-]play\b", re.IGNORECASE)),
+    ("scheduled", re.compile(r"(?<!\bas\s)(?<!\bper\s)\bscheduled\b", re.IGNORECASE)),
+    ("has_not_concluded", re.compile(r"\b(?:has|have)\s+not\s+concluded\b", re.IGNORECASE)),
+    ("not_yet_concluded", re.compile(r"\bnot\s+yet\s+concluded\b", re.IGNORECASE)),
+    ("not_yet_finished", re.compile(r"\bnot\s+yet\s+finished\b", re.IGNORECASE)),
+    ("has_not_finished", re.compile(r"\b(?:has|have)\s+not\s+finished\b", re.IGNORECASE)),
+    ("still_underway", re.compile(r"\bstill\s+underway\b", re.IGNORECASE)),
+    ("not_yet_started", re.compile(r"\b(?:not\s+yet|has\s+not|have\s+not)\s+started\b", re.IGNORECASE)),
+)
+
+
+def find_unfinished_reason_marker(reason: str | None) -> str | None:
+    """Detect unfinished-event language in LLM rationale (e.g. 'before full-time', 'still in progress')."""
+    txt = str(reason or "").strip()
+    if not txt:
+        return None
+    for label, pat in UNFINISHED_REASON_PATTERNS:
+        if pat.search(txt):
+            return label
+    return None
+
+
+def enforce_unfinished_reason_guard(verdict: BondVerificationResult) -> BondVerificationResult:
+    """Programmatic contradiction guard: reject LLM approvals whose `reason` indicates an unfinished event.
+
+    Preserves legitimate non-confirmed (`fact_confirmed=False, dispute_risk='MEDIUM'`) 4h-TTL results,
+    while forcing any contradictory approval or LOW-risk verdict with unfinished-event markers to
+    `fact_confirmed=False, confirmed_outcome='NONE', dispute_risk='HIGH', confidence=0.0`.
+    """
+    marker = find_unfinished_reason_marker(verdict.reason)
+    if marker is None:
+        return verdict
+    if verdict.fact_confirmed or verdict.confirmed_outcome != "NONE" or verdict.dispute_risk.upper() == "LOW":
+        verdict.fact_confirmed = False
+        verdict.confirmed_outcome = "NONE"
+        verdict.dispute_risk = "HIGH"
+        verdict.confidence = 0.0
+        tag = f"[unfinished_guard:{marker}]"
+        if tag not in verdict.reason:
+            verdict.reason = f"{tag} {verdict.reason}".strip()[:350]
+    return verdict
 
 
 def format_utc_and_eastern(dt_utc: datetime) -> str:
@@ -608,7 +659,7 @@ class VertexBondVerifier:
         """
         now = now_utc or datetime.now(timezone.utc)
         if self._transport_override is not None:
-            return await self._transport_override(cand, now)
+            return enforce_unfinished_reason_guard(await self._transport_override(cand, now))
 
         # Stage 1: Grounded Fact Check
         s1_obj, s1_urls, s1_model, s1_in, s1_out, s1_ms = await self._call_vertex_json(
@@ -628,15 +679,20 @@ class VertexBondVerifier:
             merged_urls.append(s1_model_url)
 
         # Short-circuit if Stage 1 says event has NOT definitively happened yet (saves Stage 2 credits!)
-        if not s1_confirmed or s1_outcome == "NONE":
+        s1_unfinished = find_unfinished_reason_marker(s1_summary)
+        if not s1_confirmed or s1_outcome == "NONE" or s1_unfinished is not None:
+            is_contradiction = bool(s1_unfinished is not None and (s1_confirmed or s1_outcome != "NONE"))
+            reason_txt = s1_summary or "Event has not definitively occurred / been officially finalized yet."
+            if is_contradiction:
+                reason_txt = f"[unfinished_guard:{s1_unfinished}] {reason_txt}"
             return BondVerificationResult(
                 fact_confirmed=False,
                 confirmed_outcome="NONE",
-                dispute_risk="MEDIUM",
+                dispute_risk="HIGH" if is_contradiction else "MEDIUM",
                 confidence=0.0,
                 source_url=_pick_best_url(s1_model_url, merged_urls),
                 expected_settlement_hours=None,
-                reason=(s1_summary or "Event has not definitively occurred / been officially finalized yet.")[:350],
+                reason=reason_txt[:350],
                 model_name=s1_model,
                 tokens_in=s1_in,
                 tokens_out=s1_out,

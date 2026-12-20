@@ -72,7 +72,7 @@
       "address": "0x79ae097215202b5d01f98e4479fb219102469a4a",
       "label": "CORGII · Киберспорт",
       "category": "Киберспорт",
-      "is_active": true,
+      "is_active": false,
       "ignore_whale_sells": true
     },
     {

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -52,14 +53,15 @@ V2_EXCHANGE_SPENDERS: tuple[tuple[str, str, str, str], ...] = (
 )
 
 POLYGON_RPC_URLS = (
-    "https://polygon-bor-rpc.publicnode.com",
-    "https://polygon-rpc.com",
-    "https://1rpc.io/matic",
-    "https://polygon.drpc.org",
+    "https://rpc-mainnet.matic.quiknode.pro",
+    "https://polygon.gateway.tenderly.co",
+    "https://137.rpc.thirdweb.com",
+    "https://polygon.rpc.thirdweb.com",
 )
 
 GEOBLOCK_URL = "https://polymarket.com/api/geoblock"
-RPC_CACHE_TTL_SECONDS = 30.0
+RPC_CACHE_TTL_SECONDS = 90.0
+RPC_STALE_FALLBACK_SECONDS = 900.0
 MIN_RECOMMENDED_USDC_E = 200.0
 MIN_RECOMMENDED_POL_GAS = 0.5
 MIN_ALLOWANCE_USD = 100.0
@@ -298,33 +300,57 @@ class SecretVault:
 
 
 class PolygonRpcReader:
-    """Read-only Polygon JSON-RPC reader with fallback endpoints and 30s per-address cache."""
+    """Read-only Polygon JSON-RPC reader with verified keyless RPCs, single-call execution,
+    fresh TTL cache (90s), and stale-fallback cache (up to 15m) so UI never flashes $0.00."""
 
     def __init__(
         self,
         rpc_urls: tuple[str, ...] = POLYGON_RPC_URLS,
         cache_ttl: float = RPC_CACHE_TTL_SECONDS,
+        stale_ttl: float = RPC_STALE_FALLBACK_SECONDS,
         rpc_transport: Callable[[str, list[dict[str, Any]]], Awaitable[list[dict[str, Any]]]] | None = None,
+        now_fn: Callable[[], float] | None = None,
     ) -> None:
         self.rpc_urls = rpc_urls
         self.cache_ttl = cache_ttl
+        self.stale_ttl = max(cache_ttl, stale_ttl)
         self._rpc_transport = rpc_transport
+        self._now_fn = now_fn or time.time
         self._cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
     async def _post_batch(self, url: str, batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if self._rpc_transport is not None:
             return await self._rpc_transport(url, batch)
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            resp = await client.post(
-                url,
-                json=batch,
-                headers={"Content-Type": "application/json", "Accept": "application/json"},
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            if not isinstance(data, list):
-                raise ValueError("Unexpected JSON-RPC batch response")
-            return data
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "PolyHub/1.0",
+        }
+        sem = asyncio.Semaphore(3)
+        async with httpx.AsyncClient(timeout=httpx.Timeout(6.5, connect=4.0)) as client:
+            async def _send_one(item: dict[str, Any]) -> dict[str, Any]:
+                async with sem:
+                    last_exc: Exception | None = None
+                    for attempt in range(2):
+                        try:
+                            resp = await client.post(url, json=item, headers=headers)
+                            if resp.status_code == 429 and attempt == 0:
+                                await asyncio.sleep(0.45)
+                                continue
+                            resp.raise_for_status()
+                            data = resp.json()
+                            if not isinstance(data, dict):
+                                raise ValueError("Unexpected JSON-RPC single response")
+                            return data
+                        except Exception as exc:
+                            last_exc = exc
+                            if attempt == 0 and isinstance(exc, httpx.TimeoutException):
+                                await asyncio.sleep(0.2)
+                                continue
+                            raise
+                    raise last_exc or RuntimeError("RPC single call failed")
+
+            return list(await asyncio.gather(*(_send_one(req) for req in batch)))
 
     async def _discover_deposit_wallet(self, rpc_url: str, eoa: str) -> tuple[str | None, bool, bool]:
         """Resolve Polymarket Deposit Wallet address & on-chain owner match for an EOA (read-only)."""
@@ -366,10 +392,10 @@ class PolygonRpcReader:
         norm = validate_eth_address(address)
         explicit_dep = validate_eth_address(deposit_wallet_address) if deposit_wallet_address else None
         cache_key = f"{norm}:{explicit_dep or ''}"
-        now = time.time()
+        now = self._now_fn()
         cached = self._cache.get(cache_key)
         if not force_refresh and cached is not None and (now - cached[0]) < self.cache_ttl:
-            return {**cached[1], "cached": True}
+            return {**cached[1], "cached": True, "stale": False}
 
         total_required = len(V2_EXCHANGE_SPENDERS) * 2
         last_err: str | None = None
@@ -519,6 +545,7 @@ class PolygonRpcReader:
                     "chain_id": POLYGON_CHAIN_ID,
                     "checked_at": utc_now_iso(),
                     "cached": False,
+                    "stale": False,
                     "deposit_wallet_address": dep_addr,
                     "deposit_wallet_deployed": dep_deployed,
                     "deposit_wallet_owner_match": dep_owner_match,
@@ -552,12 +579,32 @@ class PolygonRpcReader:
                 logger.warning("Polygon RPC %s failed for %s: %s", rpc_url, norm, exc)
                 continue
 
+        # Stale-fallback cache: preserve last verified on-chain balances up to stale_ttl (15m)
+        # so transient public RPC hiccups NEVER flash $0.00 pUSD / 0.00 POL in the UI!
+        if cached is not None and (now - cached[0]) <= self.stale_ttl:
+            stale_age = round(max(0.0, now - cached[0]), 1)
+            logger.warning(
+                "All Polygon RPCs failed for %s (%s); serving stale cached balance (age=%.1fs)",
+                norm,
+                last_err,
+                stale_age,
+            )
+            return {
+                **cached[1],
+                "ok": True,
+                "cached": True,
+                "stale": True,
+                "stale_age_seconds": stale_age,
+                "error": last_err or "Polygon RPC unreachable (stale cache)",
+            }
+
         return {
             "ok": False,
             "rpc_url": None,
             "chain_id": POLYGON_CHAIN_ID,
             "checked_at": utc_now_iso(),
             "cached": False,
+            "stale": False,
             "deposit_wallet_address": explicit_dep,
             "deposit_wallet_deployed": False,
             "deposit_wallet_owner_match": False,

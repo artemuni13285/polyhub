@@ -62,9 +62,10 @@ async def run_forever() -> None:
     await api.start()
     verifier = VertexBondVerifier(cfg.vertex)
     logger.info(
-        "Vertex AI 2-stage verifier (Search Grounding + Lawyer): %s (model=%s, loc=%s)",
+        "Vertex AI 2-stage verifier (Search Grounding + Lawyer): %s (model=%s, fallbacks=%s, loc=%s)",
         verifier.status_detail,
         cfg.vertex.model,
+        ",".join(cfg.vertex.fallback_models) or "-",
         cfg.vertex.location,
     )
 
@@ -88,11 +89,12 @@ async def run_forever() -> None:
             try:
                 res = await engine.run_cycle()
                 logger.info(
-                    "Cycle #%d done | status=%s | mkts=%s | pre=%s | before_dl=%s | book_ok=%s | verif_live=%s | approved=%s | opened=%s | win_closed=%s | stops=%s | early=%s | acct_ok=%s | 429=%s | %sms",
+                    "Cycle #%d done | status=%s | mkts=%s | pre=%s | sports_unprop=%s | before_dl=%s | book_ok=%s | verif_live=%s | approved=%s | opened=%s | win_closed=%s | stops=%s | early=%s | acct_ok=%s | 429=%s | %sms",
                     cycle_num,
                     res.get("status"),
                     res.get("markets_scanned", 0),
                     res.get("prefilter_candidates", 0),
+                    res.get("sports_unproposed_rejected", 0),
                     res.get("before_deadline_rejected", 0),
                     res.get("book_passed_candidates", 0),
                     res.get("verifications_live", 0),

@@ -649,3 +649,211 @@ def test_engine_kill_switch_drawdown_and_api_errors(tmp_path: Path) -> None:
 
     asyncio.run(_run())
 
+
+# ---------------------------------------------------------------------------
+# 5. P1 Guards: 120m SKIP_WINDOW_EDGE (DEAD_NO exempt), Anti-Correlation 1 PROB / 3%, 30m TP Cooldown
+# ---------------------------------------------------------------------------
+
+
+def test_window_edge_120m_blocks_prob_at_40m_but_allows_deterministic_dead_no(tmp_path: Path) -> None:
+    """At 40m remaining (< 120m), PROB entries MUST be blocked with SKIP_WINDOW_EDGE,
+    while 100% deterministic DEAD_NO (N_now > U) remains allowed."""
+    async def _run() -> None:
+        now = datetime(2026, 12, 20, 16, 20, tzinfo=timezone.utc)
+        w_start = now - timedelta(hours=47, minutes=20)
+        w_end = now + timedelta(minutes=40)  # 40 min left < 120 min!
+        end_iso = w_end.strftime("%Y-%m-%dT%H:%M:%SZ")
+        ev = _make_gamma_event(["<90", "90-114", "115-139", "140+"], slug="elon-40m-tail", end_date=end_iso)
+
+        trackings = [
+            {
+                "id": "tr_40m",
+                "title": "Elon 40m Tail",
+                "startDate": w_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "endDate": end_iso,
+                "marketLink": "https://polymarket.com/event/elon-40m-tail",
+                "user": {
+                    "handle": "elonmusk",
+                    "platform": "X",
+                    "lastSync": (now - timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                },
+            }
+        ]
+        # Current count = 110 -> `<90` (upper=89) is 100% DEAD_NO; `90-114` & `115-139` are PROB
+        details = {"tr_40m": {"id": "tr_40m", "stats": {"total": 110}, "user": trackings[0]["user"]}}
+        books = {
+            "tok_no_0": {"asks": [{"price": "0.980", "size": "500"}], "bids": [{"price": "0.975", "size": "500"}]},
+            "tok_yes_1": {"asks": [{"price": "0.30", "size": "500"}], "bids": [{"price": "0.29", "size": "500"}]},
+            "tok_no_1": {"asks": [{"price": "0.30", "size": "500"}], "bids": [{"price": "0.29", "size": "500"}]},
+            "tok_yes_2": {"asks": [{"price": "0.30", "size": "500"}], "bids": [{"price": "0.29", "size": "500"}]},
+            "tok_no_2": {"asks": [{"price": "0.30", "size": "500"}], "bids": [{"price": "0.29", "size": "500"}]},
+            "tok_yes_3": {"asks": [{"price": "0.95", "size": "500"}], "bids": [{"price": "0.94", "size": "500"}]},
+            "tok_no_3": {"asks": [{"price": "0.95", "size": "500"}], "bids": [{"price": "0.94", "size": "500"}]},
+        }
+
+        cfg = TrackersConfig.from_file(Path(__file__).resolve().parent.parent / "config.json")
+        assert cfg.min_minutes_remaining == 120.0
+        assert cfg.max_open_positions_per_event == 1
+        assert cfg.max_event_exposure_pct == 0.03
+        assert cfg.tp_event_cooldown_minutes == 30.0
+        cfg.db_path = str(tmp_path / "tail.db")
+        cfg.recheck_delay_seconds = 0.0
+
+        db = TrackersDB(cfg.db_path)
+        await db.connect(initial_balance_usd=2000.0)
+        client = _FakeTrackersClient(
+            trackings=trackings,
+            details=details,
+            posts_by_handle={"elonmusk": _synth_posts(now, rate_per_hour=2.2)},
+            events_by_slug={"elon-40m-tail": ev},
+            books_initial=books,
+        )
+        engine = TrackersEngine(config=cfg, db=db, client=client, sleep_fn=_noop_sleep, now_fn=lambda: now)
+        summary = await engine.run_cycle()
+
+        assert summary["events_window_edge"] == 1
+        open_pos = await db.get_open_positions()
+        # Strictly ONLY the deterministic DEAD_NO (`<90`) opened — ZERO PROB bets at 40m remaining!
+        assert len(open_pos) == 1
+        assert open_pos[0]["entry_kind"] == "DEAD_NO"
+        assert open_pos[0]["bucket_label"] == "<90"
+
+        cur = await db.conn.execute("SELECT reason FROM skipped_signals WHERE event_slug = 'elon-40m-tail'")
+        reasons = {r["reason"] for r in await cur.fetchall()}
+        assert "SKIP_WINDOW_EDGE" in reasons
+        await db.close()
+
+    asyncio.run(_run())
+
+
+def test_anti_correlation_blocks_double_prob_buckets_and_post_tp_cooldown_blocks_reentry(tmp_path: Path) -> None:
+    """Reproduces #5/#6 -> TRACKER_TP -> #7/#8 (90-114 YES + 115-139 NO) incident:
+    1) Never opens two correlated PROB buckets on the same event (max 1 PROB, max 3% = $60);
+    2) After TRACKER_TP, re-entry on same event_slug is blocked for 30m with SKIP_EVENT_COOLDOWN
+       (both in the same cycle and after restart) and allowed again after 31m."""
+    async def _run() -> None:
+        clock = [datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc)]
+        w_start = clock[0] - timedelta(hours=36)
+        w_end = clock[0] + timedelta(hours=12)  # 720m remaining (> 120m)
+        end_iso = w_end.strftime("%Y-%m-%dT%H:%M:%SZ")
+        ev = _make_gamma_event(["<90", "90-114", "115-139", "140+"], slug="elon-corr-test", end_date=end_iso)
+
+        def _make_trackings(now_dt: datetime) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": "tr_corr",
+                    "title": "Elon Corr Test",
+                    "startDate": w_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "endDate": end_iso,
+                    "marketLink": "https://polymarket.com/event/elon-corr-test",
+                    "user": {
+                        "handle": "elonmusk",
+                        "platform": "X",
+                        "lastSync": (now_dt - timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    },
+                }
+            ]
+
+        # Count = 85 -> `<90` is NOT dead yet (upper=89), proj ~ 109 -> BOTH `90-114 YES` & `115-139 NO` look attractive!
+        tr0 = _make_trackings(clock[0])
+        details0 = {"tr_corr": {"id": "tr_corr", "stats": {"total": 85}, "user": tr0[0]["user"]}}
+        books_corr = {
+            "tok_yes_0": {"asks": [{"price": "0.95", "size": "500"}], "bids": [{"price": "0.94", "size": "500"}]},
+            "tok_no_0": {"asks": [{"price": "0.95", "size": "500"}], "bids": [{"price": "0.94", "size": "500"}]},
+            # Two correlated buckets around the 114/115 boundary: BOTH priced cheap so both have strong +edge!
+            "tok_yes_1": {"asks": [{"price": "0.35", "size": "500"}], "bids": [{"price": "0.34", "size": "500"}]},
+            "tok_no_1": {"asks": [{"price": "0.95", "size": "500"}], "bids": [{"price": "0.94", "size": "500"}]},
+            "tok_yes_2": {"asks": [{"price": "0.95", "size": "500"}], "bids": [{"price": "0.94", "size": "500"}]},
+            "tok_no_2": {"asks": [{"price": "0.45", "size": "500"}], "bids": [{"price": "0.44", "size": "500"}]},
+            "tok_yes_3": {"asks": [{"price": "0.95", "size": "500"}], "bids": [{"price": "0.94", "size": "500"}]},
+            "tok_no_3": {"asks": [{"price": "0.95", "size": "500"}], "bids": [{"price": "0.94", "size": "500"}]},
+        }
+
+        cfg = TrackersConfig(db_path=str(tmp_path / "corr.db"), recheck_delay_seconds=0.0)
+        db = TrackersDB(cfg.db_path)
+        await db.connect(initial_balance_usd=2000.0)
+        posts = _synth_posts(clock[0], rate_per_hour=2.0)
+
+        client1 = _FakeTrackersClient(
+            trackings=tr0,
+            details=details0,
+            posts_by_handle={"elonmusk": posts},
+            events_by_slug={"elon-corr-test": ev},
+            books_initial=books_corr,
+        )
+        engine = TrackersEngine(config=cfg, db=db, client=client1, sleep_fn=_noop_sleep, now_fn=lambda: clock[0])
+        s1 = await engine.run_cycle()
+
+        # Strictly ONLY 1 PROB position opened (<= 3.0% = $60), NEVER both `90-114 YES` & `115-139 NO`!
+        assert s1["entries_opened"] == 1
+        open_pos = await db.get_open_positions()
+        assert len(open_pos) == 1
+        assert float(open_pos[0]["cost_usd"]) <= 2000.0 * 0.03 + 0.05
+        cur_cap = await db.conn.execute(
+            "SELECT COUNT(*) AS c FROM skipped_signals WHERE reason = 'SKIP_EVENT_CAP' AND event_slug = 'elon-corr-test'"
+        )
+        assert int((await cur_cap.fetchone())["c"]) >= 1
+
+        # Now trigger TRACKER_TP at +5 min AND keep another bucket with strong +edge in the SAME cycle!
+        clock[0] = clock[0] + timedelta(minutes=5)
+        tr_tp = _make_trackings(clock[0])
+        details_tp = {"tr_corr": {"id": "tr_corr", "stats": {"total": 85}, "user": tr_tp[0]["user"]}}
+        books_tp = dict(books_corr)
+        opened_tok = str(open_pos[0]["token_id"])
+        # Push bid on the open position to $0.90 so TRACKER_TP triggers immediately!
+        books_tp[opened_tok] = {"asks": [{"price": "0.92", "size": "500"}], "bids": [{"price": "0.90", "size": "500"}]}
+        client_tp = _FakeTrackersClient(
+            trackings=tr_tp,
+            details=details_tp,
+            posts_by_handle={"elonmusk": posts},
+            events_by_slug={"elon-corr-test": ev},
+            books_initial=books_tp,
+        )
+        engine.client = client_tp
+        s_tp = await engine.run_cycle()
+        assert s_tp["take_profits"] == 1
+        # CRITICAL: ZERO immediate flip-flop re-entry in the same cycle!
+        assert s_tp["entries_opened"] == 0
+        assert await db.get_open_positions() == []
+
+        cur_cd = await db.conn.execute(
+            "SELECT COUNT(*) AS c FROM skipped_signals WHERE reason = 'SKIP_EVENT_COOLDOWN' AND event_slug = 'elon-corr-test'"
+        )
+        assert int((await cur_cd.fetchone())["c"]) >= 1
+
+        # Simulate container restart +10 min later (10m < 30m cooldown): fresh engine reads DB and STILL blocks!
+        clock[0] = clock[0] + timedelta(minutes=10)
+        tr_10m = _make_trackings(clock[0])
+        client_10m = _FakeTrackersClient(
+            trackings=tr_10m,
+            details={"tr_corr": {"id": "tr_corr", "stats": {"total": 85}, "user": tr_10m[0]["user"]}},
+            posts_by_handle={"elonmusk": posts},
+            events_by_slug={"elon-corr-test": ev},
+            books_initial=books_corr,
+        )
+        engine_restarted = TrackersEngine(
+            config=cfg, db=db, client=client_10m, sleep_fn=_noop_sleep, now_fn=lambda: clock[0]
+        )
+        s_10m = await engine_restarted.run_cycle()
+        assert s_10m["entries_opened"] == 0
+        assert await db.get_open_positions() == []
+
+        # Advance +21 min (total 31m >= 30m cooldown): entry is ALLOWED again!
+        clock[0] = clock[0] + timedelta(minutes=21)
+        tr_31m = _make_trackings(clock[0])
+        client_31m = _FakeTrackersClient(
+            trackings=tr_31m,
+            details={"tr_corr": {"id": "tr_corr", "stats": {"total": 85}, "user": tr_31m[0]["user"]}},
+            posts_by_handle={"elonmusk": posts},
+            events_by_slug={"elon-corr-test": ev},
+            books_initial=books_corr,
+        )
+        engine_restarted.client = client_31m
+        s_31m = await engine_restarted.run_cycle()
+        assert s_31m["entries_opened"] == 1
+        assert len(await db.get_open_positions()) == 1
+        await db.close()
+
+    asyncio.run(_run())
+
+

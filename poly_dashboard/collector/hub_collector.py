@@ -226,6 +226,8 @@ DEFAULT_BOTS: list[dict[str, Any]] = [
 GEOBLOCK_CACHE_PATH = "/tmp/poly_hub_geoblock_cache.json"
 GEOBLOCK_CACHE_TTL_SEC = 600
 CLOB_MIDPOINT_URL = "https://clob.polymarket.com/midpoint?token_id={token_id}"
+CLOB_BOOKS_BATCH_URL = "https://clob.polymarket.com/books"
+CLOB_BOOK_URL = "https://clob.polymarket.com/book?token_id={token_id}"
 GEOBLOCK_URL = "https://polymarket.com/api/geoblock"
 PROXY_ENV_PATH = os.getenv("POLY_PROXY_ENV_PATH", "/root/sim_bots/.proxy.env")
 USER_AGENT = "PolyHubCollector/1.0"
@@ -852,8 +854,8 @@ def calc_outcome_hint(
     unrealized_pnl_usd: float,
     mtm_value_usd: float,
 ) -> dict[str, Any]:
-    """Smart expected outcome classification based on live CLOB mid price."""
-    if mtm_source != "clob_mid" or mtm_price is None:
+    """Smart expected outcome classification based on live CLOB price (`clob_mid` or `empty_bids_zero`)."""
+    if mtm_source not in ("clob_mid", "empty_bids_zero") or mtm_price is None:
         return {
             "outcome_hint": "in_play",
             "expected_pnl_usd": round(unrealized_pnl_usd, 2),
@@ -1064,6 +1066,106 @@ def fetch_geoblock(
             "cached": False,
             "checked_at": utc_now_iso(),
         }
+
+
+def _extract_book_best_bid_ask(book: dict[str, Any] | None) -> tuple[float | None, float | None]:
+    """Extract `(best_bid, best_ask)` from a CLOB orderbook dict safely."""
+    if not isinstance(book, dict):
+        return None, None
+    best_bid: float | None = None
+    for lvl in book.get("bids") or []:
+        if not isinstance(lvl, dict):
+            continue
+        p = safe_float(lvl.get("price"), -1.0)
+        sz = safe_float(lvl.get("size"), 0.0)
+        if 0.0 <= p <= 1.0 and sz > 0.0:
+            if best_bid is None or p > best_bid:
+                best_bid = p
+    best_ask: float | None = None
+    for lvl in book.get("asks") or []:
+        if not isinstance(lvl, dict):
+            continue
+        p = safe_float(lvl.get("price"), -1.0)
+        sz = safe_float(lvl.get("size"), 0.0)
+        if 0.0 <= p <= 1.0 and sz > 0.0:
+            if best_ask is None or p < best_ask:
+                best_ask = p
+    return best_bid, best_ask
+
+
+def price_from_orderbook(book: dict[str, Any] | None) -> tuple[float | None, str]:
+    """Compute honest liquidation MTM price from a CLOB orderbook, mirroring live_poly_copy/sim_poly_copy:
+
+    - `book is None` (API error) -> `(None, "entry_fallback")` (never falsely zero out on API outage).
+    - Valid book with active `bids` -> `(best_bid, "clob_mid")` (honest bid-MTM matching bots).
+    - Valid book with `bids == []` and active `ask` (e.g. losing unsettled token `ask=$0.001`) ->
+      `(0.0, "empty_bids_zero")` (never inflate dead losing tokens back to entry price!).
+    - Valid book with both `bids` and `asks` empty -> `(None, "entry_fallback")`.
+    """
+    if book is None or not isinstance(book, dict):
+        return None, "entry_fallback"
+    best_bid, best_ask = _extract_book_best_bid_ask(book)
+    if best_bid is not None:
+        return best_bid, "clob_mid"
+    if best_ask is not None:
+        return 0.0, "empty_bids_zero"
+    return None, "entry_fallback"
+
+
+def _fetch_single_orderbook(token_id: str) -> tuple[str, dict[str, Any] | None]:
+    url = CLOB_BOOK_URL.format(token_id=token_id)
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=3.5) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        if isinstance(payload, dict) and ("bids" in payload or "asks" in payload):
+            return token_id, payload
+    except Exception:
+        pass
+    return token_id, None
+
+
+def fetch_clob_orderbooks(token_ids: list[str], no_network: bool = False) -> dict[str, dict[str, Any]]:
+    """Batch fetch CLOB orderbooks via `POST /books` (with single `GET /book` fallback)."""
+    unique_ids = sorted({str(t).strip() for t in token_ids if str(t).strip()})
+    if no_network or not unique_ids:
+        return {}
+    books: dict[str, dict[str, Any]] = {}
+    chunk_size = 40
+    for i in range(0, len(unique_ids), chunk_size):
+        chunk = unique_ids[i : i + chunk_size]
+        body = json.dumps([{"token_id": tid} for tid in chunk]).encode("utf-8")
+        req = urllib.request.Request(
+            CLOB_BOOKS_BATCH_URL,
+            data=body,
+            headers={
+                "User-Agent": USER_AGENT,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=4.5) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            if isinstance(payload, list):
+                for item in payload:
+                    if isinstance(item, dict):
+                        aid = str(item.get("asset_id") or item.get("token_id") or "").strip()
+                        if aid:
+                            books[aid] = item
+                continue
+        except Exception:
+            pass
+
+        missing_chunk = [tid for tid in chunk if tid not in books]
+        if missing_chunk:
+            workers = min(8, len(missing_chunk))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                for tid, book in pool.map(_fetch_single_orderbook, missing_chunk):
+                    if book is not None:
+                        books[tid] = book
+    return books
 
 
 def _fetch_single_midpoint(token_id: str) -> tuple[str, float | None]:
@@ -4074,9 +4176,20 @@ def collect_snapshot(
                 }
             )
 
-    # Fetch live CLOB midpoints once for all open positions across all bots
+    # Fetch live CLOB orderbooks (preferred: honest bid-MTM + empty_bids_zero) and fallback midpoints
     token_ids = [p.get("token_id", "") for p in all_open_positions if p.get("token_id")]
-    midpoints = fetch_clob_midpoints(token_ids, no_network=no_network)
+    orderbooks = fetch_clob_orderbooks(token_ids, no_network=no_network)
+    live_mtm_prices: dict[str, tuple[float, str]] = {}
+    for tid, book in orderbooks.items():
+        px, src = price_from_orderbook(book)
+        if px is not None and src in ("clob_mid", "empty_bids_zero"):
+            live_mtm_prices[tid] = (px, src)
+
+    remaining_token_ids = [tid for tid in token_ids if tid not in live_mtm_prices]
+    midpoints = fetch_clob_midpoints(remaining_token_ids, no_network=no_network) if remaining_token_ids else {}
+    for tid, mid_val in midpoints.items():
+        if tid not in live_mtm_prices:
+            live_mtm_prices[tid] = (mid_val, "clob_mid")
 
     # Enrich each bot's open positions, wallet unrealized PnL, and summary metrics
     total_initial = 0.0
@@ -4106,19 +4219,19 @@ def collect_snapshot(
             entry_p = safe_float(p.get("entry_vwap"))
             shares = safe_float(p.get("shares"))
             cost = safe_float(p.get("cost_usd"))
-            if tid in midpoints:
-                mtm_p = midpoints[tid]
-                mtm_src = "clob_mid"
+            if tid in live_mtm_prices:
+                mtm_p, mtm_src = live_mtm_prices[tid]
             else:
                 mtm_p = entry_p
                 mtm_src = "entry_fallback"
+            is_live_mtm = mtm_src in ("clob_mid", "empty_bids_zero")
             mtm_val = shares * mtm_p
             unreal = mtm_val - cost
             unreal_pct = (unreal / cost * 100.0) if cost > 0 else 0.0
             win_pot = p.get("win_potential") or calc_win_potential(shares, cost)
             p["win_potential"] = win_pot
             p["mtm_price"] = round(mtm_p, 4)
-            p["current_price"] = round(mtm_p, 4) if mtm_src == "clob_mid" else None
+            p["current_price"] = round(mtm_p, 4) if is_live_mtm else None
             p["entry_price"] = round(entry_p, 4) if entry_p > 0.0 else None
             p["cost_usd"] = round(cost, 2)
             p["shares"] = round(shares, 4)
@@ -4128,7 +4241,7 @@ def collect_snapshot(
             p["unrealized_pnl_usd"] = round(unreal, 2)
             p["unrealized_pnl_pct"] = round(unreal_pct, 2)
             hint_info = calc_outcome_hint(
-                mtm_price=mtm_p if mtm_src == "clob_mid" else None,
+                mtm_price=mtm_p if is_live_mtm else None,
                 mtm_source=mtm_src,
                 cost_usd=cost,
                 win_potential=win_pot,
@@ -4336,7 +4449,7 @@ def collect_snapshot(
         "live_execution_mode": live_exec_mode,
         "collected_at": utc_now_iso(),
         "collect_duration_ms": duration_ms,
-        "clob_midpoints_fetched": len(midpoints),
+        "clob_midpoints_fetched": len(live_mtm_prices),
         "clob_tokens_total": len(set(token_ids)),
         "errors": bot_errors,
         "summary": {

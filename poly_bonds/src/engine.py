@@ -22,7 +22,9 @@ from .orderbook import (
 from .polymarket_api import PolymarketAPIError, PolymarketBondsClient, resolve_position_from_sources
 from .prefilter import (
     DeadlineReject,
+    SportsUnproposedReject,
     check_book_dispute_signals,
+    check_sports_proposed_guard,
     extract_bond_candidates,
     is_deadline_reached_or_proposed,
     is_uma_disputed,
@@ -385,6 +387,7 @@ class BondsEngine:
                 per_page=self.cfg.markets_per_page,
             )
             before_deadline_rejects: list[DeadlineReject] = []
+            sports_unproposed_rejects: list[SportsUnproposedReject] = []
             candidates, gamma_disputes = extract_bond_candidates(
                 raw_markets,
                 now_utc=now_utc,
@@ -395,6 +398,7 @@ class BondsEngine:
                 default_fee_rate=self.cfg.default_fee_rate,
                 default_fee_exponent=self.cfg.default_fee_exponent,
                 deadline_rejects_out=before_deadline_rejects,
+                sports_rejects_out=sports_unproposed_rejects,
             )
 
             for dr in gamma_disputes:
@@ -407,6 +411,26 @@ class BondsEngine:
                     price=dr.price,
                     volume_usd=dr.volume_usd,
                     details=dr.details,
+                )
+
+            for sr in sports_unproposed_rejects:
+                await self._log_skip_throttled(
+                    reason="SKIP_SPORTS_UNPROPOSED",
+                    condition_id=sr.condition_id,
+                    event_slug=sr.event_slug,
+                    question=sr.question,
+                    outcome=sr.outcome,
+                    price=sr.price,
+                    volume_usd=sr.volume_usd,
+                    details=sr.details,
+                )
+            if sports_unproposed_rejects:
+                sample_sp = sports_unproposed_rejects[0]
+                logger.info(
+                    "SKIP_SPORTS_UNPROPOSED blocked %d unproposed sports market(s) before Vertex AI (e.g. '%s' %s)",
+                    len(sports_unproposed_rejects),
+                    sample_sp.question[:58],
+                    sample_sp.details,
                 )
 
             for bdr in before_deadline_rejects:
@@ -510,7 +534,26 @@ class BondsEngine:
 
             # 5. Step 2 Two-Stage Vertex AI + Google Search Grounding verification + Step 3 RECHECK_3S
             for cand, initial_quote in passed_book_stage:
-                # Defense-in-depth hard lock BEFORE cache lookup / Vertex AI call
+                # Defense-in-depth hard locks BEFORE cache lookup / Vertex AI call
+                sp_ok, sp_detail = check_sports_proposed_guard(
+                    is_sports=cand.is_sports,
+                    uma_status=cand.uma_status,
+                    sports_signal=cand.sports_signal,
+                )
+                if not sp_ok:
+                    await self._log_skip_throttled(
+                        reason="SKIP_SPORTS_UNPROPOSED",
+                        condition_id=cand.condition_id,
+                        event_slug=cand.event_slug,
+                        question=cand.question,
+                        outcome=cand.target_outcome,
+                        price=initial_quote.entry_vwap,
+                        net_roi=initial_quote.net_roi,
+                        volume_usd=cand.volume_usd,
+                        details=f"PRE_VERTEX:{sp_detail}",
+                    )
+                    continue
+
                 dl_ok, dl_detail = is_deadline_reached_or_proposed(
                     end_date=cand.end_date,
                     uma_status=cand.uma_status,
@@ -712,11 +755,55 @@ class BondsEngine:
                     )
                     continue
 
-                # Final defense-in-depth hard deadline lock immediately BEFORE opening position
+                # Final defense-in-depth sports + deadline locks immediately BEFORE opening position (post-RECHECK_3S)
+                exec_uma_status = cand.uma_status
+                if cand.is_sports:
+                    try:
+                        fresh_gamma = await self.api.get_gamma_market_by_condition(cand.condition_id)
+                    except PolymarketAPIError:
+                        fresh_gamma = None
+                    if isinstance(fresh_gamma, dict):
+                        exec_uma_status = str(fresh_gamma.get("umaResolutionStatus") or "").strip().lower()
+                        if is_uma_disputed(exec_uma_status):
+                            window_closed_count += 1
+                            await self._log_skip_throttled(
+                                reason="SKIP_WINDOW_CLOSED",
+                                condition_id=cand.condition_id,
+                                event_slug=cand.event_slug,
+                                question=cand.question,
+                                outcome=cand.target_outcome,
+                                price=live_quote.entry_vwap,
+                                net_roi=live_quote.net_roi,
+                                volume_usd=cand.volume_usd,
+                                details=f"RECHECK_3S_DISPUTE:uma={exec_uma_status}",
+                                force=True,
+                            )
+                            continue
+
+                exec_sp_ok, exec_sp_detail = check_sports_proposed_guard(
+                    is_sports=cand.is_sports,
+                    uma_status=exec_uma_status,
+                    sports_signal=cand.sports_signal,
+                )
+                if not exec_sp_ok:
+                    await self._log_skip_throttled(
+                        reason="SKIP_SPORTS_UNPROPOSED",
+                        condition_id=cand.condition_id,
+                        event_slug=cand.event_slug,
+                        question=cand.question,
+                        outcome=cand.target_outcome,
+                        price=live_quote.entry_vwap,
+                        net_roi=live_quote.net_roi,
+                        volume_usd=cand.volume_usd,
+                        details=f"RECHECK_3S_PRE_OPEN:{exec_sp_detail}",
+                        force=True,
+                    )
+                    continue
+
                 exec_now_utc = self._now_fn()
                 exec_dl_ok, exec_dl_detail = is_deadline_reached_or_proposed(
                     end_date=cand.end_date,
-                    uma_status=cand.uma_status,
+                    uma_status=exec_uma_status,
                     now_utc=exec_now_utc,
                 )
                 if not exec_dl_ok:
@@ -779,6 +866,7 @@ class BondsEngine:
                 "markets_scanned": len(raw_markets),
                 "prefilter_candidates": len(candidates),
                 "gamma_disputes_rejected": len(gamma_disputes),
+                "sports_unproposed_rejected": len(sports_unproposed_rejects),
                 "before_deadline_rejected": len(before_deadline_rejects),
                 "book_passed_candidates": len(passed_book_stage),
                 "verifications_live": verified_live,

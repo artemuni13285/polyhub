@@ -696,3 +696,109 @@ def test_hub_collector_proxy_env_loading_and_masking(tmp_path: Path, monkeypatch
     assert offline["via_proxy"] is True
     assert offline["proxy_masked"] == "http://***@198.51.100.10:31280"
     assert secret_pw not in json.dumps(offline)
+
+
+def test_hub_collector_empty_bids_zero_vs_api_error_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Valid CLOB book with empty bids and active ask (e.g. ask=$0.001) MUST mark to $0.00 (`empty_bids_zero`)
+    so dashboard MTM matches live_poly_copy/sim_poly_copy; API error (`book is None`) stays `entry_fallback`."""
+    # Unit checks on price_from_orderbook
+    assert hub_collector.price_from_orderbook(None) == (None, "entry_fallback")
+    assert hub_collector.price_from_orderbook({"bids": [], "asks": []}) == (None, "entry_fallback")
+    assert hub_collector.price_from_orderbook(
+        {"bids": [], "asks": [{"price": "0.001", "size": "5000"}]}
+    ) == (0.0, "empty_bids_zero")
+    assert hub_collector.price_from_orderbook(
+        {
+            "bids": [{"price": "0.42", "size": "100"}, {"price": "0.45", "size": "50"}],
+            "asks": [{"price": "0.47", "size": "100"}],
+        }
+    ) == (0.45, "clob_mid")
+
+    # End-to-end collect_snapshot verification with 3 open positions: live bid, dead empty_bids_zero, and API error
+    copy_db = tmp_path / "sim_copy_mtm.db"
+    conn = sqlite3.connect(copy_db)
+    conn.executescript(
+        """
+        CREATE TABLE bots_state (
+            bot_id TEXT PRIMARY KEY, initial_balance_usd REAL, cash_usd REAL,
+            peak_equity_usd REAL, daily_start_equity_usd REAL, is_active INTEGER,
+            pause_reason TEXT, updated_at TEXT, daily_reset_date TEXT
+        );
+        CREATE TABLE tracked_wallets (address TEXT PRIMARY KEY, label TEXT, is_active INTEGER, last_processed_ts INTEGER);
+        CREATE TABLE positions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id TEXT, condition_id TEXT,
+            market_question TEXT, token_id TEXT, outcome TEXT, shares REAL,
+            avg_entry_price REAL, cost_usd REAL, source_wallet TEXT, status TEXT,
+            opened_at TEXT, closed_at TEXT
+        );
+        CREATE TABLE trades_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id TEXT, timestamp TEXT, action TEXT,
+            source_wallet TEXT, tx_hash TEXT UNIQUE, market_question TEXT, token_id TEXT,
+            outcome TEXT, wallet_price REAL, sim_price REAL, slippage_pct REAL,
+            size_usd REAL, shares REAL, fee_usd REAL, pnl_usd REAL, note TEXT
+        );
+        INSERT INTO bots_state VALUES ('poly_copy', 400.0, 355.0, 400.0, 400.0, 1, NULL, '2026-12-20T12:00:00Z', '2026-12-20');
+        INSERT INTO tracked_wallets VALUES ('0xw1', 'Limousin', 1, 1797057238);
+        INSERT INTO positions (bot_id, condition_id, market_question, token_id, outcome, shares, avg_entry_price, cost_usd, source_wallet, status, opened_at) VALUES
+        ('poly_copy', '0xc_dead', 'Losing Match (unsettled)', 'tok_dead', 'Team A', 30.0, 0.50, 15.0, '0xw1', 'OPEN', '2026-12-20T10:00:00Z'),
+        ('poly_copy', '0xc_live', 'Live Match', 'tok_live', 'Team B', 30.0, 0.50, 15.0, '0xw1', 'OPEN', '2026-12-20T10:00:00Z'),
+        ('poly_copy', '0xc_err',  'API Error Match', 'tok_err', 'Team C', 30.0, 0.50, 15.0, '0xw1', 'OPEN', '2026-12-20T10:00:00Z');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(hub_collector, "collect_system_metrics", lambda no_network=False: {"containers": []})
+    monkeypatch.setattr(
+        hub_collector,
+        "fetch_clob_orderbooks",
+        lambda token_ids, no_network=False: {
+            "tok_dead": {"bids": [], "asks": [{"price": "0.001", "size": "10000"}]},
+            "tok_live": {"bids": [{"price": "0.60", "size": "500"}], "asks": [{"price": "0.62", "size": "500"}]},
+            # tok_err intentionally omitted (simulates CLOB API failure)
+        },
+    )
+    monkeypatch.setattr(hub_collector, "fetch_clob_midpoints", lambda token_ids, no_network=False: {})
+
+    bots_cfg = [
+        {
+            "id": "poly_copy",
+            "name": "Копитрейдер",
+            "module_type": "poly_copy",
+            "accent_color": "#38bdf8",
+            "db_path": str(copy_db),
+            "container_name": "sim_poly_copy",
+        }
+    ]
+    snap = hub_collector.collect_snapshot(bots_cfg, no_network=False)
+    by_tok = {p["token_id"]: p for p in snap["open_positions"]}
+
+    # Dead losing token: marked strictly at $0.00, mtm_source = empty_bids_zero, outcome_hint = likely_loss!
+    p_dead = by_tok["tok_dead"]
+    assert p_dead["mtm_source"] == "empty_bids_zero"
+    assert p_dead["mtm_price"] == 0.0
+    assert p_dead["current_price"] == 0.0
+    assert p_dead["mtm_value_usd"] == 0.0
+    assert p_dead["unrealized_pnl_usd"] == -15.0
+    assert p_dead["outcome_hint"] == "likely_loss"
+
+    # Live token: marked at best_bid $0.60 -> $18.00 (+$3.00)
+    p_live = by_tok["tok_live"]
+    assert p_live["mtm_source"] == "clob_mid"
+    assert p_live["mtm_price"] == 0.6
+    assert p_live["mtm_value_usd"] == 18.0
+    assert p_live["unrealized_pnl_usd"] == 3.0
+
+    # API error token: safe fallback to entry_price ($15.00), current_price=None, outcome_hint=in_play
+    p_err = by_tok["tok_err"]
+    assert p_err["mtm_source"] == "entry_fallback"
+    assert p_err["current_price"] is None
+    assert p_err["mtm_value_usd"] == 15.0
+    assert p_err["outcome_hint"] == "in_play"
+
+    # Portfolio MTM = $355 cash + $0 (dead) + $18 (live) + $15 (fallback) = $388.00 (NEVER inflated to $403!)
+    assert snap["summary"]["open_mtm_value_usd"] == 33.0
+    assert snap["summary"]["mtm_equity_usd"] == 388.0
+    assert snap["clob_midpoints_fetched"] == 2

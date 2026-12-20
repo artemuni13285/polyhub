@@ -79,6 +79,8 @@ class TrackersEngine:
         self._profile_cache: dict[str, tuple[datetime, HourlyIntensityProfile]] = {}
         # Throttle skipped_signals writes: (reason, event_slug, cid, side) -> monotonic_ts
         self._skip_throttle: dict[tuple[str, str, str, str], float] = {}
+        # Per-event TRACKER_TP cooldown timestamps (UTC)
+        self._last_tp_by_event: dict[str, datetime] = {}
         self._consecutive_api_errors: int = 0
 
     def _now_utc(self) -> datetime:
@@ -238,10 +240,14 @@ class TrackersEngine:
         self,
         live_forecasts_by_event: dict[str, WindowForecast],
         books_by_token: dict[str, dict[str, Any]],
+        *,
+        now_utc: datetime | None = None,
     ) -> int:
         """Close open positions early (`TRACKER_TP`) when net bid >= p_model_now + 3% AND net profit >= +5%."""
         if not self.cfg.tp_enabled:
             return 0
+        tp_now = now_utc or self._now_utc()
+        tp_now_iso = tp_now.strftime("%Y-%m-%dT%H:%M:%SZ")
         open_positions = await self.db.get_open_positions()
         closed_count = 0
         for pos in open_positions:
@@ -289,7 +295,10 @@ class TrackersEngine:
                     sell_quote=sell_quote,
                     model_prob_now=p_model_now,
                     note=note,
+                    closed_at_iso=tp_now_iso,
                 )
+                if slug:
+                    self._last_tp_by_event[slug] = tp_now
                 closed_count += 1
                 logger.info(
                     "TRACKER_TP %s [%s %s]: net_bid=%.4f vs p_model=%.4f | payout=$%.2f pnl=$%+.2f (%.1f%%) cash=$%.2f",
@@ -498,18 +507,21 @@ class TrackersEngine:
             books = await self.client.fetch_clob_books_batch(token_ids) if token_ids else {}
             all_books_cache.update(books)
 
-            # Check window timing guard (first 6h or last 30m) — still snapshot & allow TP, but block new entries
-            in_window_edge = (
-                fc.hours_elapsed < self.cfg.min_hours_elapsed
-                or (fc.hours_remaining * 60.0) < self.cfg.min_minutes_remaining
-            )
+            # Check window timing guard (first 6h or last 120m) — blocks PROB entries while allowing
+            # 100% deterministic dead buckets (N_now > U, DEAD_NO) inside the final 120m tail!
+            in_window_start = fc.hours_elapsed < self.cfg.min_hours_elapsed
+            in_window_tail = (fc.hours_remaining * 60.0) < self.cfg.min_minutes_remaining
+            in_window_edge = in_window_start or in_window_tail
             if in_window_edge:
                 summary["events_window_edge"] += 1
                 await self._log_skip_throttled(
                     reason="SKIP_WINDOW_EDGE",
                     event_slug=event_slug,
                     tracker_key=handle,
-                    details=f"elapsed_h={fc.hours_elapsed:.2f},remaining_h={fc.hours_remaining:.2f}",
+                    details=(
+                        f"elapsed_h={fc.hours_elapsed:.2f}/min_{self.cfg.min_hours_elapsed:.1f}h,"
+                        f"remaining_m={fc.hours_remaining * 60.0:.1f}/min_{self.cfg.min_minutes_remaining:.0f}m"
+                    ),
                 )
 
             # Evaluate BOTH YES and NO for every bucket to populate snapshot & find candidates
@@ -601,7 +613,10 @@ class TrackersEngine:
                             "reject": quote.reject_reason,
                         }
 
-                    if quote.ok and not in_window_edge:
+                    # Probabilistic bets are strictly blocked during window edge (first 6h or last 120m);
+                    # 100% deterministic DEAD_NO buckets (N_now > U) remain eligible inside the final 120m tail!
+                    blocked_by_window_edge = in_window_edge if not dead_flag else in_window_start
+                    if quote.ok and not blocked_by_window_edge:
                         event_has_candidate = True
                         candidate_signals.append(
                             _CandidateSignal(
@@ -622,7 +637,7 @@ class TrackersEngine:
                                 hours_remaining=fc.hours_remaining,
                             )
                         )
-                    elif not quote.ok and not in_window_edge and quote.reject_reason in ("SKIP_EDGE", "SKIP_LIQUIDITY"):
+                    elif not quote.ok and not blocked_by_window_edge and quote.reject_reason in ("SKIP_EDGE", "SKIP_LIQUIDITY"):
                         if best_near_miss is None or obs_edge > best_near_miss[0]:
                             best_near_miss = (obs_edge, b, side, p_mod, quote)
 
@@ -672,9 +687,9 @@ class TrackersEngine:
                 )
 
         # 3. Check model-driven early Take-Profit (`TRACKER_TP`) on open positions
-        summary["take_profits"] = await self.process_take_profits(live_forecasts, all_books_cache)
+        summary["take_profits"] = await self.process_take_profits(live_forecasts, all_books_cache, now_utc=now_utc)
 
-        # 4. Execute top candidate entries (highest net_edge first) with strict caps & mandatory RECHECK_3S
+        # 4. Execute top candidate entries (highest net_edge first) with strict caps, post-TP cooldown & RECHECK_3S
         candidate_signals.sort(key=lambda s: s.initial_quote.net_edge, reverse=True)
         for sig in candidate_signals:
             if summary["entries_opened"] >= self.cfg.max_new_entries_per_cycle:
@@ -683,34 +698,87 @@ class TrackersEngine:
             if await self.db.has_open_condition(sig.bucket.condition_id):
                 continue
 
+            # Post-TRACKER_TP cooldown on re-entering the same event_slug (prevents 3s flip-flops!)
+            if self.cfg.tp_event_cooldown_minutes > 0.0:
+                last_tp_dt = self._last_tp_by_event.get(sig.event_slug)
+                if last_tp_dt is None:
+                    db_tp_ts = await self.db.get_last_tp_timestamp(sig.event_slug)
+                    if db_tp_ts:
+                        last_tp_dt = parse_iso_utc(db_tp_ts)
+                        if last_tp_dt is not None:
+                            self._last_tp_by_event[sig.event_slug] = last_tp_dt
+                if last_tp_dt is not None:
+                    elapsed_tp_min = (now_utc - last_tp_dt).total_seconds() / 60.0
+                    if 0.0 <= elapsed_tp_min < self.cfg.tp_event_cooldown_minutes:
+                        await self._log_skip_throttled(
+                            reason="SKIP_EVENT_COOLDOWN",
+                            event_slug=sig.event_slug,
+                            tracker_key=sig.tracker_key,
+                            condition_id=sig.bucket.condition_id,
+                            bucket_label=sig.bucket.label,
+                            question=sig.bucket.question,
+                            side=sig.side,
+                            price=sig.initial_quote.entry_vwap,
+                            model_prob=sig.model_prob,
+                            net_edge=sig.initial_quote.net_edge,
+                            details=f"post_tp_cooldown={elapsed_tp_min:.1f}m/{self.cfg.tp_event_cooldown_minutes:.0f}m",
+                        )
+                        continue
+
             state = await self.db.get_bot_state()
             cash = float(state.get("cash_usd", 0.0))
             total_open_cost, cost_by_event, cnt_by_event = await self.db.get_open_exposure_stats()
+            prob_cost_by_event, prob_cnt_by_event = await self.db.get_open_prob_exposure_stats()
             cur_equity = round(cash + total_open_cost, 4)
 
             max_total_exp = cur_equity * self.cfg.max_total_exposure_pct
             min_cash_res = cur_equity * self.cfg.min_cash_reserve_pct
             max_event_exp = cur_equity * self.cfg.max_event_exposure_pct
             max_single = cur_equity * self.cfg.max_position_equity_pct
+            max_prob_positions = min(self.cfg.max_open_positions_per_event, self.cfg.max_open_buckets_per_event)
 
-            ev_cnt = cnt_by_event.get(sig.event_slug, 0)
-            ev_cost = cost_by_event.get(sig.event_slug, 0.0)
-            rem_event_budget = max_event_exp - ev_cost
-            if ev_cnt >= self.cfg.max_open_buckets_per_event or rem_event_budget < self.cfg.min_position_usd - 1e-6:
-                await self._log_skip_throttled(
-                    reason="SKIP_EVENT_CAP",
-                    event_slug=sig.event_slug,
-                    tracker_key=sig.tracker_key,
-                    condition_id=sig.bucket.condition_id,
-                    bucket_label=sig.bucket.label,
-                    question=sig.bucket.question,
-                    side=sig.side,
-                    price=sig.initial_quote.entry_vwap,
-                    model_prob=sig.model_prob,
-                    net_edge=sig.initial_quote.net_edge,
-                    details=f"event_open={ev_cnt}/{self.cfg.max_open_buckets_per_event};cost=${ev_cost:.2f}/${max_event_exp:.2f}",
-                )
-                continue
+            if not sig.is_dead_no:
+                # Strict anti-correlation event cap for probabilistic bets: max 1 open PROB position & 3.0% equity
+                ev_prob_cnt = prob_cnt_by_event.get(sig.event_slug, 0)
+                ev_prob_cost = prob_cost_by_event.get(sig.event_slug, 0.0)
+                rem_event_budget = max_event_exp - ev_prob_cost
+                if ev_prob_cnt >= max_prob_positions or rem_event_budget < self.cfg.min_position_usd - 1e-6:
+                    await self._log_skip_throttled(
+                        reason="SKIP_EVENT_CAP",
+                        event_slug=sig.event_slug,
+                        tracker_key=sig.tracker_key,
+                        condition_id=sig.bucket.condition_id,
+                        bucket_label=sig.bucket.label,
+                        question=sig.bucket.question,
+                        side=sig.side,
+                        price=sig.initial_quote.entry_vwap,
+                        model_prob=sig.model_prob,
+                        net_edge=sig.initial_quote.net_edge,
+                        details=f"prob_event_open={ev_prob_cnt}/{max_prob_positions};prob_cost=${ev_prob_cost:.2f}/${max_event_exp:.2f}",
+                    )
+                    continue
+            else:
+                # Deterministic dead buckets (N_now > U) do not share directional risk with PROB threshold bets,
+                # capped safely at max(event_cap, 2x single position = 6%) per event.
+                ev_cnt = cnt_by_event.get(sig.event_slug, 0)
+                ev_cost = cost_by_event.get(sig.event_slug, 0.0)
+                dead_event_cap = max(max_event_exp, cur_equity * self.cfg.max_position_equity_pct * 2.0)
+                rem_event_budget = dead_event_cap - ev_cost
+                if ev_cnt >= max(2, max_prob_positions + 1) or rem_event_budget < self.cfg.min_position_usd - 1e-6:
+                    await self._log_skip_throttled(
+                        reason="SKIP_EVENT_CAP",
+                        event_slug=sig.event_slug,
+                        tracker_key=sig.tracker_key,
+                        condition_id=sig.bucket.condition_id,
+                        bucket_label=sig.bucket.label,
+                        question=sig.bucket.question,
+                        side=sig.side,
+                        price=sig.initial_quote.entry_vwap,
+                        model_prob=sig.model_prob,
+                        net_edge=sig.initial_quote.net_edge,
+                        details=f"dead_event_open={ev_cnt};cost=${ev_cost:.2f}/${dead_event_cap:.2f}",
+                    )
+                    continue
 
             rem_total_budget = min(max_total_exp - total_open_cost, cash - min_cash_res)
             if rem_total_budget < self.cfg.min_position_usd - 1e-6:

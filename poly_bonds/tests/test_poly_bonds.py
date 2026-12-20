@@ -14,6 +14,8 @@ from src.bond_verifier import (
     VertexBondVerifier,
     build_stage1_prompt,
     build_stage2_lawyer_prompt,
+    enforce_unfinished_reason_guard,
+    find_unfinished_reason_marker,
     format_utc_and_eastern,
     parse_bond_verdict_json,
 )
@@ -28,9 +30,11 @@ from src.orderbook import (
 )
 from src.prefilter import (
     DeadlineReject,
+    SportsUnproposedReject,
     check_book_dispute_signals,
     extract_bond_candidates,
     is_deadline_reached_or_proposed,
+    is_sports_market,
 )
 
 NOW = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc)
@@ -730,3 +734,240 @@ def test_bond_verifier_prompts_include_explicit_utc_and_us_eastern_timestamps() 
     assert "Current UTC: 2026-12-19 12:34 UTC" in p2
     assert "Current US Eastern: 2026-12-19 07:34 EST" in p2
     assert "NEVER treat a candle or deadline as closed" in p2
+
+
+# ---------------------------------------------------------------------------
+# 8. P0 Sports `end_date = kickoff` Lock (`SKIP_SPORTS_UNPROPOSED`), Unfinished Reason Guard & Vertex Fallback
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_sports_kickoff_loophole_blocked_with_skip_sports_unproposed_and_allowed_when_proposed(
+    tmp_path: Path,
+) -> None:
+    """Reproduces #30/#31/#34/#35/#37 sports incident: even when now_utc > endDate (kickoff),
+    unproposed sports markets MUST be blocked with SKIP_SPORTS_UNPROPOSED before Vertex AI,
+    while umaResolutionStatus == 'proposed' is allowed (and re-verified after RECHECK_3S)."""
+    # 5 incident sports markets where Gamma endDate is already in the past (kickoff passed) & uma_status == ""
+    m30 = _make_gamma_market(
+        "0xsport30",
+        question="Will Tottenham Hotspur FC vs. Nottingham Forest FC end in a draw?",
+        event_slug="epl-tot-nfo-2026-12-20",
+        hours_from_now=-1.0,
+        uma_status="",
+        yes_price=0.96,
+        no_price=0.04,
+    )
+    m30["feeType"] = "sports_fees_v3"
+    m30["slug"] = "epl-tot-nfo-2026-12-20-draw"
+
+    m31 = _make_gamma_market(
+        "0xsport31",
+        question="Will FC Lugano win on 2026-12-20?",
+        event_slug="swiss-lug-zur-2026-12-20",
+        hours_from_now=-0.5,
+        uma_status="",
+        yes_price=0.955,
+        no_price=0.045,
+    )
+
+    m34 = _make_gamma_market(
+        "0xsport34",
+        question="Spread: Lakers (-4.5)",
+        event_slug="nba-lal-bos-2026-12-20",
+        hours_from_now=-1.2,
+        uma_status="",
+        yes_price=0.97,
+        no_price=0.03,
+    )
+    m34["category"] = "Sports"
+
+    m35 = _make_gamma_market(
+        "0xsport35",
+        question="Patrick Mahomes Anytime TD?",
+        event_slug="nfl-kc-buf-2026-12-20",
+        hours_from_now=-0.8,
+        uma_status="",
+        yes_price=0.965,
+        no_price=0.035,
+    )
+
+    m37 = _make_gamma_market(
+        "0xsport37",
+        question="Team Vitality vs. NaVi Map 2 Winner (BO3)",
+        event_slug="cs2-vit-navi-2026-12-20",
+        hours_from_now=-0.4,
+        uma_status="",
+        yes_price=0.96,
+        no_price=0.04,
+    )
+
+    for sp_m in (m30, m31, m34, m35, m37):
+        assert is_sports_market(sp_m) is True
+
+    # Non-sports market must NOT be classified as sports
+    non_sport = _make_gamma_market("0xfomc_ok", hours_from_now=-2.0, uma_status="")
+    assert is_sports_market(non_sport) is False
+
+    # Prefilter test: all 5 unproposed sports blocked with SportsUnproposedReject, 0 reach candidates
+    sports_rejects: list[SportsUnproposedReject] = []
+    cands, _ = extract_bond_candidates(
+        [m30, m31, m34, m35, m37],
+        now_utc=NOW,
+        sports_rejects_out=sports_rejects,
+    )
+    assert cands == []
+    assert {r.condition_id for r in sports_rejects} == {
+        "0xsport30",
+        "0xsport31",
+        "0xsport34",
+        "0xsport35",
+        "0xsport37",
+    }
+
+    # End-to-end engine test: 0 Vertex calls, 0 opened positions, 5 SKIP_SPORTS_UNPROPOSED logged!
+    cfg = BondsConfig(db_path=str(tmp_path / "sports_guard.db"), recheck_delay_seconds=0.0)
+    db = BondsDB(cfg.db_path, bot_id=cfg.bot_id)
+    await db.connect(initial_balance_usd=2000.0)
+
+    vertex_calls: list[str] = []
+
+    async def approve_all(cand: Any, now_utc: datetime) -> BondVerificationResult:
+        vertex_calls.append(cand.condition_id)
+        return BondVerificationResult(
+            fact_confirmed=True,
+            confirmed_outcome=cand.target_outcome,
+            dispute_risk="LOW",
+            confidence=0.99,
+            source_url="https://official.example/final",
+            expected_settlement_hours=2.0,
+            reason="Official full-time result confirmed after match ended.",
+            model_name="gemini-3-flash-preview",
+            used_grounding=True,
+        )
+
+    verifier = VertexBondVerifier(VertexBondConfig(), transport_override=approve_all)
+    api = _FakeBondsAPI([m30, m31, m34, m35, m37], [{}])
+    engine = BondsEngine(cfg=cfg, db=db, api=api, verifier=verifier, now_fn=lambda: NOW)
+
+    res_blocked = await engine.run_cycle()
+    assert res_blocked["sports_unproposed_rejected"] == 5
+    assert res_blocked["prefilter_candidates"] == 0
+    assert res_blocked["verifications_live"] == 0
+    assert res_blocked["opened_positions"] == 0
+    assert vertex_calls == []
+
+    cur = await db.conn.execute("SELECT condition_id, reason FROM skipped_signals")
+    rows = await cur.fetchall()
+    assert len(rows) == 5
+    assert all(r["reason"] == "SKIP_SPORTS_UNPROPOSED" for r in rows)
+
+    # Sports market WITH umaResolutionStatus == "proposed" IS allowed!
+    m31_proposed = dict(m31)
+    m31_proposed["conditionId"] = "0xsport31_prop"
+    m31_proposed["clobTokenIds"] = '["0xsport31_prop_yes", "0xsport31_prop_no"]'
+    m31_proposed["umaResolutionStatus"] = "proposed"
+    books_prop = {
+        "0xsport31_prop_yes": _book([(0.96, 500.0)], [(0.95, 500.0)]),
+        "0xsport31_prop_no": _book([(0.05, 500.0)], [(0.03, 500.0)]),
+    }
+    api_prop = _FakeBondsAPI(
+        [m31_proposed],
+        [books_prop, books_prop],
+        gamma_by_cid={"0xsport31_prop": m31_proposed},
+    )
+    engine_prop = BondsEngine(cfg=cfg, db=db, api=api_prop, verifier=verifier, now_fn=lambda: NOW)
+    res_prop = await engine_prop.run_cycle()
+    assert res_prop["sports_unproposed_rejected"] == 0
+    assert res_prop["prefilter_candidates"] == 1
+    assert res_prop["opened_positions"] == 1
+    assert vertex_calls == ["0xsport31_prop"]
+
+    # Post-RECHECK_3S guard: if Gamma UMA status drops from 'proposed' during RECHECK_3S -> BLOCKED with SKIP_SPORTS_UNPROPOSED!
+    m31_reverted = dict(m31)
+    m31_reverted["conditionId"] = "0xsport31_rev"
+    m31_reverted["events"] = [{"slug": "swiss-lug-rev-2026-12-20"}]
+    m31_reverted["clobTokenIds"] = '["0xsport31_rev_yes", "0xsport31_rev_no"]'
+    m31_reverted["umaResolutionStatus"] = "proposed"
+    books_rev = {
+        "0xsport31_rev_yes": _book([(0.96, 500.0)], [(0.95, 500.0)]),
+        "0xsport31_rev_no": _book([(0.05, 500.0)], [(0.03, 500.0)]),
+    }
+    api_rev = _FakeBondsAPI(
+        [m31_reverted],
+        [books_rev, books_rev],
+        gamma_by_cid={"0xsport31_rev": {**m31_reverted, "umaResolutionStatus": ""}},
+    )
+    engine_rev = BondsEngine(cfg=cfg, db=db, api=api_rev, verifier=verifier, now_fn=lambda: NOW)
+    res_rev = await engine_rev.run_cycle()
+    assert res_rev["opened_positions"] == 0
+    cur_rev = await db.conn.execute(
+        "SELECT reason, details FROM skipped_signals WHERE condition_id = '0xsport31_rev'"
+    )
+    rev_row = await cur_rev.fetchone()
+    assert rev_row is not None
+    assert rev_row["reason"] == "SKIP_SPORTS_UNPROPOSED"
+    assert "RECHECK_3S_PRE_OPEN" in rev_row["details"]
+    await db.close()
+
+
+def test_unfinished_reason_guard_rejects_contradictory_llm_verdict_and_valid_vertex_fallback() -> None:
+    """Reproduces #31 FC Lugano: LLM outputs LOW/0.99 while reason admits 'before full-time' -> FORCED REJECT!"""
+    for phrase in (
+        "FC Lugano leads 2-0 before full-time, almost certain win.",
+        "Match is still in progress in the 82nd minute.",
+        "Game has not yet ended.",
+        "Match is currently ongoing.",
+        "Fixture is in play right now.",
+        "Event is scheduled for 18:00 UTC.",
+        "The game has not concluded yet.",
+    ):
+        assert find_unfinished_reason_marker(phrase) is not None, phrase
+        v = parse_bond_verdict_json(
+            f'{{"fact_confirmed":true,"confirmed_outcome":"YES","dispute_risk":"LOW","confidence":0.99,'
+            f'"source_url":"https://flashscore.com","expected_settlement_hours":2,"reason":"{phrase}"}}',
+            model_name="gemini-3-flash-preview",
+        )
+        assert v.fact_confirmed is False
+        assert v.confirmed_outcome == "NONE"
+        assert v.dispute_risk == "HIGH"
+        assert v.confidence == 0.0
+        assert v.is_approved("YES", min_confidence=0.98) is False
+        assert "[unfinished_guard:" in v.reason
+
+    # Clean finalized reason ('held as scheduled' / 'ended 2-0 at full-time') MUST NOT false-positive!
+    clean = parse_bond_verdict_json(
+        '{"fact_confirmed":true,"confirmed_outcome":"YES","dispute_risk":"LOW","confidence":0.99,'
+        '"source_url":"https://federalreserve.gov","expected_settlement_hours":4,'
+        '"reason":"FOMC meeting was held as scheduled and official press release confirmed rate hold."}',
+        model_name="gemini-3-flash-preview",
+    )
+    assert clean.fact_confirmed is True
+    assert clean.dispute_risk == "LOW"
+    assert clean.is_approved("YES", min_confidence=0.98) is True
+
+    # Legitimate non-confirmed MEDIUM verdict keeps MEDIUM (4h TTL, not permanently blocked)
+    not_yet = BondVerificationResult(
+        fact_confirmed=False,
+        confirmed_outcome="NONE",
+        dispute_risk="MEDIUM",
+        confidence=0.0,
+        source_url="",
+        expected_settlement_hours=None,
+        reason="Match has not concluded yet.",
+        model_name="gemini-3-flash-preview",
+    )
+    guarded = enforce_unfinished_reason_guard(not_yet)
+    assert guarded.fact_confirmed is False
+    assert guarded.dispute_risk == "MEDIUM"
+
+    # Vertex fallback configuration uses valid global gemini-3.1-pro-preview (NEVER dead gemini-2.5-flash 404!)
+    cfg_default = BondsConfig.from_file(Path(__file__).resolve().parent.parent / "config.json")
+    assert "gemini-2.5-flash" not in cfg_default.vertex.fallback_models
+    assert cfg_default.vertex.fallback_models == ("gemini-3.1-pro-preview",)
+    verifier = VertexBondVerifier(cfg_default.vertex)
+    candidates = verifier._candidate_models()
+    assert candidates == [
+        ("global", "gemini-3-flash-preview"),
+        ("global", "gemini-3.1-pro-preview"),
+    ]

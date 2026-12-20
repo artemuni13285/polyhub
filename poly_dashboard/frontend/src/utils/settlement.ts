@@ -342,7 +342,7 @@ export function resolveOutcomeHint(pos: PositionItem): OutcomeHint {
   const livePrice =
     typeof pos.current_price === 'number' && Number.isFinite(pos.current_price)
       ? pos.current_price
-      : pos.mtm_source === 'clob_mid' &&
+      : (pos.mtm_source === 'clob_mid' || pos.mtm_source === 'empty_bids_zero') &&
           typeof pos.mtm_price === 'number' &&
           Number.isFinite(pos.mtm_price)
         ? pos.mtm_price

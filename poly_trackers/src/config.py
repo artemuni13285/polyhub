@@ -33,7 +33,7 @@ class TrackersConfig:
     # Freshness & window timing guards
     max_tracker_stale_minutes: float = 20.0
     min_hours_elapsed: float = 6.0
-    min_minutes_remaining: float = 30.0
+    min_minutes_remaining: float = 120.0
 
     # Probabilistic bucket entry rules
     prob_min_price: float = 0.15
@@ -55,16 +55,18 @@ class TrackersConfig:
     kelly_fraction: float = 0.15
     min_position_usd: float = 15.0
     max_position_equity_pct: float = 0.03  # 3.0% equity = $60 at $2,000
-    max_event_exposure_pct: float = 0.06  # 6.0% equity = $120 per event
-    max_open_buckets_per_event: int = 2
+    max_event_exposure_pct: float = 0.03  # 3.0% equity = $60 per event for PROB bets
+    max_open_positions_per_event: int = 1  # Strictly max 1 PROB bucket per event (anti-correlation)
+    max_open_buckets_per_event: int = 1  # Backwards-compatible alias for max_open_positions_per_event
     max_total_exposure_pct: float = 0.65  # 65% = $1,300
     min_cash_reserve_pct: float = 0.35  # 35% = $700
     max_new_entries_per_cycle: int = 3
 
-    # Model-driven Take-Profit (`TRACKER_TP`)
+    # Model-driven Take-Profit (`TRACKER_TP`) & post-TP re-entry cooldown
     tp_enabled: bool = True
     tp_model_edge_margin: float = 0.03  # net_bid >= p_model_now + 0.03
     tp_min_profit_pct: float = 0.05  # AND >= +5% net profit
+    tp_event_cooldown_minutes: float = 30.0  # Cooldown on same event_slug after TRACKER_TP
 
     # Skip log throttle
     skip_throttle_seconds: int = 1800
@@ -94,7 +96,7 @@ class TrackersConfig:
             history_refresh_hours=max(1.0, float(raw.get("history_refresh_hours", 6.0))),
             max_tracker_stale_minutes=float(raw.get("max_tracker_stale_minutes", 20.0)),
             min_hours_elapsed=float(raw.get("min_hours_elapsed", 6.0)),
-            min_minutes_remaining=float(raw.get("min_minutes_remaining", 30.0)),
+            min_minutes_remaining=float(raw.get("min_minutes_remaining", 120.0)),
             prob_min_price=float(raw.get("prob_min_price", 0.15)),
             prob_max_price=float(raw.get("prob_max_price", 0.90)),
             prob_min_edge_short=float(raw.get("prob_min_edge_short", 0.06)),
@@ -108,14 +110,22 @@ class TrackersConfig:
             kelly_fraction=float(raw.get("kelly_fraction", 0.15)),
             min_position_usd=float(raw.get("min_position_usd", 15.0)),
             max_position_equity_pct=float(raw.get("max_position_equity_pct", 0.03)),
-            max_event_exposure_pct=float(raw.get("max_event_exposure_pct", 0.06)),
-            max_open_buckets_per_event=max(1, int(raw.get("max_open_buckets_per_event", 2))),
+            max_event_exposure_pct=float(raw.get("max_event_exposure_pct", 0.03)),
+            max_open_positions_per_event=max(
+                1,
+                int(raw.get("max_open_positions_per_event", raw.get("max_open_buckets_per_event", 1))),
+            ),
+            max_open_buckets_per_event=max(
+                1,
+                int(raw.get("max_open_positions_per_event", raw.get("max_open_buckets_per_event", 1))),
+            ),
             max_total_exposure_pct=float(raw.get("max_total_exposure_pct", 0.65)),
             min_cash_reserve_pct=float(raw.get("min_cash_reserve_pct", 0.35)),
             max_new_entries_per_cycle=max(1, int(raw.get("max_new_entries_per_cycle", 3))),
             tp_enabled=bool(raw.get("tp_enabled", True)),
             tp_model_edge_margin=float(raw.get("tp_model_edge_margin", 0.03)),
             tp_min_profit_pct=float(raw.get("tp_min_profit_pct", 0.05)),
+            tp_event_cooldown_minutes=max(0.0, float(raw.get("tp_event_cooldown_minutes", 30.0))),
             skip_throttle_seconds=max(60, int(raw.get("skip_throttle_seconds", 1800))),
             kill_switch=KillSwitchConfig(
                 max_daily_loss_pct=float(ks_raw.get("max_daily_loss_pct", 0.10)),

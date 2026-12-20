@@ -213,7 +213,7 @@ export interface PositionItem {
   potential_payout_usd?: number | null;
   fee_usd?: number;
   mtm_price?: number;
-  mtm_source?: 'clob_mid' | 'entry_fallback';
+  mtm_source?: 'clob_mid' | 'empty_bids_zero' | 'entry_fallback';
   mtm_value_usd?: number;
   unrealized_pnl_usd?: number;
   unrealized_pnl_pct?: number;
@@ -705,6 +705,8 @@ export interface WalletOnchainInfo {
   chain_id: number;
   checked_at: string;
   cached: boolean;
+  stale?: boolean;
+  stale_age_seconds?: number;
   deposit_wallet_address?: string | null;
   deposit_wallet_deployed?: boolean;
   deposit_wallet_owner_match?: boolean;

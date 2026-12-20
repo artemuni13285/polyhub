@@ -365,6 +365,42 @@ class TrackersDB:
             total += cost
         return round(total, 4), by_cost, by_cnt
 
+    async def get_open_prob_exposure_stats(self) -> tuple[dict[str, float], dict[str, int]]:
+        """Return `(prob_cost_by_event, prob_count_by_event)` for OPEN probabilistic (`PROB`) positions only."""
+        cur = await self.conn.execute(
+            """
+            SELECT event_slug, SUM(cost_usd) AS c, COUNT(*) AS n
+              FROM positions
+             WHERE status = 'OPEN'
+               AND UPPER(COALESCE(entry_kind, 'PROB')) != 'DEAD_NO'
+             GROUP BY event_slug
+            """
+        )
+        by_cost: dict[str, float] = {}
+        by_cnt: dict[str, int] = {}
+        for r in await cur.fetchall():
+            slug = str(r["event_slug"] or "").strip()
+            if slug:
+                by_cost[slug] = round(float(r["c"] or 0.0), 4)
+                by_cnt[slug] = int(r["n"] or 0)
+        return by_cost, by_cnt
+
+    async def get_last_tp_timestamp(self, event_slug: str) -> str | None:
+        """Return latest ISO UTC timestamp of a `TRACKER_TP` exit for `event_slug`, if any."""
+        cur = await self.conn.execute(
+            """
+            SELECT MAX(timestamp) AS last_ts
+              FROM trades_log
+             WHERE action = 'TRACKER_TP'
+               AND event_slug = ?
+            """,
+            (event_slug.strip(),),
+        )
+        row = await cur.fetchone()
+        if row is None or not row["last_ts"]:
+            return None
+        return str(row["last_ts"])
+
     # ------------------------------------------------------------------
     # Atomic Open, TRACKER_TP Early Exit & Resolution
     # ------------------------------------------------------------------
@@ -490,8 +526,9 @@ class TrackersDB:
         sell_quote: TrackerSellQuote,
         model_prob_now: float,
         note: str,
+        closed_at_iso: str | None = None,
     ) -> tuple[float, float, float]:
-        now = utc_now_iso()
+        now = closed_at_iso or utc_now_iso()
         pos_id = int(position["id"])
         cost_usd = float(position["cost_usd"])
         gross_usd = round(sell_quote.gross_usd, 4)
