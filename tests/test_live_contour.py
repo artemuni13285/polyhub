@@ -1757,5 +1757,280 @@ class TestPortfolioSnapshotAndKillSwitchHardening(unittest.TestCase):
             asyncio.run(_run())
 
 
+class TestReconcilePositiveDriftDebounce(unittest.TestCase):
+    """Tests for 2-tick debounce on explainable positive AutoRedeem drift vs instant Tick-1 KS on hazards."""
+
+    def _make_micro_live_bot(self, tmpdir: str, initial_balance: float = 395.10):
+        from bot_poly_copy import PolyCopyBot
+        from src.config import BotConfig
+
+        cfg = BotConfig(
+            bot_id="live_poly_copy",
+            db_path=str(Path(tmpdir) / "live_recon.db"),
+            execution_mode="MICRO_LIVE",
+            sizing_mode="percent",
+            initial_balance_usd=initial_balance,
+            reconcile_cash_drift_min_usd=1.0,
+            reconcile_cash_drift_pct=0.01,
+            reconcile_dust_shares=0.01,
+            timezone="Asia/Tomsk",
+        )
+        mock_clob = MagicMock()
+        mock_clob.get_open_orders.return_value = []
+        ex = ClobExecutor(
+            ClobExecutorConfig(
+                execution_mode="MICRO_LIVE",
+                proxy_url="http://127.0.0.1:8888",
+            ),
+            credentials=LiveCredentials(
+                wallet_address="0x5515e4eaedfc468649111dc530bd47f16ade944e",
+                funder_address="0xc9018c2e95fd14c9f44d6009873d132e543328f3",
+                private_key="b" * 64,
+                api_key="k",
+                api_secret="s",
+                api_passphrase="p",
+                proxy_url="http://127.0.0.1:8888",
+            ),
+            clob_client=mock_clob,
+        )
+        ex.get_open_orders = AsyncMock(return_value=[])  # type: ignore[method-assign]
+        bot = PolyCopyBot(cfg, executor=ex)
+        bot.tg.notify_kill_switch = AsyncMock()
+        bot.tg.notify_resolve = AsyncMock()
+        return bot
+
+    def test_incident_80_positive_autoredeem_drift_debounced_then_recovers_or_trips_on_tick2(self) -> None:
+        """Reproduces 2026-12-21 04:34:08 UTC #80 Lions vs. Vikings (+$25.98, 25.98 shares, ghosts=0):
+        - Tick 1: logs WARNING RECONCILE_POSITIVE_DRIFT_PENDING_RESOLVE, does NOT pause;
+        - When position resolves before Tick 2 -> resets counter to 0 and logs RECONCILE_OK;
+        - When positive drift persists on Tick 2 -> triggers kill_switch: reconcile_drift."""
+        with tempfile.TemporaryDirectory() as td:
+            bot = self._make_micro_live_bot(td, initial_balance=395.10)
+
+            async def _run():
+                await bot.db.connect()
+                try:
+                    await bot.db.ensure_bot_state("live_poly_copy", 395.10, "2026-12-21")
+                    # Open #80: cost=$13.5746 ($13.25 + $0.3246 fee), shares=25.980392 -> DB cash = $381.5254
+                    await bot.db.commit_buy(
+                        bot_id="live_poly_copy",
+                        source_wallet="0x32bb3f0f842da76d3c3bba7d6d76376334733c1a",
+                        tx_hash="0xtx_pos80",
+                        condition_id="0xcond_lions80",
+                        market_question="Lions vs. Vikings: O/U 46.5",
+                        token_id="tok_lions80",
+                        outcome="Over",
+                        wallet_price=0.51,
+                        sim_price=0.51,
+                        slippage_pct=0.0,
+                        gross_usd=13.5746,
+                        shares=25.980392,
+                        fee_usd=0.3246,
+                        note="exec=live",
+                    )
+
+                    bal_state = {"pusd": 407.5058}  # +$25.9804 AutoRedeem arrived on-chain!
+                    pos_state: dict[str, list[dict[str, Any]]] = {"rows": []}
+                    clob_resolved = {"flag": False}
+
+                    bot._get_live_usdc_balance = AsyncMock(side_effect=lambda **_kw: bal_state["pusd"])  # type: ignore[method-assign]
+                    bot.api.get_user_positions = AsyncMock(side_effect=lambda **_kw: (list(pos_state["rows"]), None))  # type: ignore[method-assign]
+                    bot.api.get_user_activity = AsyncMock(return_value=([], None))  # type: ignore[method-assign]
+                    bot.api.get_clob_market = AsyncMock(  # type: ignore[method-assign]
+                        side_effect=lambda cid: (
+                            {
+                                "closed": True,
+                                "tokens": [
+                                    {"token_id": "tok_lions80", "outcome": "Over", "winner": True},
+                                    {"token_id": "tok_lions80_u", "outcome": "Under", "winner": False},
+                                ],
+                            }
+                            if clob_resolved["flag"] and cid == "0xcond_lions80"
+                            else {"closed": False, "tokens": []}
+                        )
+                    )
+                    bot.api.get_market_by_condition = AsyncMock(return_value=None)  # type: ignore[method-assign]
+
+                    # Tick 1: CLOB & Data API lag behind AutoRedeem -> WARNING only, NO Kill-Switch!
+                    with self.assertLogs("poly_copy", level="WARNING") as cm1:
+                        r1 = await bot.reconcile_onchain_state()
+                    self.assertFalse(r1["ok"])
+                    self.assertTrue(r1["pending_positive_drift"])
+                    self.assertEqual(r1["positive_drift_ticks"], 1)
+                    self.assertEqual(bot._reconcile_pos_drift_ticks, 1)
+                    self.assertTrue(any("RECONCILE_POSITIVE_DRIFT_PENDING_RESOLVE" in ln for ln in cm1.output))
+                    self.assertTrue((await bot.db.get_bot_state("live_poly_copy")).is_active)  # type: ignore[union-attr]
+                    self.assertEqual(bot.tg.notify_kill_switch.await_count, 0)
+
+                    # 70s later: CLOB winner catches up before Tick 2 -> resolves #80, resets counter, RECONCILE_OK!
+                    clob_resolved["flag"] = True
+                    with self.assertLogs("poly_copy", level="INFO") as cm2:
+                        r2 = await bot.reconcile_onchain_state()
+                    self.assertTrue(r2["ok"], r2)
+                    self.assertFalse(r2["pending_positive_drift"])
+                    self.assertEqual(bot._reconcile_pos_drift_ticks, 0)
+                    self.assertAlmostEqual(r2["cash_drift_usd"], 0.0, places=3)
+                    self.assertTrue(any("RECONCILE_OK" in ln for ln in cm2.output))
+                    self.assertTrue((await bot.db.get_bot_state("live_poly_copy")).is_active)  # type: ignore[union-attr]
+
+                    # Now open #81 and simulate a PERSISTENT unexplained lag across 2 consecutive ticks -> KS on Tick 2!
+                    await bot.db.commit_buy(
+                        bot_id="live_poly_copy",
+                        source_wallet="0x32bb3f0f842da76d3c3bba7d6d76376334733c1a",
+                        tx_hash="0xtx_pos81",
+                        condition_id="0xcond_stuck81",
+                        market_question="Stuck AutoRedeem Market",
+                        token_id="tok_stuck81",
+                        outcome="Yes",
+                        wallet_price=0.50,
+                        sim_price=0.50,
+                        slippage_pct=0.0,
+                        gross_usd=12.50,
+                        shares=25.0,
+                        fee_usd=0.0,
+                        note="exec=live",
+                    )
+                    # DB cash = 407.5058 - 12.50 = 395.0058; on-chain pUSD = +$25.00 = 420.0058; never resolves
+                    bal_state["pusd"] = 420.0058
+                    clob_resolved["flag"] = False
+
+                    # Tick 1 -> debounced WARNING, stays active
+                    r_p1 = await bot.reconcile_onchain_state()
+                    self.assertTrue(r_p1["pending_positive_drift"])
+                    self.assertEqual(bot._reconcile_pos_drift_ticks, 1)
+                    self.assertTrue((await bot.db.get_bot_state("live_poly_copy")).is_active)  # type: ignore[union-attr]
+
+                    # Tick 2 -> STILL drifting -> CRITICAL + Kill-Switch!
+                    with self.assertLogs("poly_copy", level="CRITICAL") as cm_ks:
+                        r_p2 = await bot.reconcile_onchain_state()
+                    self.assertFalse(r_p2["ok"])
+                    self.assertFalse(r_p2["pending_positive_drift"])
+                    self.assertEqual(bot._reconcile_pos_drift_ticks, 0)
+                    self.assertTrue(any("RECONCILE_DRIFT" in ln for ln in cm_ks.output))
+                    st_ks = await bot.db.get_bot_state("live_poly_copy")
+                    assert st_ks is not None
+                    self.assertFalse(st_ks.is_active)
+                    self.assertIn("reconcile_drift", st_ks.pause_reason or "")
+                    self.assertEqual(bot.tg.notify_kill_switch.await_count, 1)
+                finally:
+                    await bot.db.close()
+
+            asyncio.run(_run())
+
+    def test_dangerous_drifts_always_trigger_instant_tick1_kill_switch(self) -> None:
+        """Negative drift, unexplained surplus (missing=0 or drift > sum(missing_shares)),
+        ghost positions, and accounting_ok=False MUST ALL trip Kill-Switch immediately on Tick 1."""
+        with tempfile.TemporaryDirectory() as td:
+            bot = self._make_micro_live_bot(td, initial_balance=400.00)
+
+            async def _run():
+                await bot.db.connect()
+                try:
+                    await bot.db.ensure_bot_state("live_poly_copy", 400.00, "2026-12-21")
+                    await bot.db.commit_buy(
+                        bot_id="live_poly_copy",
+                        source_wallet="0x32bb3f0f842da76d3c3bba7d6d76376334733c1a",
+                        tx_hash="0xtx_haz1",
+                        condition_id="0xcond_haz1",
+                        market_question="Hazard Test Market",
+                        token_id="tok_haz1",
+                        outcome="Yes",
+                        wallet_price=0.50,
+                        sim_price=0.50,
+                        slippage_pct=0.0,
+                        gross_usd=10.00,
+                        shares=20.0,
+                        fee_usd=0.0,
+                        note="exec=live",
+                    )
+                    # DB cash = $390.00; 1 open pos of 20.0 shares
+                    bal_state = {"pusd": 390.00}
+                    pos_state: dict[str, list[dict[str, Any]]] = {"rows": []}
+                    bot._get_live_usdc_balance = AsyncMock(side_effect=lambda **_kw: bal_state["pusd"])  # type: ignore[method-assign]
+                    bot.api.get_user_positions = AsyncMock(side_effect=lambda **_kw: (list(pos_state["rows"]), None))  # type: ignore[method-assign]
+                    bot.api.get_user_activity = AsyncMock(return_value=([], None))  # type: ignore[method-assign]
+                    bot.api.get_clob_market = AsyncMock(return_value={"closed": False, "tokens": []})  # type: ignore[method-assign]
+                    bot.api.get_market_by_condition = AsyncMock(return_value=None)  # type: ignore[method-assign]
+
+                    # Case 1: Negative cash drift (-$10.00 < -$4.00 limit) -> INSTANT Tick-1 Kill-Switch!
+                    bal_state["pusd"] = 380.00
+                    with self.assertLogs("poly_copy", level="CRITICAL"):
+                        r_neg = await bot.reconcile_onchain_state()
+                    self.assertFalse(r_neg["ok"])
+                    self.assertFalse(r_neg["pending_positive_drift"])
+                    self.assertFalse((await bot.db.get_bot_state("live_poly_copy")).is_active)  # type: ignore[union-attr]
+
+                    # Case 2: Positive drift > sum(missing_shares) + $0.50 (+$25.00 > 20.0 + 0.50) -> INSTANT Tick-1 KS!
+                    await bot.db.set_bot_active("live_poly_copy", True, None)
+                    bal_state["pusd"] = 415.00  # +$25.00 drift for only 20.0 missing shares!
+                    with self.assertLogs("poly_copy", level="CRITICAL"):
+                        r_over = await bot.reconcile_onchain_state()
+                    self.assertFalse(r_over["ok"])
+                    self.assertFalse(r_over["pending_positive_drift"])
+                    self.assertFalse((await bot.db.get_bot_state("live_poly_copy")).is_active)  # type: ignore[union-attr]
+
+                    # Case 3: Positive drift WITH ghost position present -> INSTANT Tick-1 KS!
+                    await bot.db.set_bot_active("live_poly_copy", True, None)
+                    bal_state["pusd"] = 410.00  # +$20.00 matches missing shares, BUT ghost exists!
+                    pos_state["rows"] = [
+                        {
+                            "token_id": "tok_ghost_999",
+                            "condition_id": "0xcond_ghost",
+                            "title": "Ghost Position",
+                            "outcome": "Yes",
+                            "current_size": 10.0,
+                            "current_value": 5.0,
+                            "status": "OPEN",
+                            "redeemable": False,
+                        }
+                    ]
+                    with self.assertLogs("poly_copy", level="CRITICAL"):
+                        r_ghost = await bot.reconcile_onchain_state()
+                    self.assertFalse(r_ghost["ok"])
+                    self.assertFalse(r_ghost["pending_positive_drift"])
+                    self.assertFalse((await bot.db.get_bot_state("live_poly_copy")).is_active)  # type: ignore[union-attr]
+
+                    # Case 4: Positive drift with missing_onchain == 0 (position still active on-chain) -> INSTANT Tick-1 KS!
+                    await bot.db.set_bot_active("live_poly_copy", True, None)
+                    bal_state["pusd"] = 410.00  # +$20.00 unexplained surplus while tok_haz1 is still on-chain!
+                    pos_state["rows"] = [
+                        {
+                            "token_id": "tok_haz1",
+                            "condition_id": "0xcond_haz1",
+                            "title": "Hazard Test Market",
+                            "outcome": "Yes",
+                            "current_size": 20.0,
+                            "current_value": 10.0,
+                            "status": "OPEN",
+                            "redeemable": False,
+                        }
+                    ]
+                    with self.assertLogs("poly_copy", level="CRITICAL"):
+                        r_nomiss = await bot.reconcile_onchain_state()
+                    self.assertFalse(r_nomiss["ok"])
+                    self.assertFalse(r_nomiss["pending_positive_drift"])
+                    self.assertFalse((await bot.db.get_bot_state("live_poly_copy")).is_active)  # type: ignore[union-attr]
+
+                    # Case 5: accounting_ok == False -> INSTANT Tick-1 KS even with explainable positive drift!
+                    await bot.db.set_bot_active("live_poly_copy", True, None)
+                    pos_state["rows"] = []
+                    bal_state["pusd"] = 410.00
+                    # Corrupt DB cash without trades_log so accounting invariant breaks
+                    await bot.db.conn.execute(
+                        "UPDATE bots_state SET cash_usd = 392.00 WHERE bot_id = 'live_poly_copy'"
+                    )
+                    await bot.db.conn.commit()
+                    with self.assertLogs("poly_copy", level="CRITICAL"):
+                        r_acct = await bot.reconcile_onchain_state()
+                    self.assertFalse(r_acct["ok"])
+                    self.assertFalse(r_acct["pending_positive_drift"])
+                    self.assertFalse(r_acct["accounting"]["accounting_ok"])
+                    self.assertFalse((await bot.db.get_bot_state("live_poly_copy")).is_active)  # type: ignore[union-attr]
+                finally:
+                    await bot.db.close()
+
+            asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main()

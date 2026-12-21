@@ -635,6 +635,12 @@ class PolyCopyBot:
         self._ks_mtm_debounce_ticks: int = 3
         self._ks_daily_mtm_breach_ticks: int = 0
         self._ks_dd_mtm_breach_ticks: int = 0
+        self._reconcile_pos_drift_debounce_ticks: int = 2
+        self._reconcile_pos_drift_ticks: int = 0
+        self._reconcile_pos_drift_recheck_sec: float = 90.0
+        self._reconcile_pos_drift_tol_usd: float = 0.50
+        self._last_redeem_manual_sell_detected: bool = False
+        self._last_redeem_anomalous_detected: bool = False
         self._wallet_labels: dict[str, str] = {}
         self._live_usdc_cache: tuple[float, float] | None = None
 
@@ -3660,6 +3666,8 @@ class PolyCopyBot:
         """
         if not candidate_positions or not self._is_micro_live or self.executor is None:
             return 0
+        self._last_redeem_manual_sell_detected = False
+        self._last_redeem_anomalous_detected = False
         get_activity = getattr(self.api, "get_user_activity", None)
         if not callable(get_activity):
             return 0
@@ -3686,6 +3694,21 @@ class PolyCopyBot:
         if not isinstance(redeem_events, list) or not redeem_events:
             return 0
 
+        # Detect external manual SELL trades on missing positions (must NEVER be debounced as AutoRedeem!)
+        cand_toks = {str(p.token_id or "").strip() for p in candidate_positions if p.token_id}
+        cand_cids = {str(p.condition_id or "").strip().lower() for p in candidate_positions if p.condition_id}
+        for ev in redeem_events:
+            if not isinstance(ev, dict):
+                continue
+            ev_type = str(ev.get("type") or "").strip().upper()
+            ev_side = str(ev.get("side") or "").strip().upper()
+            if ev_type == "TRADE" and ev_side == "SELL":
+                ev_tok = str(ev.get("token_id") or ev.get("asset") or "").strip()
+                ev_cid = str(ev.get("condition_id") or ev.get("conditionId") or "").strip().lower()
+                if (ev_tok and ev_tok in cand_toks) or (ev_cid and ev_cid in cand_cids):
+                    self._last_redeem_manual_sell_detected = True
+                    break
+
         # Count open positions per condition_id so condition-only fallback is unambiguous
         all_open = await self.db.get_open_positions(self.cfg.bot_id)
         cond_counts: dict[str, int] = {}
@@ -3703,6 +3726,7 @@ class PolyCopyBot:
             )
             if not matched:
                 if note.startswith("redeem_payout_exceeds_shares"):
+                    self._last_redeem_anomalous_detected = True
                     logger.warning(
                         "Аномальная выплата REDEEM для %s [%s]: %s — авто-закрытие пропущено",
                         pos.market_question[:50],
@@ -4090,13 +4114,16 @@ class PolyCopyBot:
         # First pass runs shortly after startup so drift/ghosts are detected immediately
         await self._sleep_cancelable(20.0)
         while not self.stop_event.is_set():
+            sleep_sec = float(self.cfg.reconcile_interval_sec)
             try:
-                await self.reconcile_onchain_state()
+                res = await self.reconcile_onchain_state()
+                if isinstance(res, dict) and res.get("pending_positive_drift"):
+                    sleep_sec = min(sleep_sec, float(getattr(self, "_reconcile_pos_drift_recheck_sec", 90.0)))
             except asyncio.CancelledError:
                 break
             except Exception as exc:
                 logger.warning("Ошибка в reconcile_onchain_loop: %s", exc)
-            await self._sleep_cancelable(self.cfg.reconcile_interval_sec)
+            await self._sleep_cancelable(sleep_sec)
 
     async def _reconcile_pending_orders(
         self,
@@ -4302,6 +4329,8 @@ class PolyCopyBot:
         ) = _recompute_metrics(clob_pusd, onchain_rows, state, db_open)
 
         redeem_resolved_count = 0
+        self._last_redeem_manual_sell_detected = False
+        self._last_redeem_anomalous_detected = False
 
         # If a market just resolved & auto-redeemed before resolution_loop caught it, run catch-up!
         if allow_resolve_catchup and (missing_onchain or abs(raw_drift) > drift_limit):
@@ -4385,6 +4414,7 @@ class PolyCopyBot:
                 )
 
         acct = await self.db.check_accounting_invariant(self.cfg.bot_id)
+        accounting_ok = bool(acct.get("accounting_ok", True))
         cash_drift_exceeded = abs(raw_drift) > drift_limit + 1e-9
 
         problems: list[str] = []
@@ -4400,6 +4430,23 @@ class PolyCopyBot:
             )
         if unresolved_pending:
             problems.append(f"unresolved_pending_orders={len(unresolved_pending)}")
+        if not accounting_ok:
+            problems.append(f"accounting_invariant_failed (diff={float(acct.get('diff_usd') or 0.0):+.4f}$)")
+
+        missing_shares_max_payout = round(sum(float(p.shares) for p in missing_onchain), 6)
+        pos_drift_tol = float(getattr(self, "_reconcile_pos_drift_tol_usd", 0.50))
+        debounce_ticks = max(1, int(getattr(self, "_reconcile_pos_drift_debounce_ticks", 2)))
+        explainable_positive_drift = (
+            cash_drift_exceeded
+            and raw_drift > 0.0
+            and len(missing_onchain) > 0
+            and raw_drift <= missing_shares_max_payout + pos_drift_tol + 1e-9
+            and not ghost_positions
+            and not unresolved_pending
+            and accounting_ok
+            and not self._last_redeem_manual_sell_detected
+            and not self._last_redeem_anomalous_detected
+        )
 
         result = {
             "ok": not problems,
@@ -4410,27 +4457,66 @@ class PolyCopyBot:
             "drift_limit_usd": round(drift_limit, 4),
             "onchain_open_count": len(onchain_active),
             "db_open_count": len(db_open),
+            "missing_onchain_count": len(missing_onchain),
+            "missing_shares_max_payout_usd": missing_shares_max_payout,
             "ghost_positions": ghost_positions,
             "unresolved_pending": len(unresolved_pending),
             "redeem_resolved_count": redeem_resolved_count,
             "accounting": acct,
             "problems": problems,
+            "pending_positive_drift": False,
+            "positive_drift_ticks": self._reconcile_pos_drift_ticks,
         }
 
         if problems:
             detail = "; ".join(problems)
+            # 2-tick anti-debounce strictly for explainable positive AutoRedeem drift:
+            # Polymarket on-chain AutoRedeem can credit pUSD 60-90s before CLOB winner / Data API REDEEM index.
+            # Negative drift, unexplained surplus, ghosts, manual SELL, or accounting mismatch ALWAYS trip immediately!
+            if explainable_positive_drift and state.is_active:
+                self._reconcile_pos_drift_ticks += 1
+                result["positive_drift_ticks"] = self._reconcile_pos_drift_ticks
+                if self._reconcile_pos_drift_ticks < debounce_ticks:
+                    result["pending_positive_drift"] = True
+                    recheck_sec = min(
+                        float(self.cfg.reconcile_interval_sec),
+                        float(getattr(self, "_reconcile_pos_drift_recheck_sec", 90.0)),
+                    )
+                    logger.warning(
+                        "RECONCILE_POSITIVE_DRIFT_PENDING_RESOLVE [%s]: тик %d/%d — %s | "
+                        "missing_onchain=%d (max_payout=$%.2f) onchain_open=%d db_open=%d ghosts=0 accounting_ok=True "
+                        "(ждём повторную сверку через %.0fs до подтверждения AutoRedeem/clob_winner)",
+                        self.cfg.bot_id,
+                        self._reconcile_pos_drift_ticks,
+                        debounce_ticks,
+                        detail,
+                        len(missing_onchain),
+                        missing_shares_max_payout,
+                        len(onchain_active),
+                        len(db_open),
+                        recheck_sec,
+                    )
+                    return result
+                self._reconcile_pos_drift_ticks = 0
+            else:
+                self._reconcile_pos_drift_ticks = 0
+
             logger.critical(
                 "RECONCILE_DRIFT [%s]: %s | onchain_open=%d db_open=%d accounting_ok=%s (diff=%+.4f$)",
                 self.cfg.bot_id,
                 detail,
                 len(onchain_active),
                 len(db_open),
-                acct.get("accounting_ok"),
+                accounting_ok,
                 float(acct.get("diff_usd") or 0.0),
             )
             if state.is_active:
                 await self._trigger_kill_switch(f"kill_switch: reconcile_drift ({detail})")
             return result
+
+        if self._reconcile_pos_drift_ticks > 0:
+            self._reconcile_pos_drift_ticks = 0
+            result["positive_drift_ticks"] = 0
 
         logger.info(
             "RECONCILE_OK [%s]: pUSD=$%.2f + redeemable=$%.2f vs DB_cash=$%.2f (delta=%+.4f$, limit=$%.2f) | "
@@ -4443,7 +4529,7 @@ class PolyCopyBot:
             drift_limit,
             len(onchain_active),
             len(db_open),
-            acct.get("accounting_ok"),
+            accounting_ok,
             float(acct.get("diff_usd") or 0.0),
         )
         return result
