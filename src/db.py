@@ -691,6 +691,59 @@ class SimDatabase:
         nrm_norm = (neg_risk_market_id or "").strip().lower()
         return await self._query_event_open_cost(bot_id, slug_norm, nrm_norm)
 
+    async def _query_whale_event_open_count(
+        self,
+        bot_id: str,
+        wallet_norm: str,
+        slug_norm: str,
+        nrm_norm: str,
+    ) -> int:
+        """Count OPEN positions of one specific whale sharing canonical event_slug or negRiskMarketID."""
+        if not wallet_norm or (not slug_norm and not nrm_norm):
+            return 0
+        clauses: list[str] = []
+        params: list[Any] = [bot_id, wallet_norm]
+        if slug_norm:
+            clauses.append("(LOWER(event_slug) = ? OR LOWER(event_slug) LIKE ?)")
+            params.append(slug_norm)
+            params.append(f"{slug_norm}-%")
+        if nrm_norm:
+            clauses.append("LOWER(neg_risk_market_id) = ?")
+            params.append(nrm_norm)
+        where_expr = " OR ".join(clauses)
+        cur = await self.conn.execute(
+            f"""
+            SELECT event_slug, neg_risk_market_id
+              FROM positions
+             WHERE bot_id = ?
+               AND LOWER(source_wallet) = ?
+               AND status = 'OPEN'
+               AND ({where_expr})
+            """,
+            tuple(params),
+        )
+        rows = await cur.fetchall()
+        cnt = 0
+        for r in rows:
+            row_slug = normalize_event_slug(str(r["event_slug"] or ""))
+            row_nrm = str(r["neg_risk_market_id"] or "").strip().lower()
+            if (slug_norm and row_slug == slug_norm) or (nrm_norm and row_nrm == nrm_norm):
+                cnt += 1
+        return cnt
+
+    async def get_whale_event_open_count(
+        self,
+        bot_id: str,
+        source_wallet: str,
+        event_slug: str = "",
+        neg_risk_market_id: str = "",
+    ) -> int:
+        """Count OPEN positions of `source_wallet` across all sub-markets sharing canonical event_slug / negRiskMarketID."""
+        wallet_norm = (source_wallet or "").strip().lower()
+        slug_norm = normalize_event_slug(event_slug)
+        nrm_norm = (neg_risk_market_id or "").strip().lower()
+        return await self._query_whale_event_open_count(bot_id, wallet_norm, slug_norm, nrm_norm)
+
     async def update_position_event_meta(
         self,
         position_id: int,
@@ -1179,6 +1232,7 @@ class SimDatabase:
         event_slug: str = "",
         neg_risk_market_id: str = "",
         max_event_exposure_usd: float = 0.0,
+        max_positions_per_whale_per_event: int = 0,
         deduct_fee_from_cash: bool = False,
     ) -> tuple[bool, float, str | None, str]:
         """Atomically verify all market/event/dedup/cash guards and commit BUY inside BEGIN IMMEDIATE.
@@ -1272,6 +1326,21 @@ class SimDatabase:
                     "SKIP_MARKET_CAP",
                     f"market_usd_cap (${mkt_cost:.2f} + ${gross_usd:.2f} > ${max_usd_per_market:.2f})",
                 )
+
+            # 2a. Per-whale correlated event cap (max N open positions of the same whale per normalized event_slug)
+            if max_positions_per_whale_per_event > 0 and (slug_norm or nrm_norm):
+                whale_ev_cnt = await self._query_whale_event_open_count(
+                    bot_id, wallet_norm, slug_norm, nrm_norm
+                )
+                if whale_ev_cnt >= max_positions_per_whale_per_event:
+                    await self.conn.execute("ROLLBACK;")
+                    ev_lbl = slug_norm or nrm_norm[:16]
+                    return (
+                        False,
+                        cur_cash,
+                        "SKIP_WHALE_EVENT_CAP",
+                        f"whale_event_cap ({ev_lbl}: open={whale_ev_cnt} >= {max_positions_per_whale_per_event})",
+                    )
 
             # 2b. Correlated event cap across canonical event_slug / negRiskMarketID (P1-6)
             if max_event_exposure_usd > 0.0 and (slug_norm or nrm_norm):

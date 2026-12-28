@@ -115,7 +115,7 @@
       "address": "0x48185887c8dc95de60ee89722f1d0ee7894cbf0b",
       "label": "Liquidifier · Микс",
       "category": "Микс",
-      "is_active": true,
+      "is_active": false,
       "ignore_whale_sells": true
     }
   ],
@@ -125,6 +125,7 @@
   "mm_cooldown_sec": 900,
   "mm_wallet_cooldown_sec": 300,
   "max_event_exposure_pct": 0.07,
+  "max_positions_per_whale_per_event": 1,
   "enable_whale_conviction_sizing": true,
   "whale_conviction_min_samples": 5,
   "whale_conviction_window": 40,

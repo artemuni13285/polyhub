@@ -545,11 +545,11 @@ class TestWeatherCityTotalExposureCap(unittest.TestCase):
             for w in copy_raw["tracked_wallets"]
             if w.get("is_active")
         }
-        self.assertEqual(active_labels, {"Limousin", "Liquidifier"})
+        self.assertEqual(active_labels, {"Limousin"})
         for w in copy_raw["tracked_wallets"]:
             if w.get("is_active"):
                 self.assertIs(w.get("ignore_whale_sells"), True, w["label"])
-        for off_name in ("GetsOnBase", "LuckyLoo", "cornboy", "Richidd", "CORGII"):
+        for off_name in ("GetsOnBase", "LuckyLoo", "cornboy", "Richidd", "CORGII", "Liquidifier"):
             off_w = next(w for w in copy_raw["tracked_wallets"] if off_name in w["label"])
             self.assertFalse(off_w["is_active"], off_name)
         # Liquidifier address/metadata must mirror the Paper (sim_poly_copy) root config.json
@@ -1240,7 +1240,8 @@ class TestSetupLiveWalletCli(unittest.TestCase):
         self.assertAlmostEqual(float(live_cfg["min_whale_price"]), 0.40)
         self.assertAlmostEqual(float(live_cfg["max_whale_price"]), 0.65)
         active_wallets = [w for w in live_cfg["tracked_wallets"] if w.get("is_active")]
-        self.assertEqual(len(active_wallets), 2)
+        self.assertEqual(len(active_wallets), 1)
+        self.assertTrue(active_wallets[0]["label"].startswith("Limousin"))
 
         # Verify low lottery prices ($0.05 / $0.19) are rejected while $0.20..$0.82 pass
         with tempfile.TemporaryDirectory() as td_px:
@@ -2025,6 +2026,561 @@ class TestReconcilePositiveDriftDebounce(unittest.TestCase):
                     self.assertFalse(r_acct["ok"])
                     self.assertFalse(r_acct["pending_positive_drift"])
                     self.assertFalse(r_acct["accounting"]["accounting_ok"])
+                    self.assertFalse((await bot.db.get_bot_state("live_poly_copy")).is_active)  # type: ignore[union-attr]
+                finally:
+                    await bot.db.close()
+
+            asyncio.run(_run())
+
+    def test_whale_event_cap_blocks_same_whale_allows_other_whale_within_event_cap(self) -> None:
+        """Audit 2026-12-24 Step 1: max 1 open position per single whale on normalized event_slug,
+        while preserving 7% event_cap for a different whale independently entering the same match."""
+        from datetime import datetime, timedelta, timezone
+
+        from bot_poly_copy import PolyCopyBot
+        from src.config import BotConfig, WalletConfig, load_config
+
+        # 1) Verify live/config.copy.live.json preserves combat parameters & activates max_positions_per_whale_per_event=1
+        live_cfg_path = REPO_ROOT / "live" / "config.copy.live.json"
+        live_cfg = load_config(live_cfg_path)
+        self.assertEqual(live_cfg.max_positions_per_whale_per_event, 1)
+        self.assertAlmostEqual(live_cfg.max_event_exposure_pct, 0.07)
+        self.assertAlmostEqual(live_cfg.trade_size_pct, 0.035)
+        self.assertAlmostEqual(live_cfg.min_whale_price, 0.40)
+        self.assertAlmostEqual(live_cfg.max_whale_price, 0.65)
+        active_labels = sorted(w.label for w in live_cfg.tracked_wallets if w.is_active)
+        self.assertEqual(active_labels, ["Limousin · Спорт"])
+        inactive_labels = {w.label for w in live_cfg.tracked_wallets if not w.is_active}
+        for name in ("Liquidifier", "CORGII", "Richidd", "LuckyLoo", "cornboy"):
+            self.assertTrue(any(name in lbl for lbl in inactive_labels), f"{name} must remain inactive")
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = str(Path(td) / "live_whale_ev.db")
+            w_lim = WalletConfig(
+                address="0x32bb3f0f842da76d3c3bba7d6d76376334733c1a",
+                label="Limousin · Спорт",
+                is_active=True,
+                ignore_whale_sells=True,
+            )
+            w_liq = WalletConfig(
+                address="0x48185887c8dc95de60ee89722f1d0ee7894cbf0b",
+                label="Liquidifier · Микс",
+                is_active=True,
+                ignore_whale_sells=True,
+            )
+            cfg = BotConfig(
+                bot_id="live_poly_copy",
+                db_path=db_path,
+                sibling_sport_db_path="",
+                initial_balance_usd=470.0,
+                sizing_mode="percent",
+                trade_size_pct=0.035,
+                max_usd_per_market_pct=0.035,
+                max_total_open_pct=0.75,
+                min_cash_reserve_pct=0.25,
+                max_buys_per_market=1,
+                max_open_positions_per_whale=5,
+                max_event_exposure_pct=0.07,
+                max_positions_per_whale_per_event=1,
+                min_whale_trade_usd=200.0,
+                min_whale_price=0.40,
+                max_whale_price=0.65,
+                max_days_to_resolution=7.0,
+                reaction_delay_sec=0.0,
+                execution_mode="PAPER",
+                tracked_wallets=[w_lim, w_liq],
+            )
+            bot = PolyCopyBot(cfg)
+
+            async def _run() -> None:
+                await bot.db.connect()
+                try:
+                    from src.db import TrackedWallet
+
+                    await bot.db.ensure_bot_state("live_poly_copy", 470.0, "2026-12-24")
+                    tw_lim = TrackedWallet(
+                        address=w_lim.address.lower(),
+                        label=w_lim.label,
+                        is_active=True,
+                        last_processed_ts=0,
+                    )
+                    tw_liq = TrackedWallet(
+                        address=w_liq.address.lower(),
+                        label=w_liq.label,
+                        is_active=True,
+                        last_processed_ts=0,
+                    )
+
+                    end_soon = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    fake_book = {
+                        "bids": [{"price": "0.49", "size": "500"}],
+                        "asks": [{"price": "0.50", "size": "500"}],
+                    }
+                    bot.api.get_orderbook = AsyncMock(return_value=fake_book)  # type: ignore[method-assign]
+                    bot.api.get_market_end_date = AsyncMock(return_value=end_soon)  # type: ignore[method-assign]
+                    bot.api.get_market_fee_schedule = AsyncMock(return_value=(0.01, 1.0))  # type: ignore[method-assign]
+
+                    # Bet 1: Limousin buys Raptors ML on nba-tor-was-2026-12-22 -> ALLOWED
+                    await bot._handle_whale_buy(
+                        tw_lim,
+                        {
+                            "transaction_hash": "0xtx_lim_1",
+                            "condition_id": "0xcond_rap_ml",
+                            "token_id": "tok_rap_ml",
+                            "outcome": "Raptors",
+                            "title": "Raptors vs. Wizards",
+                            "price": 0.50,
+                            "usdc_size": 1000.0,
+                            "event_slug": "nba-tor-was-2026-12-22",
+                            "endDate": end_soon,
+                        },
+                    )
+                    await asyncio.gather(*list(bot._bg_tasks))
+                    open_after_1 = await bot.db.get_open_positions("live_poly_copy")
+                    self.assertEqual(len(open_after_1), 1)
+                    self.assertEqual(open_after_1[0].source_wallet, w_lim.address.lower())
+
+                    # Bet 2: Same whale (Limousin) bets Spread -2.5 on SAME match (even via -more-markets suffix) -> SKIP_WHALE_EVENT_CAP!
+                    await bot._handle_whale_buy(
+                        tw_lim,
+                        {
+                            "transaction_hash": "0xtx_lim_2",
+                            "condition_id": "0xcond_rap_spread",
+                            "token_id": "tok_rap_spread",
+                            "outcome": "Raptors",
+                            "title": "Spread: Raptors (-2.5)",
+                            "price": 0.50,
+                            "usdc_size": 1000.0,
+                            "event_slug": "nba-tor-was-2026-12-22-more-markets",
+                            "endDate": end_soon,
+                        },
+                    )
+                    await asyncio.gather(*list(bot._bg_tasks))
+                    open_after_2 = await bot.db.get_open_positions("live_poly_copy")
+                    self.assertEqual(len(open_after_2), 1)
+
+                    cur = await bot.db.conn.execute(
+                        "SELECT action, note FROM trades_log WHERE tx_hash = '0xtx_lim_2'"
+                    )
+                    row2 = await cur.fetchone()
+                    self.assertIsNotNone(row2)
+                    self.assertEqual(row2["action"], "SKIP_WHALE_EVENT_CAP")
+                    self.assertIn("nba-tor-was-2026-12-22", row2["note"])
+
+                    # Bet 3: Same whale on -total-corners suffix of the same match -> also SKIP_WHALE_EVENT_CAP!
+                    await bot._handle_whale_buy(
+                        tw_lim,
+                        {
+                            "transaction_hash": "0xtx_lim_3",
+                            "condition_id": "0xcond_rap_corners",
+                            "token_id": "tok_rap_corners",
+                            "outcome": "Over",
+                            "title": "Raptors vs Wizards Corners",
+                            "price": 0.50,
+                            "usdc_size": 1000.0,
+                            "event_slug": "nba-tor-was-2026-12-22-total-corners",
+                            "endDate": end_soon,
+                        },
+                    )
+                    await asyncio.gather(*list(bot._bg_tasks))
+                    cur = await bot.db.conn.execute(
+                        "SELECT action FROM trades_log WHERE tx_hash = '0xtx_lim_3'"
+                    )
+                    row3 = await cur.fetchone()
+                    self.assertEqual(row3["action"], "SKIP_WHALE_EVENT_CAP")
+
+                    # Bet 4: DIFFERENT whale (Liquidifier) on the SAME event_slug within event_cap=7% (3.5% + 3.5%) -> ALLOWED!
+                    await bot._handle_whale_buy(
+                        tw_liq,
+                        {
+                            "transaction_hash": "0xtx_liq_1",
+                            "condition_id": "0xcond_rap_ou",
+                            "token_id": "tok_rap_ou",
+                            "outcome": "Under",
+                            "title": "Raptors vs. Wizards: O/U 225.5",
+                            "price": 0.50,
+                            "usdc_size": 1000.0,
+                            "event_slug": "nba-tor-was-2026-12-22",
+                            "endDate": end_soon,
+                        },
+                    )
+                    await asyncio.gather(*list(bot._bg_tasks))
+                    open_after_4 = await bot.db.get_open_positions("live_poly_copy")
+                    self.assertEqual(len(open_after_4), 2)
+                    self.assertEqual(
+                        {p.source_wallet for p in open_after_4},
+                        {w_lim.address.lower(), w_liq.address.lower()},
+                    )
+
+                    # Atomic DB check also enforces SKIP_WHALE_EVENT_CAP directly
+                    c_ok, _, r_act, _ = await bot.db.commit_buy_atomic(
+                        bot_id="live_poly_copy",
+                        source_wallet=w_lim.address,
+                        tx_hash="0xtx_lim_atomic",
+                        condition_id="0xcond_rap_extra",
+                        market_question="Extra market",
+                        token_id="tok_rap_extra",
+                        outcome="Yes",
+                        wallet_price=0.50,
+                        sim_price=0.50,
+                        slippage_pct=0.0,
+                        gross_usd=10.0,
+                        shares=20.0,
+                        fee_usd=0.1,
+                        max_buys_per_market=1,
+                        max_usd_per_market=20.0,
+                        max_total_open_usd=350.0,
+                        min_cash_reserve_usd=100.0,
+                        event_slug="nba-tor-was-2026-12-22-more-markets",
+                        max_event_exposure_usd=100.0,
+                        max_positions_per_whale_per_event=1,
+                    )
+                    self.assertFalse(c_ok)
+                    self.assertEqual(r_act, "SKIP_WHALE_EVENT_CAP")
+
+                    # Once Limousin's position is CLOSED, Limousin may open a fresh position on the same event_slug
+                    await bot.db.conn.execute(
+                        "UPDATE positions SET status = 'CLOSED' WHERE id = ?",
+                        (open_after_1[0].id,),
+                    )
+                    await bot.db.conn.commit()
+                    cnt_after_close = await bot.db.get_whale_event_open_count(
+                        "live_poly_copy", w_lim.address, event_slug="nba-tor-was-2026-12-22"
+                    )
+                    self.assertEqual(cnt_after_close, 0)
+                finally:
+                    await bot.db.close()
+
+            asyncio.run(_run())
+
+    def test_incident_2026_12_26_redeemable_drift_debounced_then_recovers_or_ks_on_tick2(self) -> None:
+        """Reproduces 2026-12-26 06:25 UTC Nuggets vs. Warriors (+$32.02, 32.02 shares, pUSD+red vs DB):
+        1) OPEN position (32.02 shares) with redeemable=$32.02 (missing_onchain=0 via condition_id match):
+           - Tick 1: WARNING without pause;
+           - Close position & clear redeemable -> RECONCILE_OK;
+           - Persist across Tick 2 -> Kill-Switch.
+        2) Exact live race: position resolves via data_api_redeem (DB_cash=$450.72 == pUSD=$450.72), while
+           stale Data API /v2/positions STILL reports redeemable=$32.02 (missing_onchain=0, onchain=db):
+           - Tick 1: WARNING without pause;
+           - Stale redeemable clears -> RECONCILE_OK;
+           - Stale redeemable persists on Tick 2 -> Kill-Switch.
+        3) Instant Tick-1 Kill-Switch MUST remain enforced for unknown redeemable, drift > shares+$0.50,
+           negative drift, ghost positions, and accounting_ok=False."""
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            bot = self._make_micro_live_bot(td, initial_balance=467.32)
+
+            async def _run() -> None:
+                await bot.db.connect()
+                try:
+                    await bot.db.ensure_bot_state("live_poly_copy", 467.32, "2026-12-26")
+                    # Open Nuggets vs. Warriors: cost=$16.60, shares=32.02 -> DB cash = $450.72
+                    await bot.db.commit_buy(
+                        bot_id="live_poly_copy",
+                        source_wallet="0x32bb3f0f842da76d3c3bba7d6d76376334733c1a",
+                        tx_hash="0xtx_nug_117",
+                        condition_id="0xcond_nug_war_2365",
+                        market_question="Nuggets vs. Warriors: O/U 236.5",
+                        token_id="tok_nug_under",
+                        outcome="Under",
+                        wallet_price=0.5184,
+                        sim_price=0.5184,
+                        slippage_pct=0.0,
+                        gross_usd=16.60,
+                        shares=32.02,
+                        fee_usd=0.0,
+                        note="exec=live",
+                    )
+
+                    bal_state = {"pusd": 450.72}
+                    pos_state: dict[str, list[dict[str, Any]]] = {
+                        "rows": [
+                            # Token still shown active (missing_onchain == 0) while redeemable row reports $32.02
+                            {
+                                "token_id": "tok_nug_under",
+                                "condition_id": "0xcond_nug_war_2365",
+                                "title": "Nuggets vs. Warriors: O/U 236.5",
+                                "outcome": "Under",
+                                "current_size": 32.02,
+                                "current_value": 16.60,
+                                "status": "OPEN",
+                                "redeemable": False,
+                            },
+                            {
+                                "token_id": "",
+                                "condition_id": "0xcond_nug_war_2365",
+                                "title": "Nuggets vs. Warriors: O/U 236.5",
+                                "outcome": "Under",
+                                "current_size": 32.02,
+                                "current_value": 32.02,
+                                "status": "REDEEMABLE",
+                                "redeemable": True,
+                            },
+                        ]
+                    }
+                    clob_resolved = {"flag": False}
+
+                    bot._get_live_usdc_balance = AsyncMock(side_effect=lambda **_kw: bal_state["pusd"])  # type: ignore[method-assign]
+                    bot.api.get_user_positions = AsyncMock(side_effect=lambda **_kw: (list(pos_state["rows"]), None))  # type: ignore[method-assign]
+                    bot.api.get_user_activity = AsyncMock(return_value=([], None))  # type: ignore[method-assign]
+                    bot.api.get_clob_market = AsyncMock(  # type: ignore[method-assign]
+                        side_effect=lambda cid: (
+                            {
+                                "closed": True,
+                                "tokens": [
+                                    {"token_id": "tok_nug_under", "outcome": "Under", "winner": True},
+                                    {"token_id": "tok_nug_over", "outcome": "Over", "winner": False},
+                                ],
+                            }
+                            if clob_resolved["flag"] and cid == "0xcond_nug_war_2365"
+                            else {"closed": False, "tokens": []}
+                        )
+                    )
+                    bot.api.get_market_by_condition = AsyncMock(return_value=None)  # type: ignore[method-assign]
+
+                    # Part 1a: Tick 1 with OPEN 32.02sh position & redeemable=$32.02 (missing_onchain=0) -> WARNING, NO PAUSE!
+                    with self.assertLogs("poly_copy", level="WARNING") as cm1:
+                        r1 = await bot.reconcile_onchain_state()
+                    self.assertFalse(r1["ok"])
+                    self.assertTrue(r1["pending_positive_drift"])
+                    self.assertEqual(r1["missing_onchain_count"], 0)
+                    self.assertEqual(r1["redeemable_open_matched_count"], 1)
+                    self.assertAlmostEqual(r1["redeemable_usd"], 32.02, places=2)
+                    self.assertEqual(r1["positive_drift_ticks"], 1)
+                    self.assertTrue(any("RECONCILE_POSITIVE_DRIFT_PENDING_RESOLVE" in ln for ln in cm1.output))
+                    self.assertTrue((await bot.db.get_bot_state("live_poly_copy")).is_active)  # type: ignore[union-attr]
+                    self.assertEqual(bot.tg.notify_kill_switch.await_count, 0)
+
+                    # Part 1b: Position closes via clob_winner & on-chain settles -> RECONCILE_OK, counter reset!
+                    clob_resolved["flag"] = True
+                    bal_state["pusd"] = 482.74  # 450.72 + 32.02
+                    pos_state["rows"] = []
+                    with self.assertLogs("poly_copy", level="INFO") as cm_ok:
+                        r_ok = await bot.reconcile_onchain_state()
+                    self.assertTrue(r_ok["ok"], r_ok)
+                    self.assertEqual(bot._reconcile_pos_drift_ticks, 0)
+                    self.assertTrue(any("RECONCILE_OK" in ln for ln in cm_ok.output))
+                    self.assertTrue((await bot.db.get_bot_state("live_poly_copy")).is_active)  # type: ignore[union-attr]
+
+                    # Part 1c: Persistent redeemable=$32.02 on OPEN position across 2 ticks -> Tick 2 Kill-Switch!
+                    clob_resolved["flag"] = False
+                    await bot.db.commit_buy(
+                        bot_id="live_poly_copy",
+                        source_wallet="0x32bb3f0f842da76d3c3bba7d6d76376334733c1a",
+                        tx_hash="0xtx_nug_stuck",
+                        condition_id="0xcond_nug_stuck",
+                        market_question="Nuggets vs. Warriors Stuck",
+                        token_id="tok_nug_stuck",
+                        outcome="Under",
+                        wallet_price=0.5184,
+                        sim_price=0.5184,
+                        slippage_pct=0.0,
+                        gross_usd=16.60,
+                        shares=32.02,
+                        fee_usd=0.0,
+                        note="exec=live",
+                    )
+                    # DB cash = 482.74 - 16.60 = 466.14
+                    bal_state["pusd"] = 466.14
+                    pos_state["rows"] = [
+                        {
+                            "token_id": "tok_nug_stuck",
+                            "condition_id": "0xcond_nug_stuck",
+                            "title": "Nuggets vs. Warriors Stuck",
+                            "outcome": "Under",
+                            "current_size": 32.02,
+                            "current_value": 16.60,
+                            "status": "OPEN",
+                            "redeemable": False,
+                        },
+                        {
+                            "token_id": "",
+                            "condition_id": "0xcond_nug_stuck",
+                            "title": "Nuggets vs. Warriors Stuck",
+                            "outcome": "Under",
+                            "current_size": 32.02,
+                            "current_value": 32.02,
+                            "status": "REDEEMABLE",
+                            "redeemable": True,
+                        },
+                    ]
+                    r_st1 = await bot.reconcile_onchain_state()
+                    self.assertTrue(r_st1["pending_positive_drift"])
+                    self.assertTrue((await bot.db.get_bot_state("live_poly_copy")).is_active)  # type: ignore[union-attr]
+
+                    with self.assertLogs("poly_copy", level="CRITICAL") as cm_ks2:
+                        r_st2 = await bot.reconcile_onchain_state()
+                    self.assertFalse(r_st2["ok"])
+                    self.assertFalse(r_st2["pending_positive_drift"])
+                    self.assertTrue(any("RECONCILE_DRIFT" in ln for ln in cm_ks2.output))
+                    self.assertFalse((await bot.db.get_bot_state("live_poly_copy")).is_active)  # type: ignore[union-attr]
+
+                    # Part 2: EXACT 2026-12-26 06:25 UTC live race — data_api_redeem closes position inside
+                    # reconcile_onchain_state (pUSD == DB_cash), while stale /v2/positions STILL returns redeemable=$32.02!
+                    await bot.db.set_bot_active("live_poly_copy", True, None)
+                    bal_state["pusd"] = 498.16  # 466.14 + 32.02 already paid on-chain by AutoRedeem!
+                    pos_state["rows"] = [
+                        {
+                            "token_id": "tok_nug_stuck",
+                            "condition_id": "0xcond_nug_stuck",
+                            "title": "Nuggets vs. Warriors Stuck",
+                            "outcome": "Under",
+                            "current_size": 32.02,
+                            "current_value": 32.02,
+                            "status": "REDEEMABLE",
+                            "redeemable": True,
+                        }
+                    ]
+                    bot.api.get_user_activity = AsyncMock(  # type: ignore[method-assign]
+                        return_value=(
+                            [
+                                {
+                                    "type": "REDEEM",
+                                    "token_id": "tok_nug_stuck",
+                                    "condition_id": "0xcond_nug_stuck",
+                                    "usdc_size": 32.02,
+                                    "transaction_hash": "0xbb45ccfb098fc618",
+                                    "timestamp": int(time.time()),
+                                }
+                            ],
+                            None,
+                        )
+                    )
+                    # Tick 1: resolves tok_nug_stuck (DB_cash=$498.16 == pUSD=$498.16), stale red=$32.02 -> WARNING, NO PAUSE!
+                    with self.assertLogs("poly_copy", level="WARNING") as cm_stale1:
+                        r_stale1 = await bot.reconcile_onchain_state()
+                    self.assertEqual(r_stale1["redeem_resolved_count"], 1)
+                    self.assertEqual(r_stale1["stale_redeemable_closed_count"], 1)
+                    self.assertTrue(r_stale1["pending_positive_drift"])
+                    self.assertAlmostEqual(r_stale1["cash_drift_usd"], 32.02, places=2)
+                    self.assertTrue(any("RECONCILE_POSITIVE_DRIFT_PENDING_RESOLVE" in ln for ln in cm_stale1.output))
+                    self.assertTrue((await bot.db.get_bot_state("live_poly_copy")).is_active)  # type: ignore[union-attr]
+
+                    # Data API cache clears stale redeemable -> RECONCILE_OK!
+                    pos_state["rows"] = []
+                    r_stale_ok = await bot.reconcile_onchain_state()
+                    self.assertTrue(r_stale_ok["ok"], r_stale_ok)
+                    self.assertEqual(bot._reconcile_pos_drift_ticks, 0)
+
+                    # Part 2b: Stale redeemable persisting across 2 consecutive ticks -> Tick 2 Kill-Switch!
+                    pos_state["rows"] = [
+                        {
+                            "token_id": "tok_nug_stuck",
+                            "condition_id": "0xcond_nug_stuck",
+                            "title": "Nuggets vs. Warriors Stuck",
+                            "outcome": "Under",
+                            "current_size": 32.02,
+                            "current_value": 32.02,
+                            "status": "REDEEMABLE",
+                            "redeemable": True,
+                        }
+                    ]
+                    r_sp1 = await bot.reconcile_onchain_state()
+                    self.assertTrue(r_sp1["pending_positive_drift"])
+                    self.assertTrue((await bot.db.get_bot_state("live_poly_copy")).is_active)  # type: ignore[union-attr]
+                    with self.assertLogs("poly_copy", level="CRITICAL"):
+                        r_sp2 = await bot.reconcile_onchain_state()
+                    self.assertFalse(r_sp2["ok"])
+                    self.assertFalse(r_sp2["pending_positive_drift"])
+                    self.assertFalse((await bot.db.get_bot_state("live_poly_copy")).is_active)  # type: ignore[union-attr]
+
+                    # Part 3: Hazards MUST STILL trigger INSTANT Tick-1 Kill-Switch!
+                    # 3a: Unknown redeemable ($32.02 with 0 matching OPEN or recently CLOSED DB positions) -> Tick-1 KS!
+                    await bot.db.set_bot_active("live_poly_copy", True, None)
+                    bot.api.get_user_activity = AsyncMock(return_value=([], None))  # type: ignore[method-assign]
+                    pos_state["rows"] = [
+                        {
+                            "token_id": "tok_foreign_unknown",
+                            "condition_id": "0xcond_foreign_unknown",
+                            "title": "Unknown Market",
+                            "outcome": "Yes",
+                            "current_size": 32.02,
+                            "current_value": 32.02,
+                            "status": "REDEEMABLE",
+                            "redeemable": True,
+                        }
+                    ]
+                    with self.assertLogs("poly_copy", level="CRITICAL"):
+                        r_unk = await bot.reconcile_onchain_state()
+                    self.assertFalse(r_unk["ok"])
+                    self.assertFalse(r_unk["pending_positive_drift"])
+                    self.assertFalse((await bot.db.get_bot_state("live_poly_copy")).is_active)  # type: ignore[union-attr]
+
+                    # 3b: Negative drift (-$10) even while stale redeemable exists -> Tick-1 KS!
+                    await bot.db.set_bot_active("live_poly_copy", True, None)
+                    pos_state["rows"] = []
+                    bal_state["pusd"] = 488.16  # -$10.00 vs DB=$498.16
+                    with self.assertLogs("poly_copy", level="CRITICAL"):
+                        r_neg = await bot.reconcile_onchain_state()
+                    self.assertFalse(r_neg["ok"])
+                    self.assertFalse(r_neg["pending_positive_drift"])
+                    self.assertFalse((await bot.db.get_bot_state("live_poly_copy")).is_active)  # type: ignore[union-attr]
+
+                    # 3c: Stale redeemable ($32.02) PLUS unexplained pUSD surplus (+$10 => +$42.02 > 32.02+0.50) -> Tick-1 KS!
+                    await bot.db.set_bot_active("live_poly_copy", True, None)
+                    bal_state["pusd"] = 508.16  # +$10 unexplained pUSD!
+                    pos_state["rows"] = [
+                        {
+                            "token_id": "tok_nug_stuck",
+                            "condition_id": "0xcond_nug_stuck",
+                            "title": "Nuggets vs. Warriors Stuck",
+                            "outcome": "Under",
+                            "current_size": 32.02,
+                            "current_value": 32.02,
+                            "status": "REDEEMABLE",
+                            "redeemable": True,
+                        }
+                    ]
+                    with self.assertLogs("poly_copy", level="CRITICAL"):
+                        r_excess = await bot.reconcile_onchain_state()
+                    self.assertFalse(r_excess["ok"])
+                    self.assertFalse(r_excess["pending_positive_drift"])
+                    self.assertFalse((await bot.db.get_bot_state("live_poly_copy")).is_active)  # type: ignore[union-attr]
+
+                    # 3d: Ghost position alongside explainable redeemable -> Tick-1 KS!
+                    await bot.db.set_bot_active("live_poly_copy", True, None)
+                    bal_state["pusd"] = 498.16
+                    pos_state["rows"] = [
+                        {
+                            "token_id": "tok_nug_stuck",
+                            "condition_id": "0xcond_nug_stuck",
+                            "title": "Nuggets vs. Warriors Stuck",
+                            "outcome": "Under",
+                            "current_size": 32.02,
+                            "current_value": 32.02,
+                            "status": "REDEEMABLE",
+                            "redeemable": True,
+                        },
+                        {
+                            "token_id": "tok_ghost_red",
+                            "condition_id": "0xcond_ghost_red",
+                            "title": "Ghost With Redeemable",
+                            "outcome": "Yes",
+                            "current_size": 10.0,
+                            "current_value": 5.0,
+                            "status": "OPEN",
+                            "redeemable": False,
+                        },
+                    ]
+                    with self.assertLogs("poly_copy", level="CRITICAL"):
+                        r_gred = await bot.reconcile_onchain_state()
+                    self.assertFalse(r_gred["ok"])
+                    self.assertFalse(r_gred["pending_positive_drift"])
+                    self.assertFalse((await bot.db.get_bot_state("live_poly_copy")).is_active)  # type: ignore[union-attr]
+
+                    # 3e: accounting_ok=False alongside explainable redeemable -> Tick-1 KS!
+                    await bot.db.set_bot_active("live_poly_copy", True, None)
+                    pos_state["rows"] = [pos_state["rows"][0]]
+                    await bot.db.conn.execute(
+                        "UPDATE bots_state SET cash_usd = 500.16 WHERE bot_id = 'live_poly_copy'"
+                    )
+                    await bot.db.conn.commit()
+                    with self.assertLogs("poly_copy", level="CRITICAL"):
+                        r_accred = await bot.reconcile_onchain_state()
+                    self.assertFalse(r_accred["ok"])
+                    self.assertFalse(r_accred["pending_positive_drift"])
+                    self.assertFalse(r_accred["accounting"]["accounting_ok"])
                     self.assertFalse((await bot.db.get_bot_state("live_poly_copy")).is_active)  # type: ignore[union-attr]
                 finally:
                     await bot.db.close()

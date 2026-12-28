@@ -22,7 +22,7 @@ class VertexVerifierConfig:
     project_id: str = ""
     location: str = "global"
     model: str = "gemini-3-flash-preview"
-    fallback_models: tuple[str, ...] = ("gemini-2.5-flash",)
+    fallback_models: tuple[str, ...] = ("gemini-3.1-pro-preview",)
     temperature: float = 0.0
     max_output_tokens: int = 2048
     timeout_seconds: float = 35.0
@@ -100,7 +100,7 @@ class ArbConfig:
         elif isinstance(vx_raw.get("fallback_models"), list):
             fallbacks = tuple(str(x).strip() for x in vx_raw["fallback_models"] if str(x).strip())
         else:
-            fallbacks = ("gemini-2.5-flash",)
+            fallbacks = ("gemini-3.1-pro-preview",)
 
         cred_path = (
             os.getenv("GOOGLE_APPLICATION_CREDENTIALS")

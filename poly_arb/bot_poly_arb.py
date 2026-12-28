@@ -62,7 +62,13 @@ async def run_service(config_path: Path) -> None:
 
     api = PolymarketArbClient()
     verifier = VertexPairVerifier(cfg.vertex)
-    logger.info("Vertex AI verifier status: %s (model=%s, loc=%s)", verifier.status_detail, cfg.vertex.model, cfg.vertex.location)
+    logger.info(
+        "Vertex AI verifier status: %s (model=%s, fallbacks=%s, loc=%s)",
+        verifier.status_detail,
+        cfg.vertex.model,
+        ",".join(cfg.vertex.fallback_models) or "-",
+        cfg.vertex.location,
+    )
 
     stop_event = asyncio.Event()
 

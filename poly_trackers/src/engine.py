@@ -175,6 +175,10 @@ class TrackersEngine:
             daily_reset_date=daily_reset_date,
         )
 
+        # Preserve manual / SHELF pause reason without overwriting it on passive resolution drawdown
+        if not bool(int(state.get("is_active", 1))):
+            return False, equity
+
         # Evaluate Kill-Switch limits
         if daily_start > 0.0:
             daily_loss_pct = (daily_start - equity) / daily_start
@@ -339,6 +343,8 @@ class TrackersEngine:
         is_active, equity = await self._check_kill_switch_and_watermarks(now_utc)
         if not is_active:
             acct = await self.db.check_accounting()
+            summary["equity_usd"] = round(equity, 2)
+            summary["accounting_ok"] = bool(acct["accounting_ok"])
             await self.db.set_meta("last_scan_at", summary["ts"])
             await self.db.set_meta("accounting_ok", "1" if acct["accounting_ok"] else "0")
             await self.db.set_meta("last_scan_summary_json", json.dumps(summary))

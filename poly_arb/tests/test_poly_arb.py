@@ -813,3 +813,22 @@ def test_pair_discovery_filters_range_buckets_and_prioritizes_monotonic_ladders(
     # Both same-event threshold ladder ($60k vs $70k) and cross-event deadline ladder ($60k Dec 14-20 vs Dec) MUST appear
     assert canonical_pair_key("0xbtc_dec_60k", "0xbtc_dec_70k") in pair_keys
     assert canonical_pair_key("0xbtc_short_60k", "0xbtc_dec_60k") in pair_keys
+
+
+def test_vertex_fallback_config_uses_gemini_3_1_pro_and_no_deprecated_2_5(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Audit 2026-12-24 fix: poly_arb Vertex fallback must point to gemini-3.1-pro-preview (zero gemini-2.5-* 404)."""
+    monkeypatch.delenv("VERTEX_FALLBACK_MODELS", raising=False)
+    default_vx = VertexVerifierConfig()
+    assert "gemini-3.1-pro-preview" in default_vx.fallback_models
+    assert all("gemini-2.5" not in m for m in default_vx.fallback_models)
+
+    cfg = ArbConfig.from_file(ARB_ROOT / "config.json")
+    assert cfg.vertex.location == "global"
+    assert cfg.vertex.model == "gemini-3-flash-preview"
+    assert cfg.vertex.fallback_models == ("gemini-3.1-pro-preview",)
+    assert all("gemini-2.5" not in m for m in cfg.vertex.fallback_models)
+
+    env_example = (ARB_ROOT / ".env.example").read_text(encoding="utf-8")
+    assert "VERTEX_FALLBACK_MODELS=gemini-3.1-pro-preview" in env_example
+    assert "gemini-2.5" not in env_example
+

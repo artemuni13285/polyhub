@@ -19,6 +19,7 @@ DEFAULT_MM_WINDOW_SEC = 60.0  # bilateral market-maker detection window
 DEFAULT_MM_COOLDOWN_SEC = 900.0  # 15 min per-(wallet, condition) cooldown after MM detection
 DEFAULT_MM_WALLET_COOLDOWN_SEC = 300.0  # 5 min wallet-level cooldown after MM detection
 DEFAULT_MAX_EVENT_EXPOSURE_PCT = 0.06  # 6% max open exposure per correlated event_slug / negRiskMarketID
+DEFAULT_MAX_POSITIONS_PER_WHALE_PER_EVENT = 0  # 0 = disabled (Live uses 1 to prevent same-whale double bets on one match)
 DEFAULT_WHALE_CONVICTION_MIN_MULT = 0.50
 DEFAULT_WHALE_CONVICTION_MAX_MULT = 1.00
 DEFAULT_WHALE_CONVICTION_DUST_RATIO = 0.25
@@ -77,6 +78,7 @@ class BotConfig:
     mm_cooldown_sec: float = DEFAULT_MM_COOLDOWN_SEC
     mm_wallet_cooldown_sec: float = DEFAULT_MM_WALLET_COOLDOWN_SEC
     max_event_exposure_pct: float = DEFAULT_MAX_EVENT_EXPOSURE_PCT
+    max_positions_per_whale_per_event: int = DEFAULT_MAX_POSITIONS_PER_WHALE_PER_EVENT
     enable_whale_conviction_sizing: bool = True
     whale_conviction_min_mult: float = DEFAULT_WHALE_CONVICTION_MIN_MULT
     whale_conviction_max_mult: float = DEFAULT_WHALE_CONVICTION_MAX_MULT
@@ -418,6 +420,18 @@ def load_config(config_path: str | None = None) -> BotConfig:
         max_event_exposure_pct=_env_float(
             "MAX_EVENT_EXPOSURE_PCT",
             float(raw_cfg.get("max_event_exposure_pct", DEFAULT_MAX_EVENT_EXPOSURE_PCT)),
+        ),
+        max_positions_per_whale_per_event=max(
+            0,
+            _env_int(
+                "MAX_POSITIONS_PER_WHALE_PER_EVENT",
+                int(
+                    raw_cfg.get(
+                        "max_positions_per_whale_per_event",
+                        DEFAULT_MAX_POSITIONS_PER_WHALE_PER_EVENT,
+                    )
+                ),
+            ),
         ),
         enable_whale_conviction_sizing=_env_bool(
             "ENABLE_WHALE_CONVICTION_SIZING",

@@ -43,7 +43,7 @@
     "location": "global",
     "model": "gemini-3-flash-preview",
     "fallback_models": [
-      "gemini-2.5-flash"
+      "gemini-3.1-pro-preview"
     ],
     "temperature": 0.0,
     "max_output_tokens": 2048,

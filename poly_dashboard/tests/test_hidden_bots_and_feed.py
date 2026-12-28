@@ -810,3 +810,123 @@ def test_collector_and_telemetry_expose_feed_price_and_payout_fields(tmp_path: P
     assert mock_snap["recent_closed"][0]["entry_price"] == 0.44
     assert mock_snap["recent_closed"][0]["current_price"] == 0.0
     assert mock_snap["recent_closed"][0]["potential_payout_usd"] == 18.18
+
+
+def test_four_hidden_shelf_bots_leaves_three_paper_bots_with_exact_summary(tmp_path: Path) -> None:
+    """Audit 2026-12-24 Step 1: hiding poly_weather,poly_bonds,poly_trackers,poly_crypto leaves strictly
+    3 active Paper bots (poly_copy, poly_arb, poly_sport) whose Fact/MTM sum matches summary to $0.00."""
+    hidden_csv = "poly_weather,poly_bonds,poly_trackers,poly_crypto"
+    hidden = parse_hidden_bots(hidden_csv)
+    assert hidden == frozenset({"poly_weather", "poly_bonds", "poly_trackers", "poly_crypto"})
+
+    # Verify docker-compose.yml & .env.example defaults include all 4 SHELF bots
+    compose_txt = (DASHBOARD_DIR / "docker-compose.yml").read_text(encoding="utf-8")
+    assert f"DASHBOARD_HIDDEN_BOTS=${{DASHBOARD_HIDDEN_BOTS:-{hidden_csv}}}" in compose_txt
+    env_ex_txt = (DASHBOARD_DIR / ".env.example").read_text(encoding="utf-8")
+    assert f"DASHBOARD_HIDDEN_BOTS={hidden_csv}" in env_ex_txt
+
+    copy_db = tmp_path / "copy.db"
+    weather_db = tmp_path / "weather.db"
+    crypto_db = tmp_path / "crypto.db"
+    sport_db = tmp_path / "sport.db"
+    arb_db = tmp_path / "arb.db"
+    bonds_db = tmp_path / "bonds.db"
+    trackers_db = tmp_path / "trackers.db"
+
+    _create_bot_db(
+        copy_db,
+        bot_id="poly_copy",
+        module_type="poly_copy",
+        initial_balance=2000.0,
+        cash_usd=3016.81,
+        open_positions=[
+            {
+                "market_question": "Al-Nasr vs Khor Fakkan",
+                "outcome": "Khor Fakkan",
+                "token_id": "tok_copy_1",
+                "shares": 1518.30,
+                "entry_price": 0.50,
+                "cost_usd": 759.15,
+                "status": "OPEN",
+            }
+        ],
+    )
+    _create_bot_db(weather_db, bot_id="poly_weather", module_type="poly_weather", initial_balance=2000.0, cash_usd=1753.16)
+    _create_bot_db(crypto_db, bot_id="poly_crypto", module_type="poly_crypto", initial_balance=2000.0, cash_usd=2515.68)
+    _create_bot_db(sport_db, bot_id="poly_sport", module_type="poly_sport", initial_balance=2000.0, cash_usd=2246.09)
+    # Use real poly_arb SCHEMA_SQL so collect_poly_arb parses all arb tables & positions cleanly
+    import importlib.util
+
+    arb_db_spec = importlib.util.spec_from_file_location("poly_arb_db_mod", REPO_ROOT / "poly_arb" / "src" / "db.py")
+    assert arb_db_spec is not None and arb_db_spec.loader is not None
+    # Load SCHEMA_SQL directly from file text to avoid relative import issues
+    arb_db_src = (REPO_ROOT / "poly_arb" / "src" / "db.py").read_text(encoding="utf-8")
+    schema_start = arb_db_src.index('SCHEMA_SQL = """') + len('SCHEMA_SQL = """')
+    schema_end = arb_db_src.index('"""', schema_start)
+    arb_schema_sql = arb_db_src[schema_start:schema_end]
+    with sqlite3.connect(str(arb_db)) as aconn:
+        aconn.executescript(arb_schema_sql)
+        aconn.execute(
+            "INSERT INTO bots_state VALUES ('poly_arb', 2000.0, 1900.00, 2000.0, 1999.35, 1, NULL, '2026-12-24T10:00:00Z')"
+        )
+        aconn.execute(
+            """
+            INSERT INTO positions (
+                bot_id, arb_group_id, arb_group_key, strategy_kind, leg_index, legs_total,
+                event_slug, event_title, condition_id, question, outcome, side, token_id,
+                end_date, shares, entry_vwap, effective_price, fee_rate, fee_exponent,
+                model_prob, edge_at_entry, cost_usd, fee_usd, status, opened_at
+            ) VALUES (
+                'poly_arb', 'grp1', 'NEGRISK:millennium', 'NEGRISK_BASKET', 1, 5,
+                'millennium', 'Millennium AI', '0xca', 'Millennium solutions = 2', '2', 'YES', 'tok_arb_1',
+                '2026-12-31T23:59:00Z', 198.70, 0.50, 0.50, 0.01, 1.0,
+                1.0, 0.028, 99.35, 0.98, 'OPEN', '2026-12-20T02:35:17Z'
+            )
+            """
+        )
+        aconn.commit()
+    _create_bot_db(bonds_db, bot_id="poly_bonds", module_type="poly_bonds", initial_balance=2000.0, cash_usd=1462.73)
+    _create_bot_db(trackers_db, bot_id="poly_trackers", module_type="poly_trackers", initial_balance=2000.0, cash_usd=1730.80)
+
+    specs = [
+        ("poly_copy", "Копитрейдер", "poly_copy", copy_db),
+        ("poly_weather", "Погода v2", "poly_weather", weather_db),
+        ("poly_crypto", "Крипто-опционы", "poly_crypto", crypto_db),
+        ("poly_sport", "Спорт-Value", "poly_sport", sport_db),
+        ("poly_arb", "Арбитраж", "poly_arb", arb_db),
+        ("poly_bonds", "Пост-фактум", "poly_bonds", bonds_db),
+        ("poly_trackers", "Трекеры", "poly_trackers", trackers_db),
+    ]
+    bots_cfg = [
+        {
+            "id": bid,
+            "env": "paper",
+            "name": name,
+            "module_type": mtype,
+            "accent_color": "#38bdf8",
+            "db_path": str(dbp),
+            "container_name": f"sim_{bid}",
+            "enabled": True,
+        }
+        for bid, name, mtype, dbp in specs
+    ]
+
+    snap = hub_collector.collect_snapshot(bots_cfg, no_network=True, hidden_bots=hidden_csv)
+    visible_ids = [b["id"] for b in snap["bots"]]
+    assert visible_ids == ["poly_copy", "poly_sport", "poly_arb"]
+    assert snap["summary"]["total_bots"] == 3
+    assert snap["summary"]["active_bots"] == 3
+    assert snap["summary"]["initial_balance_usd"] == 6000.0
+
+    # Exact $0.00 match with sum of the 3 visible Paper DBs:
+    # poly_copy (3016.81+759.15=3775.96) + poly_sport (2246.09) + poly_arb (1900.00+99.35=1999.35) = 8021.40
+    expected_fact = round(3775.96 + 2246.09 + 1999.35, 2)
+    assert snap["summary"]["realized_equity_usd"] == expected_fact
+    assert snap["summary"]["mtm_equity_usd"] == round(sum(b["metrics"]["mtm_equity_usd"] for b in snap["bots"]), 2)
+    assert set(seg["id"] for seg in snap["summary"]["allocation"]) == {"poly_copy", "poly_sport", "poly_arb"}
+    assert all(p["bot_id"] in {"poly_copy", "poly_sport", "poly_arb"} for p in snap["open_positions"])
+
+    # Live contour: live_poly_copy stays visible, live_poly_weather stays hidden
+    assert is_bot_hidden({"id": "live_poly_copy", "module_type": "poly_copy"}, hidden) is False
+    assert is_bot_hidden({"id": "live_poly_weather", "module_type": "poly_weather"}, hidden) is True
+

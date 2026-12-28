@@ -607,6 +607,7 @@ class PolyCopyBot:
         self._in_flight_market_buys: dict[str, int] = {}
         self._in_flight_market_usd: dict[str, float] = {}
         self._in_flight_event_usd: dict[str, float] = {}
+        self._in_flight_whale_event_counts: dict[tuple[str, str], int] = {}
         self._last_buy_monotonic: dict[tuple[str, str], float] = {}
         self._whale_cap_log_state: dict[tuple[str, str], tuple[float, int]] = {}
         self._mtm_bid_cache: dict[str, tuple[float, float]] = {}
@@ -639,6 +640,7 @@ class PolyCopyBot:
         self._reconcile_pos_drift_ticks: int = 0
         self._reconcile_pos_drift_recheck_sec: float = 90.0
         self._reconcile_pos_drift_tol_usd: float = 0.50
+        self._reconcile_recent_resolve_window_sec: float = 900.0
         self._last_redeem_manual_sell_detected: bool = False
         self._last_redeem_anomalous_detected: bool = False
         self._wallet_labels: dict[str, str] = {}
@@ -818,7 +820,8 @@ class PolyCopyBot:
         logger.info(
             "Инициализировано состояние бота %s [mode=%s, proxy=%s]: cash=$%.2f, peak=$%.2f, active=%s, wallets=%d, "
             "sizing=%s, trade_size_pct=%.1f%%, %s, max_buys_per_mkt=%dx, dedup=%.0fs, max_open_per_whale=%d, "
-            "price=[$%.2f,$%.2f], neg_slip=-%.0f%%, max_spread=%.0f%%, event_cap=%.0f%%, mm_win=%.0fs, conviction=%s, "
+            "price=[$%.2f,$%.2f], neg_slip=-%.0f%%, max_spread=%.0f%%, event_cap=%.0f%%, "
+            "max_pos_per_whale_event=%d, mm_win=%.0fs, conviction=%s, "
             "poll=%.1fs (step=%.2fs), reaction_delay=%.1fs",
             state.bot_id,
             self.cfg.execution_mode,
@@ -838,6 +841,7 @@ class PolyCopyBot:
             self.cfg.max_negative_slippage_pct * 100.0,
             self.cfg.max_relative_spread_pct * 100.0,
             self.cfg.max_event_exposure_pct * 100.0,
+            self.cfg.max_positions_per_whale_per_event,
             self.cfg.mm_window_sec,
             "on" if self.cfg.enable_whale_conviction_sizing else "off",
             self.cfg.poll_interval_sec,
@@ -1327,6 +1331,7 @@ class PolyCopyBot:
                 self.cfg.max_total_open_pct = reloaded.max_total_open_pct
                 self.cfg.min_cash_reserve_pct = reloaded.min_cash_reserve_pct
                 self.cfg.max_event_exposure_pct = reloaded.max_event_exposure_pct
+                self.cfg.max_positions_per_whale_per_event = reloaded.max_positions_per_whale_per_event
                 self.cfg.min_whale_price = reloaded.min_whale_price
                 self.cfg.max_whale_price = reloaded.max_whale_price
                 self.cfg.max_days_to_resolution = reloaded.max_days_to_resolution
@@ -1672,6 +1677,48 @@ class PolyCopyBot:
                         exc,
                     )
         return normalize_event_slug(slug), nrm
+
+    async def _check_whale_event_cap(
+        self,
+        source_wallet: str,
+        event_slug: str,
+        neg_risk_market_id: str,
+        *,
+        include_in_flight: bool = True,
+    ) -> tuple[bool, str]:
+        """Enforce max OPEN positions per (single whale, canonical event_slug / negRiskMarketID).
+
+        Preserves cross-whale `event_cap` (e.g. 7%) when two distinct whales independently
+        bet on the same match, while preventing a single whale from doubling down across
+        correlated markets of the same match (e.g. ML + Spread or O/U 226.5 + O/U 229.5).
+        """
+        limit = int(getattr(self.cfg, "max_positions_per_whale_per_event", 0) or 0)
+        if limit <= 0:
+            return True, "disabled"
+        keys = self._event_keys(event_slug, neg_risk_market_id)
+        if not keys:
+            return True, "no_event_key"
+
+        wallet_norm = (source_wallet or "").strip().lower()
+        db_cnt = await self.db.get_whale_event_open_count(
+            self.cfg.bot_id,
+            wallet_norm,
+            event_slug=event_slug,
+            neg_risk_market_id=neg_risk_market_id,
+        )
+        pending_cnt = (
+            max((self._in_flight_whale_event_counts.get((wallet_norm, k), 0) for k in keys), default=0)
+            if include_in_flight
+            else 0
+        )
+        total_cnt = db_cnt + pending_cnt
+        if total_cnt >= limit:
+            ev_label = (normalize_event_slug(event_slug) or neg_risk_market_id)[:48]
+            return (
+                False,
+                f"whale_event_cap ({ev_label}: open={db_cnt}+in_flight={pending_cnt} >= {limit})",
+            )
+        return True, "ok"
 
     async def _check_event_cap(
         self,
@@ -2180,6 +2227,39 @@ class PolyCopyBot:
             )
             return
 
+        wev_ok, wev_reason = await self._check_whale_event_cap(
+            wallet.address,
+            event_slug,
+            neg_risk_market_id,
+            include_in_flight=True,
+        )
+        if not wev_ok:
+            inserted = await self.db.record_skip(
+                bot_id=self.cfg.bot_id,
+                action="SKIP_WHALE_EVENT_CAP",
+                source_wallet=wallet.address,
+                tx_hash=tx_hash,
+                market_question=question,
+                token_id=token_id,
+                outcome=outcome,
+                wallet_price=wallet_price,
+                sim_price=None,
+                slippage_pct=None,
+                size_usd=whale_usdc,
+                note=wev_reason,
+            )
+            if inserted:
+                logger.info(
+                    "SKIP_WHALE_EVENT_CAP [%s] %s (%s) @ $%.4f ($%.0f): %s",
+                    wallet.label,
+                    question[:50],
+                    outcome,
+                    wallet_price,
+                    whale_usdc,
+                    wev_reason,
+                )
+            return
+
         ev_ok, ev_reason, capped_order_usd = await self._check_event_cap(
             event_slug,
             neg_risk_market_id,
@@ -2226,6 +2306,8 @@ class PolyCopyBot:
         )
         for ek in ev_keys:
             self._in_flight_event_usd[ek] = self._in_flight_event_usd.get(ek, 0.0) + reserved_usd
+            wek = (wallet.address.lower(), ek)
+            self._in_flight_whale_event_counts[wek] = self._in_flight_whale_event_counts.get(wek, 0) + 1
         delay_txt = (
             f"ждём {self.cfg.reaction_delay_sec:.1f} сек..."
             if self.cfg.reaction_delay_sec > 0.0
@@ -2337,6 +2419,36 @@ class PolyCopyBot:
                 return
 
             order_usd = sizing.order_usd
+            wev_ok_pre, wev_reason_pre = await self._check_whale_event_cap(
+                wallet.address,
+                event_slug,
+                neg_risk_market_id,
+                include_in_flight=False,
+            )
+            if not wev_ok_pre:
+                await self.db.record_skip(
+                    bot_id=self.cfg.bot_id,
+                    action="SKIP_WHALE_EVENT_CAP",
+                    source_wallet=wallet.address,
+                    tx_hash=tx_hash,
+                    market_question=question,
+                    token_id=token_id,
+                    outcome=outcome,
+                    wallet_price=wallet_price,
+                    sim_price=None,
+                    slippage_pct=None,
+                    size_usd=order_usd,
+                    note=f"post_delay_{wev_reason_pre}",
+                )
+                logger.info(
+                    "SKIP_WHALE_EVENT_CAP (после задержки) [%s] %s (%s): %s",
+                    wallet.label,
+                    question[:50],
+                    outcome,
+                    wev_reason_pre,
+                )
+                return
+
             ev_ok_pre, ev_reason_pre, trimmed_order_usd = await self._check_event_cap(
                 event_slug,
                 neg_risk_market_id,
@@ -2641,6 +2753,36 @@ class PolyCopyBot:
                     )
                     return
 
+                wev_ok2, wev_reason2 = await self._check_whale_event_cap(
+                    wallet.address,
+                    event_slug,
+                    neg_risk_market_id,
+                    include_in_flight=False,
+                )
+                if not wev_ok2:
+                    await self.db.record_skip(
+                        bot_id=self.cfg.bot_id,
+                        action="SKIP_WHALE_EVENT_CAP",
+                        source_wallet=wallet.address,
+                        tx_hash=tx_hash,
+                        market_question=question,
+                        token_id=token_id,
+                        outcome=outcome,
+                        wallet_price=wallet_price,
+                        sim_price=sim.vwap_price,
+                        slippage_pct=sim.slippage_pct,
+                        size_usd=order_usd,
+                        note=f"post_delay_{wev_reason2}",
+                    )
+                    logger.info(
+                        "SKIP_WHALE_EVENT_CAP (после задержки) [%s] %s (%s): %s",
+                        wallet.label,
+                        question[:50],
+                        outcome,
+                        wev_reason2,
+                    )
+                    return
+
                 ev_ok, ev_reason, _ = await self._check_event_cap(
                     event_slug,
                     neg_risk_market_id,
@@ -2904,6 +3046,7 @@ class PolyCopyBot:
                         event_slug=event_slug,
                         neg_risk_market_id=neg_risk_market_id,
                         max_event_exposure_usd=sizing.max_event_exposure_usd,
+                        max_positions_per_whale_per_event=self.cfg.max_positions_per_whale_per_event,
                         deduct_fee_from_cash=False,
                     )
                     return True, c_ok, c_cash, r_act, r_rsn
@@ -2990,6 +3133,12 @@ class PolyCopyBot:
                         self._in_flight_event_usd.pop(ek, None)
                     else:
                         self._in_flight_event_usd[ek] = rem_ev
+                    wek = (wallet.address.lower(), ek)
+                    rem_wev = self._in_flight_whale_event_counts.get(wek, 0) - 1
+                    if rem_wev <= 0:
+                        self._in_flight_whale_event_counts.pop(wek, None)
+                    else:
+                        self._in_flight_whale_event_counts[wek] = rem_wev
 
     # ------------------------------------------------------------------
     # SELL Signal Handling
@@ -4265,14 +4414,15 @@ class PolyCopyBot:
         def _partition_onchain(
             rows: list[dict[str, Any]],
             db_open_tokens: set[str],
-        ) -> tuple[dict[str, dict[str, Any]], set[str], float]:
+        ) -> tuple[dict[str, dict[str, Any]], set[str], float, list[dict[str, Any]]]:
             active: dict[str, dict[str, Any]] = {}
             redeemable_toks: set[str] = set()
+            redeemable_counted_rows: list[dict[str, Any]] = []
             redeem_val = 0.0
             for p in rows:
                 if not isinstance(p, dict):
                     continue
-                tok = str(p.get("token_id") or "").strip()
+                tok = str(p.get("token_id") or p.get("asset") or p.get("asset_id") or "").strip()
                 sz = float(p.get("current_size") or 0.0)
                 is_red = bool(p.get("redeemable", False)) or str(p.get("status") or "").upper() == "REDEEMABLE"
                 if is_red:
@@ -4284,10 +4434,11 @@ class PolyCopyBot:
                         val = float(p.get("current_value") or 0.0)
                         if val > 0.0:
                             redeem_val += val
+                            redeemable_counted_rows.append(p)
                     continue
                 if tok and sz >= dust_floor:
                     active[tok] = p
-            return active, redeemable_toks, round(redeem_val, 6)
+            return active, redeemable_toks, round(redeem_val, 6), redeemable_counted_rows
 
         def _recompute_metrics(
             pusd_val: float,
@@ -4299,13 +4450,14 @@ class PolyCopyBot:
             dict[str, dict[str, Any]],
             set[str],
             float,
+            list[dict[str, Any]],
             list[Position],
             list[Position],
             float,
             float,
         ]:
             by_tok = {p.token_id: p for p in open_rows}
-            active_map, red_toks, red_usd = _partition_onchain(rows, set(by_tok.keys()))
+            active_map, red_toks, red_usd, red_counted_rows = _partition_onchain(rows, set(by_tok.keys()))
             missing = [p for p in open_rows if p.token_id not in active_map and p.shares >= dust_floor]
             vanished = [p for p in missing if p.token_id not in red_toks]
             open_cost = sum(p.cost_usd for p in open_rows)
@@ -4315,13 +4467,14 @@ class PolyCopyBot:
                 eq_est * float(self.cfg.reconcile_cash_drift_pct),
             )
             r_drift = (pusd_val + red_usd) - st.cash_usd
-            return by_tok, active_map, red_toks, red_usd, missing, vanished, d_limit, r_drift
+            return by_tok, active_map, red_toks, red_usd, red_counted_rows, missing, vanished, d_limit, r_drift
 
         (
             db_by_tok,
             onchain_active,
             _redeemable_toks,
             redeemable_usd,
+            redeemable_counted_rows,
             missing_onchain,
             vanished_onchain,
             drift_limit,
@@ -4346,6 +4499,7 @@ class PolyCopyBot:
                     onchain_active,
                     _redeemable_toks,
                     redeemable_usd,
+                    redeemable_counted_rows,
                     missing_onchain,
                     vanished_onchain,
                     drift_limit,
@@ -4375,6 +4529,7 @@ class PolyCopyBot:
                         onchain_active,
                         _redeemable_toks,
                         redeemable_usd,
+                        redeemable_counted_rows,
                         missing_onchain,
                         vanished_onchain,
                         drift_limit,
@@ -4436,11 +4591,130 @@ class PolyCopyBot:
         missing_shares_max_payout = round(sum(float(p.shares) for p in missing_onchain), 6)
         pos_drift_tol = float(getattr(self, "_reconcile_pos_drift_tol_usd", 0.50))
         debounce_ticks = max(1, int(getattr(self, "_reconcile_pos_drift_debounce_ticks", 2)))
+
+        # Incident 2026-12-26 fix: extend explainable positive drift coverage beyond `missing_onchain`
+        # to cover `redeemable > 0` races:
+        #   (a) DB OPEN positions matching counted redeemable rows (by token_id or condition_id), AND
+        #   (b) DB positions JUST resolved via RESOLVE within the recent window whose stale
+        #       `redeemable=True` entry still lingers in Data API `/v2/positions` right after AutoRedeem
+        #       already credited `pUSD` (avoiding Tick-1 false Kill-Switch from double-counting `pUSD + red`).
+        open_explainable_by_id: dict[int, Position] = {p.id: p for p in missing_onchain}
+        redeemable_open_matched_count = 0
+        stale_redeemable_closed_cap_usd = 0.0
+        stale_redeemable_closed_count = 0
+
+        if cash_drift_exceeded and raw_drift > 0.0 and redeemable_usd > 0.0 and redeemable_counted_rows:
+            red_tok_vals: dict[str, float] = {}
+            red_cid_vals: dict[str, float] = {}
+            for r in redeemable_counted_rows:
+                val = float(r.get("current_value") or 0.0)
+                if val <= 0.0:
+                    continue
+                rtok = str(r.get("token_id") or r.get("asset") or r.get("asset_id") or "").strip()
+                rcid = str(r.get("condition_id") or r.get("conditionId") or "").strip().lower()
+                if rtok:
+                    red_tok_vals[rtok] = red_tok_vals.get(rtok, 0.0) + val
+                if rcid:
+                    red_cid_vals[rcid] = red_cid_vals.get(rcid, 0.0) + val
+
+            # (a) Match OPEN DB positions corresponding to counted `redeemable > 0` rows
+            for p in db_open:
+                if p.shares < dust_floor or p.id in open_explainable_by_id:
+                    continue
+                p_cid = (p.condition_id or "").strip().lower()
+                if (p.token_id and p.token_id in red_tok_vals) or (p_cid and p_cid in red_cid_vals):
+                    open_explainable_by_id[p.id] = p
+                    redeemable_open_matched_count += 1
+
+            # (b) Match recently RESOLVE-closed DB positions whose stale `redeemable=True` row
+            #     still sits in `/v2/positions` cache while AutoRedeem already paid into `pUSD`
+            if red_tok_vals or red_cid_vals:
+                now_epoch = time.time()
+                recent_win_sec = max(
+                    60.0, float(getattr(self, "_reconcile_recent_resolve_window_sec", 900.0))
+                )
+                clauses: list[str] = []
+                params: list[Any] = [self.cfg.bot_id]
+                if red_tok_vals:
+                    placeholders = ",".join("?" for _ in red_tok_vals)
+                    clauses.append(f"token_id IN ({placeholders})")
+                    params.extend(red_tok_vals.keys())
+                if red_cid_vals:
+                    placeholders = ",".join("?" for _ in red_cid_vals)
+                    clauses.append(f"LOWER(condition_id) IN ({placeholders})")
+                    params.extend(red_cid_vals.keys())
+                cur_recent = await self.db.conn.execute(
+                    f"""
+                    SELECT id, token_id, condition_id, shares, closed_at
+                      FROM positions
+                     WHERE bot_id = ?
+                       AND status = 'CLOSED'
+                       AND closed_at IS NOT NULL
+                       AND ({' OR '.join(clauses)})
+                     ORDER BY id DESC
+                    """,
+                    tuple(params),
+                )
+                recent_rows = await cur_recent.fetchall()
+                seen_closed_ids: set[int] = set()
+                for row in recent_rows:
+                    cid_id = int(row["id"])
+                    if cid_id in seen_closed_ids:
+                        continue
+                    closed_ts = _parse_utc_epoch(row["closed_at"])
+                    if closed_ts is None or (now_epoch - closed_ts) > recent_win_sec or (closed_ts - now_epoch) > 60.0:
+                        continue
+                    rtok = str(row["token_id"] or "").strip()
+                    rcid = str(row["condition_id"] or "").strip().lower()
+                    c_shares = float(row["shares"] or 0.0)
+                    if c_shares < dust_floor:
+                        continue
+                    # Confirm position was closed by RESOLVE (never an external manual SELL!)
+                    cur_res = await self.db.conn.execute(
+                        """
+                        SELECT timestamp
+                          FROM trades_log
+                         WHERE bot_id = ?
+                           AND action = 'RESOLVE'
+                           AND token_id = ?
+                         ORDER BY id DESC
+                         LIMIT 1
+                        """,
+                        (self.cfg.bot_id, rtok),
+                    )
+                    res_row = await cur_res.fetchone()
+                    if res_row is None:
+                        continue
+                    res_ts = _parse_utc_epoch(res_row["timestamp"])
+                    if res_ts is None or (now_epoch - res_ts) > recent_win_sec:
+                        continue
+                    matched_red_val = red_tok_vals.get(rtok, 0.0)
+                    if matched_red_val <= 0.0 and rcid:
+                        matched_red_val = red_cid_vals.get(rcid, 0.0)
+                    if matched_red_val <= 0.0:
+                        continue
+                    seen_closed_ids.add(cid_id)
+                    stale_redeemable_closed_cap_usd += min(c_shares, matched_red_val)
+                    stale_redeemable_closed_count += 1
+                stale_redeemable_closed_cap_usd = round(stale_redeemable_closed_cap_usd, 6)
+
+        open_explainable_shares = round(sum(float(p.shares) for p in open_explainable_by_id.values()), 6)
+        explainable_shares_max_payout = round(open_explainable_shares + stale_redeemable_closed_cap_usd, 6)
+        explainable_position_count = len(open_explainable_by_id) + stale_redeemable_closed_count
+
+        # Guard: a recently CLOSED position can only explain stale `redeemable_usd`, never excess `clob_pusd > DB_cash`
+        pusd_excess_usd = max(0.0, clob_pusd - state.cash_usd)
+        pusd_excess_explained = (pusd_excess_usd <= drift_limit + 1e-9) or (
+            len(open_explainable_by_id) > 0
+            and pusd_excess_usd <= open_explainable_shares + pos_drift_tol + 1e-9
+        )
+
         explainable_positive_drift = (
             cash_drift_exceeded
             and raw_drift > 0.0
-            and len(missing_onchain) > 0
-            and raw_drift <= missing_shares_max_payout + pos_drift_tol + 1e-9
+            and explainable_position_count > 0
+            and raw_drift <= explainable_shares_max_payout + pos_drift_tol + 1e-9
+            and pusd_excess_explained
             and not ghost_positions
             and not unresolved_pending
             and accounting_ok
@@ -4459,6 +4733,9 @@ class PolyCopyBot:
             "db_open_count": len(db_open),
             "missing_onchain_count": len(missing_onchain),
             "missing_shares_max_payout_usd": missing_shares_max_payout,
+            "redeemable_open_matched_count": redeemable_open_matched_count,
+            "stale_redeemable_closed_count": stale_redeemable_closed_count,
+            "explainable_shares_max_payout_usd": explainable_shares_max_payout,
             "ghost_positions": ghost_positions,
             "unresolved_pending": len(unresolved_pending),
             "redeem_resolved_count": redeem_resolved_count,
@@ -4470,8 +4747,9 @@ class PolyCopyBot:
 
         if problems:
             detail = "; ".join(problems)
-            # 2-tick anti-debounce strictly for explainable positive AutoRedeem drift:
-            # Polymarket on-chain AutoRedeem can credit pUSD 60-90s before CLOB winner / Data API REDEEM index.
+            # 2-tick anti-debounce strictly for explainable positive AutoRedeem / redeemable drift:
+            # Polymarket on-chain AutoRedeem can credit pUSD (or leave stale redeemable>0) 60-90s
+            # around CLOB winner / Data API /v2/positions sync.
             # Negative drift, unexplained surplus, ghosts, manual SELL, or accounting mismatch ALWAYS trip immediately!
             if explainable_positive_drift and state.is_active:
                 self._reconcile_pos_drift_ticks += 1
@@ -4484,14 +4762,17 @@ class PolyCopyBot:
                     )
                     logger.warning(
                         "RECONCILE_POSITIVE_DRIFT_PENDING_RESOLVE [%s]: тик %d/%d — %s | "
-                        "missing_onchain=%d (max_payout=$%.2f) onchain_open=%d db_open=%d ghosts=0 accounting_ok=True "
+                        "missing_onchain=%d red_open=%d stale_red_closed=%d (max_payout=$%.2f) "
+                        "onchain_open=%d db_open=%d ghosts=0 accounting_ok=True "
                         "(ждём повторную сверку через %.0fs до подтверждения AutoRedeem/clob_winner)",
                         self.cfg.bot_id,
                         self._reconcile_pos_drift_ticks,
                         debounce_ticks,
                         detail,
                         len(missing_onchain),
-                        missing_shares_max_payout,
+                        redeemable_open_matched_count,
+                        stale_redeemable_closed_count,
+                        explainable_shares_max_payout,
                         len(onchain_active),
                         len(db_open),
                         recheck_sec,

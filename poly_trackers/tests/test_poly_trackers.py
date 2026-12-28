@@ -857,3 +857,42 @@ def test_anti_correlation_blocks_double_prob_buckets_and_post_tp_cooldown_blocks
     asyncio.run(_run())
 
 
+def test_shelf_pause_skips_scanning_and_preserves_pause_reason(tmp_path: Path) -> None:
+    """SHELF pause: is_active=0 makes 0 XTracker scans, 0 entries, and never overwrites SHELF pause_reason."""
+
+    async def _run() -> None:
+        cfg = TrackersConfig(db_path=str(tmp_path / "shelf_trackers.db"))
+        db = TrackersDB(cfg.db_path)
+        await db.connect(initial_balance_usd=2000.0)
+        shelf_reason = "SHELF: control audit 2026-12-24 (negative EV)"
+        await db.set_bot_active(False, shelf_reason)
+        # Simulate passive drawdown below max_drawdown_pct while SHELFed
+        await db.conn.execute(
+            "UPDATE bots_state SET cash_usd = 1600.0, peak_equity_usd = 2000.0 WHERE bot_id = ?",
+            (cfg.bot_id,),
+        )
+        await db.conn.commit()
+
+        client = _FakeTrackersClient(trackings=[], details={}, posts_by_handle={}, events_by_slug={}, books_initial={})
+        called = {"trackings": 0}
+
+        async def _fail_fetch():
+            called["trackings"] += 1
+            raise AssertionError("fetch_active_trackings must not run while SHELF paused")
+
+        client.fetch_active_trackings = _fail_fetch  # type: ignore[method-assign]
+        engine = TrackersEngine(config=cfg, db=db, client=client, sleep_fn=_noop_sleep)
+        summary = await engine.run_cycle()
+
+        assert called["trackings"] == 0
+        assert summary["entries_opened"] == 0
+        assert summary["equity_usd"] == 1600.0
+        st = await db.get_bot_state()
+        assert int(st["is_active"]) == 0
+        assert st["pause_reason"] == shelf_reason
+        await db.close()
+
+    asyncio.run(_run())
+
+
+
