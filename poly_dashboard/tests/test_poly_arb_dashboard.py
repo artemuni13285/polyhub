@@ -207,6 +207,7 @@ def test_production_registry_visibility_4_paper_and_1_live(monkeypatch: pytest.M
         "poly_arb",
         "poly_bonds",
         "poly_trackers",
+        "poly_maker",
     ]
     assert [b["id"] for b in live_bots] == ["live_poly_copy"]
 

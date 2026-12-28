@@ -463,6 +463,77 @@ export interface TrackerSnapshotItem {
   bucket_evals?: TrackerBucketEval[];
 }
 
+export interface MakerSummaryMetrics {
+  accrued_today_usd: number;
+  daily_min_payout_usd: number;
+  total_paid_rewards_usd: number;
+  total_burned_rewards_usd: number;
+  total_adverse_pnl_usd: number;
+  total_merge_pnl_usd: number;
+  circuit_breaker_hits: number;
+  est_daily_usd: number;
+  est_monthly_pct: number;
+  active_slots: number;
+  quoting_slots: number;
+  ws_connected: boolean;
+  ws_messages_total: number;
+  last_tick_at?: string | null;
+}
+
+export interface MakerMarketSlot {
+  slot_index: number;
+  condition_id: string;
+  event_slug: string;
+  event_title: string;
+  question: string;
+  tier: 'TIER_A' | 'TIER_B' | string;
+  yes_token_id: string;
+  no_token_id: string;
+  end_date: string;
+  tick_size: number;
+  rewards_min_size: number;
+  rewards_max_spread: number;
+  daily_pool_usd: number;
+  slot_capital_usd: number;
+  midpoint: number;
+  best_bid: number;
+  best_ask: number;
+  spread_usd: number;
+  our_yes_bid: number;
+  our_no_bid: number;
+  our_yes_shares: number;
+  our_no_shares: number;
+  inv_yes_shares: number;
+  inv_yes_cost_usd: number;
+  inv_no_shares: number;
+  inv_no_cost_usd: number;
+  comp_usd_in_zone: number;
+  q_our: number;
+  q_comp: number;
+  est_daily_reward_usd: number;
+  max_1h_jump_72h: number;
+  jumps_ge_2c_72h: number;
+  status: 'QUOTING' | 'COOLDOWN' | 'UNLOADING' | 'PAUSED' | string;
+  status_reason: string;
+  cooldown_until?: string | null;
+  updated_at: string;
+}
+
+export interface MakerDailyRewardItem {
+  utc_date: string;
+  accrued_usd: number;
+  paid_usd: number;
+  burned_usd: number;
+  adverse_pnl_usd: number;
+  merge_pnl_usd: number;
+  ticks_total: number;
+  ticks_quoting: number;
+  ticks_zero: number;
+  circuit_breaker_hits: number;
+  status: 'ACCRUING' | 'PAID' | 'BURNED' | 'ZERO' | string;
+  settled_at?: string | null;
+}
+
 export interface ArchivedBotSummary {
   id: string;
   name: string;
@@ -487,7 +558,7 @@ export interface BotData {
   name: string;
   subtitle: string;
   strategy_type: string;
-  module_type: 'poly_copy' | 'poly_weather' | 'poly_crypto' | 'poly_sport' | 'poly_arb' | 'poly_bonds' | 'poly_trackers' | 'poly_news' | string;
+  module_type: 'poly_copy' | 'poly_weather' | 'poly_crypto' | 'poly_sport' | 'poly_arb' | 'poly_bonds' | 'poly_trackers' | 'poly_maker' | 'poly_news' | string;
   icon: string;
   accent_color: string;
   db_path: string;

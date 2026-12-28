@@ -106,6 +106,14 @@ export interface MobileStrings {
     trackersEventsShort: string;
     trackersStaleShort: string;
     trackersTpShort: string;
+    makerSummary: string;
+    makerTodayShort: string;
+    makerPaidShort: string;
+    makerAdverseShort: string;
+    makerMergeShort: string;
+    makerCbShort: string;
+    makerSlotsTitle: string;
+    makerDailyTitle: string;
     vertexToday: string;
   };
   deals: {
@@ -284,6 +292,14 @@ const RU_MOBILE: MobileStrings = {
     trackersEventsShort: 'Окон live',
     trackersStaleShort: 'Фильтр / край',
     trackersTpShort: 'Модельный TP',
+    makerSummary: 'Мейкер · Liquidity Rewards (s = 0.50v)',
+    makerTodayShort: 'Сегодня / $1',
+    makerPaidShort: 'Выплачено',
+    makerAdverseShort: 'Adverse PnL',
+    makerMergeShort: 'Merge PnL',
+    makerCbShort: 'CB-стопы',
+    makerSlotsTitle: '5 активных рынков',
+    makerDailyTitle: 'Дневные выплаты (UTC)',
     vertexToday: 'Vertex AI сегодня',
   },
   deals: {
@@ -474,6 +490,14 @@ const EN_MOBILE: MobileStrings = {
     trackersEventsShort: 'Live windows',
     trackersStaleShort: 'Stale / edge',
     trackersTpShort: 'Model TP',
+    makerSummary: 'Maker Rewards (s = 0.50v)',
+    makerTodayShort: 'Today / $1',
+    makerPaidShort: 'Paid Total',
+    makerAdverseShort: 'Adverse PnL',
+    makerMergeShort: 'Merge PnL',
+    makerCbShort: 'CB Hits',
+    makerSlotsTitle: '5 Active Markets',
+    makerDailyTitle: 'Daily Rewards (UTC)',
     vertexToday: 'Vertex AI today',
   },
   deals: {

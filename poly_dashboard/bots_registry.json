@@ -126,6 +126,23 @@
       }
     },
     {
+      "id": "poly_maker",
+      "env": "paper",
+      "name": "Мейкер",
+      "subtitle": "Ликвидность и награды 0% fee",
+      "strategy_type": "Maker Rewards",
+      "module_type": "poly_maker",
+      "icon": "layers",
+      "accent_color": "#06b6d4",
+      "db_path": "/root/sim_bots/data/sim_maker.db",
+      "container_name": "sim_poly_maker",
+      "enabled": true,
+      "archived": false,
+      "extra_files": {
+        "config_path": "/root/sim_bots/poly_maker/config.json"
+      }
+    },
+    {
       "id": "poly_news",
       "env": "paper",
       "name": "Снайпер новостей",

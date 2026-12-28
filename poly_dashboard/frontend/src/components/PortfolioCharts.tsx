@@ -1347,6 +1347,9 @@ function getStrategyPalette(bot: BotData): { start: string; mid: string; end: st
   if (bot.module_type === 'poly_trackers' || bot.id === 'poly_trackers') {
     return { start: '#db2777', mid: '#ec4899', end: '#f472b6' };
   }
+  if (bot.module_type === 'poly_maker' || bot.id === 'poly_maker') {
+    return { start: '#0891b2', mid: '#06b6d4', end: '#22d3ee' };
+  }
   if (bot.module_type === 'poly_news' || bot.id === 'poly_news') {
     return { start: '#7c3aed', mid: '#8b5cf6', end: '#c084fc' };
   }

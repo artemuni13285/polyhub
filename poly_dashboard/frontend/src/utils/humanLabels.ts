@@ -18,6 +18,16 @@ export function humanActionLabel(action: string | null | undefined, t: Translati
       return m.bondDisputeStop;
     case 'TRACKER_TP':
       return m.trackerTp;
+    case 'REWARD_PAYOUT':
+      return m.makerRewardPayout;
+    case 'REWARD_BURNED_BELOW_MIN':
+      return m.makerRewardBurned;
+    case 'MERGE':
+      return m.makerMerge;
+    case 'ADVERSE_UNLOAD':
+      return m.makerAdverseUnload;
+    case 'CIRCUIT_BREAKER':
+      return m.makerCircuitBreaker;
     case 'SELL':
       return m.sell;
     case 'SKIP_SPREAD':
@@ -206,7 +216,7 @@ export function humanizeEventNote(
     return { summary, techDetails: raw || null };
   }
 
-  if (a === 'TAKE_PROFIT' || a === 'ARB_EARLY_EXIT' || a === 'BOND_EARLY_EXIT' || a === 'TRACKER_TP') {
+  if (a === 'TAKE_PROFIT' || a === 'ARB_EARLY_EXIT' || a === 'BOND_EARLY_EXIT' || a === 'TRACKER_TP' || a === 'REWARD_PAYOUT' || a === 'MERGE') {
     return { summary: t.actions.noteTakeProfit, techDetails: raw || null };
   }
   if (a === 'BOND_DISPUTE_STOP') {

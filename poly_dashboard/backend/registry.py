@@ -204,6 +204,10 @@ class BotRegistry:
                     "description": "Трекеры (Детерминированные счётчики XTracker + модель Negative Binomial с почасовым профилем ET и байесовским shrinkage: bots_state, positions, tracker_snapshots, trades_log, skipped_signals)",
                 },
                 {
+                    "type": "poly_maker",
+                    "description": "Мейкер (Пессимистичный Paper-симулятор Polymarket Liquidity Rewards s=0.50v Equal-Share, WS L2, CTF Merge и Circuit Breaker: bots_state, positions, maker_markets, maker_reward_ticks, maker_daily_rewards, trades_log, skipped_signals)",
+                },
+                {
                     "type": "poly_news",
                     "description": "Новостной AI-снайпер — архивный шаблон (bots_state, positions, signals_log, seen_articles, feeds.json)",
                 },

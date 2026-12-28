@@ -107,7 +107,7 @@ export const OverviewScreen: React.FC<OverviewScreenProps> = ({
         : bots.length === 3
           ? 'grid grid-cols-1 md:grid-cols-3 gap-5'
           : bots.length === 4
-            ? 'grid grid-cols-1 md:grid-cols-2 min-[1720px]:grid-cols-4 gap-5'
+            ? 'grid grid-cols-1 md:grid-cols-2 gap-5'
             : 'grid grid-cols-1 md:grid-cols-2 min-[1720px]:grid-cols-3 gap-5';
 
   // Strictly separated financial metrics (Fact vs Floating vs Max Potential) — scoped to MICRO_LIVE when hybrid

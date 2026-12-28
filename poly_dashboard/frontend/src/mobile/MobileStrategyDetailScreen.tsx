@@ -26,6 +26,9 @@ import type {
   ContourEnv,
   CryptoAssetExposure,
   DashboardSnapshot,
+  MakerDailyRewardItem,
+  MakerMarketSlot,
+  MakerSummaryMetrics,
   SkipSummaryItem,
   StationBiasPayload,
   TrackerSnapshotItem,
@@ -787,6 +790,9 @@ export const MobileStrategyDetailScreen: React.FC<MobileStrategyDetailScreenProp
   const bondVerifs = (bot.details?.bond_verifications || []) as BondVerificationItem[];
   const bondScanSummary = (bot.details?.last_scan_summary || {}) as Record<string, any>;
   const trackerSnapshots = (bot.details?.tracker_snapshots || []) as TrackerSnapshotItem[];
+  const makerSummary = (bot.details?.maker_summary || {}) as Partial<MakerSummaryMetrics>;
+  const makerMarkets = (bot.details?.maker_markets || []) as MakerMarketSlot[];
+  const makerDailyRewards = (bot.details?.maker_daily_rewards || []) as MakerDailyRewardItem[];
 
   return (
     <div data-testid={`mobile-strategy-detail-${bot.id}`} className="space-y-3.5">
@@ -1468,6 +1474,102 @@ export const MobileStrategyDetailScreen: React.FC<MobileStrategyDetailScreenProp
                         </div>
                       );
                     })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {bot.module_type === 'poly_maker' && (
+            <div data-testid="mobile-maker-metrics" className="space-y-3 tabular-nums">
+              <div className="m-card-sm p-4 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs font-bold">{ms.strategy.makerSummary}</div>
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-500">
+                    {fmtUsd(Number(makerSummary.est_daily_usd ?? 0))}/d · {Number(makerSummary.est_monthly_pct ?? 0).toFixed(1)}%/m
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2 text-xs">
+                  <div className="m-tile p-2.5">
+                    <div className="text-[10px] m-text-muted">{ms.strategy.makerTodayShort}</div>
+                    <div className="font-bold mt-0.5 text-cyan-500">
+                      ${Number(makerSummary.accrued_today_usd ?? 0).toFixed(3)}
+                    </div>
+                  </div>
+                  <div className="m-tile p-2.5">
+                    <div className="text-[10px] m-text-muted">{ms.strategy.makerPaidShort}</div>
+                    <div className="font-bold mt-0.5 m-text-pos">
+                      {fmtUsd(Number(makerSummary.total_paid_rewards_usd ?? 0))}
+                    </div>
+                  </div>
+                  <div className="m-tile p-2.5">
+                    <div className="text-[10px] m-text-muted">{ms.strategy.makerCbShort}</div>
+                    <div className="font-bold mt-0.5">
+                      {fmtInt(Number(makerSummary.circuit_breaker_hits ?? 0))}
+                    </div>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-2 text-xs">
+                  <div className="m-tile p-2.5">
+                    <div className="text-[10px] m-text-muted">{ms.strategy.makerAdverseShort}</div>
+                    <div className={`font-bold mt-0.5 ${Number(makerSummary.total_adverse_pnl_usd ?? 0) < 0 ? 'm-text-neg' : ''}`}>
+                      {fmtSignedUsd(Number(makerSummary.total_adverse_pnl_usd ?? 0))}
+                    </div>
+                  </div>
+                  <div className="m-tile p-2.5">
+                    <div className="text-[10px] m-text-muted">{ms.strategy.makerMergeShort}</div>
+                    <div className={`font-bold mt-0.5 ${Number(makerSummary.total_merge_pnl_usd ?? 0) > 0 ? 'm-text-pos' : ''}`}>
+                      {fmtSignedUsd(Number(makerSummary.total_merge_pnl_usd ?? 0))}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {makerMarkets.length > 0 && (
+                <div className="m-card-sm p-4 space-y-2">
+                  <div className="text-xs font-bold">{ms.strategy.makerSlotsTitle}</div>
+                  <div className="space-y-2">
+                    {makerMarkets.map((mk) => (
+                      <div key={mk.condition_id} className="m-tile p-2.5 text-xs space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-bold text-cyan-500">
+                            {mk.tier === 'TIER_A' ? 'Tier-A' : 'Tier-B'} · {mk.status}
+                          </span>
+                          <span className="font-bold text-cyan-500">{fmtUsd(mk.est_daily_reward_usd)}/d</span>
+                        </div>
+                        <div className="line-clamp-1 font-medium">{mk.question}</div>
+                        <div className="flex items-center justify-between gap-2 text-[10.5px] m-text-muted">
+                          <span>
+                            Mid {fmtPrice(mk.midpoint)} · {fmtInt(mk.our_yes_shares)}/{fmtInt(mk.our_no_shares)} sh (min {fmtInt(mk.rewards_min_size)})
+                          </span>
+                          <span className="shrink-0">
+                            Inv {fmtUsd((mk.inv_yes_cost_usd || 0) + (mk.inv_no_cost_usd || 0))}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {makerDailyRewards.length > 0 && (
+                <div className="m-card-sm p-4 space-y-2">
+                  <div className="text-xs font-bold">{ms.strategy.makerDailyTitle}</div>
+                  <div className="space-y-1.5">
+                    {makerDailyRewards.slice(0, 7).map((dr) => (
+                      <div key={dr.utc_date} className="m-tile px-3 py-2 flex items-center justify-between text-xs">
+                        <div>
+                          <div className="font-semibold">{dr.utc_date}</div>
+                          <div className="text-[10px] m-text-muted">{dr.status}</div>
+                        </div>
+                        <div className="text-right">
+                          <div className="font-bold text-cyan-500">${dr.accrued_usd.toFixed(4)}</div>
+                          <div className="text-[10px] m-text-muted">
+                            {dr.status === 'PAID' ? fmtUsd(dr.paid_usd) : dr.status === 'BURNED' ? 'burned' : 'accruing'}
+                          </div>
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 </div>
               )}

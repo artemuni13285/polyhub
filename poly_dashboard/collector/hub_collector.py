@@ -169,6 +169,23 @@ DEFAULT_BOTS: list[dict[str, Any]] = [
         },
     },
     {
+        "id": "poly_maker",
+        "env": "paper",
+        "name": "Мейкер",
+        "subtitle": "Ликвидность и награды 0% fee",
+        "strategy_type": "Maker Rewards",
+        "module_type": "poly_maker",
+        "icon": "layers",
+        "accent_color": "#06b6d4",
+        "db_path": "/root/sim_bots/data/sim_maker.db",
+        "container_name": "sim_poly_maker",
+        "enabled": True,
+        "archived": False,
+        "extra_files": {
+            "config_path": "/root/sim_bots/poly_maker/config.json",
+        },
+    },
+    {
         "id": "poly_news",
         "name": "Снайпер новостей",
         "subtitle": "RSS-триггеры + Vertex AI Stage 1 & Скептик с Grounding",
@@ -1437,9 +1454,10 @@ def collect_docker_containers() -> list[dict[str, Any]]:
         "sim_poly_arb": 4,
         "sim_poly_bonds": 5,
         "sim_poly_trackers": 6,
-        "poly_tg_hub": 7,
-        "sim_poly_news": 8,
-        "n8n": 9,
+        "sim_poly_maker": 7,
+        "poly_tg_hub": 8,
+        "sim_poly_news": 9,
+        "n8n": 10,
     }
     result.sort(key=lambda c: (priority.get(c["name"], 99), -safe_float(c.get("mem_used_mb"), 0.0), c["name"]))
     return result
@@ -1502,16 +1520,16 @@ def fetch_bot_daily_stats(
         f"""
         SELECT SUBSTR(timestamp, 1, 10) AS day,
                SUM(CASE WHEN action = 'BUY' THEN 1 ELSE 0 END) AS buys,
-               SUM(CASE WHEN action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT', 'ARB_EARLY_EXIT', 'BOND_EARLY_EXIT', 'BOND_DISPUTE_STOP', 'TRACKER_TP') THEN 1 ELSE 0 END) AS closes,
-               SUM(CASE WHEN action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT', 'ARB_EARLY_EXIT', 'BOND_EARLY_EXIT', 'BOND_DISPUTE_STOP', 'TRACKER_TP') AND pnl_usd > 0.004 THEN 1 ELSE 0 END) AS wins,
-               SUM(CASE WHEN action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT', 'ARB_EARLY_EXIT', 'BOND_EARLY_EXIT', 'BOND_DISPUTE_STOP', 'TRACKER_TP') AND pnl_usd < -0.004 THEN 1 ELSE 0 END) AS losses,
+               SUM(CASE WHEN action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT', 'ARB_EARLY_EXIT', 'BOND_EARLY_EXIT', 'BOND_DISPUTE_STOP', 'TRACKER_TP', 'REWARD_PAYOUT', 'MERGE', 'ADVERSE_UNLOAD') THEN 1 ELSE 0 END) AS closes,
+               SUM(CASE WHEN action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT', 'ARB_EARLY_EXIT', 'BOND_EARLY_EXIT', 'BOND_DISPUTE_STOP', 'TRACKER_TP', 'REWARD_PAYOUT', 'MERGE', 'ADVERSE_UNLOAD') AND pnl_usd > 0.004 THEN 1 ELSE 0 END) AS wins,
+               SUM(CASE WHEN action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT', 'ARB_EARLY_EXIT', 'BOND_EARLY_EXIT', 'BOND_DISPUTE_STOP', 'TRACKER_TP', 'REWARD_PAYOUT', 'MERGE', 'ADVERSE_UNLOAD') AND pnl_usd < -0.004 THEN 1 ELSE 0 END) AS losses,
                SUM(CASE WHEN action LIKE 'SKIP_%' THEN 1 ELSE 0 END) AS skips,
-               COALESCE(SUM(CASE WHEN action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT', 'ARB_EARLY_EXIT', 'BOND_EARLY_EXIT', 'BOND_DISPUTE_STOP', 'TRACKER_TP') THEN pnl_usd ELSE 0.0 END), 0.0) AS realized_pnl_usd,
+               COALESCE(SUM(CASE WHEN action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT', 'ARB_EARLY_EXIT', 'BOND_EARLY_EXIT', 'BOND_DISPUTE_STOP', 'TRACKER_TP', 'REWARD_PAYOUT', 'MERGE', 'ADVERSE_UNLOAD') THEN pnl_usd ELSE 0.0 END), 0.0) AS realized_pnl_usd,
                COALESCE(SUM(CASE WHEN action = 'BUY' THEN size_usd ELSE 0.0 END), 0.0) AS buy_volume_usd,
                COALESCE(
                    SUM(
                        CASE
-                           WHEN action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT', 'ARB_EARLY_EXIT', 'BOND_EARLY_EXIT', 'BOND_DISPUTE_STOP', 'TRACKER_TP') THEN
+                           WHEN action IN ('SELL', 'RESOLVE', 'TAKE_PROFIT', 'ARB_EARLY_EXIT', 'BOND_EARLY_EXIT', 'BOND_DISPUTE_STOP', 'TRACKER_TP', 'REWARD_PAYOUT', 'MERGE', 'ADVERSE_UNLOAD') THEN
                                CASE
                                    WHEN COALESCE(size_usd, 0.0) > COALESCE(fee_usd, 0.0)
                                    THEN COALESCE(size_usd, 0.0) - COALESCE(fee_usd, 0.0)
@@ -3903,6 +3921,361 @@ def collect_poly_trackers(
     return payload, open_positions, unified_events
 
 
+def collect_poly_maker(
+    bot_cfg: dict[str, Any],
+    containers_by_name: dict[str, dict[str, Any]],
+    now_utc: datetime | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Read-only collector for sim_poly_maker (Polymarket Liquidity Rewards Shadow/Paper simulator)."""
+    bot_id = bot_cfg["id"]
+    db_path = bot_cfg["db_path"]
+    now_ref = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    today_utc = now_ref.strftime("%Y-%m-%d")
+
+    conn = open_sqlite_ro(db_path)
+    try:
+        state_row = conn.execute("SELECT * FROM bots_state WHERE bot_id = ? LIMIT 1", (bot_id,)).fetchone()
+        if state_row is None:
+            state_row = conn.execute("SELECT * FROM bots_state LIMIT 1").fetchone()
+        state = dict(state_row) if state_row else {}
+
+        tbls = get_table_names(conn)
+        bot_meta: dict[str, str] = {}
+        if "bot_meta" in tbls:
+            meta_cols = get_table_columns(conn, "bot_meta")
+            if "meta_key" in meta_cols:
+                for r in conn.execute("SELECT meta_key, meta_value FROM bot_meta WHERE bot_id = ?", (bot_id,)).fetchall():
+                    bot_meta[str(r["meta_key"])] = str(r["meta_value"])
+            elif "key" in meta_cols:
+                for r in conn.execute("SELECT key, value FROM bot_meta").fetchall():
+                    bot_meta[str(r["key"])] = str(r["value"])
+
+        last_scan_summary: dict[str, Any] = {}
+        if bot_meta.get("last_scan_summary_json"):
+            try:
+                parsed = json.loads(bot_meta["last_scan_summary_json"])
+                if isinstance(parsed, dict):
+                    last_scan_summary = parsed
+            except Exception:
+                pass
+
+        last_tick_summary: dict[str, Any] = {}
+        if bot_meta.get("last_tick_summary_json"):
+            try:
+                parsed = json.loads(bot_meta["last_tick_summary_json"])
+                if isinstance(parsed, dict):
+                    last_tick_summary = parsed
+            except Exception:
+                pass
+
+        # Active 5 maker market slots
+        maker_markets: list[dict[str, Any]] = []
+        if "maker_markets" in tbls:
+            for r in conn.execute("SELECT * FROM maker_markets ORDER BY slot_index ASC").fetchall():
+                d = dict(r)
+                maker_markets.append(
+                    {
+                        "slot_index": safe_int(d.get("slot_index")),
+                        "condition_id": str(d.get("condition_id") or ""),
+                        "event_slug": str(d.get("event_slug") or ""),
+                        "event_title": str(d.get("event_title") or ""),
+                        "question": str(d.get("question") or ""),
+                        "tier": str(d.get("tier") or "TIER_A"),
+                        "yes_token_id": str(d.get("yes_token_id") or ""),
+                        "no_token_id": str(d.get("no_token_id") or ""),
+                        "end_date": str(d.get("end_date") or ""),
+                        "tick_size": safe_float(d.get("tick_size"), 0.01),
+                        "rewards_min_size": safe_float(d.get("rewards_min_size"), 100.0),
+                        "rewards_max_spread": round(safe_float(d.get("rewards_max_spread"), 0.045), 4),
+                        "daily_pool_usd": round(safe_float(d.get("daily_pool_usd")), 2),
+                        "slot_capital_usd": round(safe_float(d.get("slot_capital_usd"), 1000.0), 2),
+                        "midpoint": round(safe_float(d.get("midpoint")), 4),
+                        "best_bid": round(safe_float(d.get("best_bid")), 4),
+                        "best_ask": round(safe_float(d.get("best_ask")), 4),
+                        "spread_usd": round(safe_float(d.get("spread_usd")), 4),
+                        "our_yes_bid": round(safe_float(d.get("our_yes_bid")), 4),
+                        "our_no_bid": round(safe_float(d.get("our_no_bid")), 4),
+                        "our_yes_shares": safe_int(d.get("our_yes_shares")),
+                        "our_no_shares": safe_int(d.get("our_no_shares")),
+                        "inv_yes_shares": round(safe_float(d.get("inv_yes_shares")), 2),
+                        "inv_yes_cost_usd": round(safe_float(d.get("inv_yes_cost_usd")), 2),
+                        "inv_no_shares": round(safe_float(d.get("inv_no_shares")), 2),
+                        "inv_no_cost_usd": round(safe_float(d.get("inv_no_cost_usd")), 2),
+                        "comp_usd_in_zone": round(safe_float(d.get("comp_usd_in_zone")), 2),
+                        "q_our": round(safe_float(d.get("q_our")), 2),
+                        "q_comp": round(safe_float(d.get("q_comp")), 2),
+                        "est_daily_reward_usd": round(safe_float(d.get("est_daily_reward_usd")), 2),
+                        "max_1h_jump_72h": round(safe_float(d.get("max_1h_jump_72h")), 4),
+                        "jumps_ge_2c_72h": safe_int(d.get("jumps_ge_2c_72h")),
+                        "status": str(d.get("status") or "QUOTING"),
+                        "status_reason": str(d.get("status_reason") or ""),
+                        "cooldown_until": d.get("cooldown_until"),
+                        "updated_at": str(d.get("updated_at") or ""),
+                    }
+                )
+
+        # Daily rewards journal
+        daily_rewards: list[dict[str, Any]] = []
+        accrued_today_usd = 0.0
+        total_paid_rewards_usd = 0.0
+        total_burned_rewards_usd = 0.0
+        total_adverse_pnl_usd = 0.0
+        total_merge_pnl_usd = 0.0
+        total_cb_hits = 0
+        if "maker_daily_rewards" in tbls:
+            for r in conn.execute("SELECT * FROM maker_daily_rewards ORDER BY utc_date DESC LIMIT 60").fetchall():
+                d = dict(r)
+                dt_key = str(d.get("utc_date") or "")
+                accr = round(safe_float(d.get("accrued_usd")), 4)
+                paid = round(safe_float(d.get("paid_usd")), 4)
+                burn = round(safe_float(d.get("burned_usd")), 4)
+                adv = round(safe_float(d.get("adverse_pnl_usd")), 4)
+                mrg = round(safe_float(d.get("merge_pnl_usd")), 4)
+                cbh = safe_int(d.get("circuit_breaker_hits"))
+                if dt_key == today_utc:
+                    accrued_today_usd = accr
+                total_paid_rewards_usd += paid
+                total_burned_rewards_usd += burn
+                total_adverse_pnl_usd += adv
+                total_merge_pnl_usd += mrg
+                total_cb_hits += cbh
+                daily_rewards.append(
+                    {
+                        "utc_date": dt_key,
+                        "accrued_usd": round(accr, 4),
+                        "paid_usd": round(paid, 2),
+                        "burned_usd": round(burn, 4),
+                        "adverse_pnl_usd": round(adv, 2),
+                        "merge_pnl_usd": round(mrg, 2),
+                        "ticks_total": safe_int(d.get("ticks_total")),
+                        "ticks_quoting": safe_int(d.get("ticks_quoting")),
+                        "ticks_zero": safe_int(d.get("ticks_zero")),
+                        "circuit_breaker_hits": cbh,
+                        "status": str(d.get("status") or "ACCRUING"),
+                        "settled_at": d.get("settled_at"),
+                    }
+                )
+
+        # Open & closed inventory positions
+        pos_rows = (
+            conn.execute(
+                "SELECT * FROM positions WHERE bot_id = ? ORDER BY opened_at DESC, id DESC", (bot_id,)
+            ).fetchall()
+            if "positions" in tbls
+            else []
+        )
+        open_positions: list[dict[str, Any]] = []
+        closed_positions: list[dict[str, Any]] = []
+        for r in pos_rows:
+            d = dict(r)
+            shares = safe_float(d.get("shares"))
+            cost = safe_float(d.get("cost_usd"))
+            entry_vwap = safe_float(d.get("entry_vwap"))
+            end_date = str(d.get("end_date") or "")
+            question = str(d.get("question") or "")
+            item = {
+                "id": d["id"],
+                "bot_id": bot_id,
+                "bot_name": bot_cfg["name"],
+                "bot_color": bot_cfg["accent_color"],
+                "condition_id": d.get("condition_id", ""),
+                "event_slug": d.get("event_slug", ""),
+                "event_title": str(d.get("event_title") or ""),
+                "tier": str(d.get("tier") or "TIER_A"),
+                "question": question,
+                "market_label": question or str(d.get("event_slug") or "-"),
+                "outcome": str(d.get("outcome") or d.get("side") or "YES"),
+                "side": str(d.get("side") or d.get("outcome") or "YES"),
+                "token_id": d.get("token_id", ""),
+                "entry_vwap": round(entry_vwap, 4),
+                "shares": round(shares, 4),
+                "cost_usd": round(cost, 2),
+                "fee_usd": round(safe_float(d.get("fee_usd")), 4),
+                "end_date": end_date,
+                "opened_at": d.get("opened_at"),
+                "closed_at": d.get("closed_at"),
+                "status": d.get("status", "OPEN"),
+                "close_reason": d.get("close_reason"),
+                "settlement_price": d.get("settlement_price"),
+                "payout_usd": round(safe_float(d.get("payout_usd")), 2) if d.get("payout_usd") is not None else None,
+                "realized_pnl_usd": round(safe_float(d.get("realized_pnl_usd")), 2)
+                if d.get("realized_pnl_usd") is not None
+                else None,
+                "win_potential": calc_win_potential(shares, cost),
+                "settlement": calc_db_end_date_settlement(end_date, now_utc=now_utc),
+            }
+            if str(d.get("status") or "").upper() == "OPEN":
+                open_positions.append(item)
+            else:
+                closed_positions.append(item)
+
+        enrich_closed_positions_from_trades_log(conn, bot_id, closed_positions, log_table="trades_log")
+
+        # Action counts & fees
+        action_counts: dict[str, int] = {}
+        total_fees = 0.0
+        if "trades_log" in tbls:
+            for r in conn.execute(
+                "SELECT action, COUNT(*) AS cnt FROM trades_log WHERE bot_id = ? GROUP BY action", (bot_id,)
+            ).fetchall():
+                action_counts[str(r["action"])] = safe_int(r["cnt"])
+            fee_row = conn.execute(
+                "SELECT COALESCE(SUM(fee_usd), 0.0) AS f FROM trades_log WHERE bot_id = ?", (bot_id,)
+            ).fetchone()
+            total_fees = safe_float(fee_row["f"]) if fee_row else 0.0
+
+        # Skip funnel
+        skip_counts: dict[str, int] = {}
+        recent_skips: list[dict[str, Any]] = []
+        if "skipped_signals" in tbls:
+            for r in conn.execute(
+                "SELECT reason, COUNT(*) AS cnt FROM skipped_signals GROUP BY reason ORDER BY cnt DESC"
+            ).fetchall():
+                rc = str(r["reason"] or "SKIP_OTHER")
+                cnt = safe_int(r["cnt"])
+                skip_counts[rc] = cnt
+                action_counts[rc] = action_counts.get(rc, 0) + cnt
+            for r in conn.execute("SELECT * FROM skipped_signals ORDER BY timestamp DESC, id DESC LIMIT 80").fetchall():
+                recent_skips.append(dict(r))
+
+        total_skips = sum(skip_counts.values())
+        skip_summary = [
+            {
+                "action": act,
+                "count": cnt,
+                "pct": round((cnt / total_skips) * 100.0, 1) if total_skips > 0 else 0.0,
+            }
+            for act, cnt in sorted(skip_counts.items(), key=lambda kv: kv[1], reverse=True)
+        ]
+
+        daily_stats = fetch_bot_daily_stats(conn, bot_id, log_table="trades_log")
+        realized_ev_rows = (
+            conn.execute(
+                """
+                SELECT timestamp, pnl_usd FROM trades_log
+                 WHERE bot_id = ?
+                   AND action IN ('REWARD_PAYOUT', 'MERGE', 'ADVERSE_UNLOAD', 'RESOLVE', 'SELL')
+                   AND pnl_usd IS NOT NULL
+                 ORDER BY timestamp ASC, id ASC
+                """,
+                (bot_id,),
+            ).fetchall()
+            if "trades_log" in tbls
+            else []
+        )
+        realized_events = [(str(r["timestamp"]), safe_float(r["pnl_usd"])) for r in realized_ev_rows]
+
+        merged_logs = fetch_split_trades_log(conn, bot_id, exec_limit=500, skip_limit=100, log_table="trades_log")
+        unified_events: list[dict[str, Any]] = []
+        for d in merged_logs:
+            unified_events.append(
+                {
+                    "id": f"{bot_id}:{d['id']}",
+                    "bot_id": bot_id,
+                    "bot_name": bot_cfg["name"],
+                    "bot_color": bot_cfg["accent_color"],
+                    "timestamp": d.get("timestamp", ""),
+                    "action": d.get("action", ""),
+                    "title": d.get("question") or d.get("event_slug") or "-",
+                    "subtitle": " · ".join(p for p in (str(d.get("tier") or ""), str(d.get("side") or "")) if p),
+                    "side": d.get("side") or "",
+                    "price": d.get("price"),
+                    "size_usd": d.get("size_usd"),
+                    "pnl_usd": d.get("pnl_usd"),
+                    "note": d.get("note") or "",
+                }
+            )
+        for sk in recent_skips[:60]:
+            unified_events.append(
+                {
+                    "id": f"{bot_id}:skip:{sk['id']}",
+                    "bot_id": bot_id,
+                    "bot_name": bot_cfg["name"],
+                    "bot_color": bot_cfg["accent_color"],
+                    "timestamp": sk.get("timestamp", ""),
+                    "action": str(sk.get("reason") or "SKIP_OTHER"),
+                    "title": str(sk.get("question") or sk.get("event_slug") or "-"),
+                    "subtitle": str(sk.get("tier") or ""),
+                    "side": "",
+                    "price": sk.get("midpoint"),
+                    "size_usd": None,
+                    "pnl_usd": None,
+                    "note": str(sk.get("details") or ""),
+                }
+            )
+        unified_events.sort(key=lambda e: str(e.get("timestamp") or ""), reverse=True)
+    finally:
+        conn.close()
+
+    init_bal = round(safe_float(state.get("initial_balance_usd"), 5000.0), 2)
+    est_daily_total = round(
+        sum(safe_float(m.get("est_daily_reward_usd")) for m in maker_markets if m.get("status") in ("QUOTING", "UNLOADING")),
+        2,
+    )
+    est_monthly_pct = round((est_daily_total * 30.0 / max(1.0, init_bal)) * 100.0, 2)
+
+    maker_summary = {
+        "accrued_today_usd": round(accrued_today_usd, 4),
+        "daily_min_payout_usd": 1.00,
+        "total_paid_rewards_usd": round(total_paid_rewards_usd, 2),
+        "total_burned_rewards_usd": round(total_burned_rewards_usd, 4),
+        "total_adverse_pnl_usd": round(total_adverse_pnl_usd, 2),
+        "total_merge_pnl_usd": round(total_merge_pnl_usd, 2),
+        "circuit_breaker_hits": total_cb_hits,
+        "est_daily_usd": est_daily_total,
+        "est_monthly_pct": est_monthly_pct,
+        "active_slots": len(maker_markets),
+        "quoting_slots": sum(1 for m in maker_markets if m.get("status") == "QUOTING"),
+        "ws_connected": bot_meta.get("ws_connected") == "1",
+        "ws_messages_total": safe_int(bot_meta.get("ws_messages_total")),
+        "last_tick_at": bot_meta.get("last_tick_at") or last_tick_summary.get("ts"),
+    }
+
+    container = containers_by_name.get(bot_cfg.get("container_name", ""), {})
+    payload = {
+        "id": bot_id,
+        "name": bot_cfg["name"],
+        "subtitle": bot_cfg.get("subtitle", ""),
+        "strategy_type": bot_cfg.get("strategy_type", "Maker Rewards"),
+        "module_type": "poly_maker",
+        "icon": bot_cfg.get("icon", "layers"),
+        "accent_color": bot_cfg.get("accent_color", "#06b6d4"),
+        "db_path": db_path,
+        "db_size_bytes": file_size_bytes(db_path),
+        "container_name": bot_cfg.get("container_name", ""),
+        "container": container,
+        "state": {
+            "initial_balance_usd": init_bal,
+            "cash_usd": round(safe_float(state.get("cash_usd"), init_bal), 2),
+            "peak_equity_usd": round(safe_float(state.get("peak_equity_usd"), init_bal), 2),
+            "daily_start_equity_usd": round(safe_float(state.get("daily_start_equity_usd"), init_bal), 2),
+            "is_active": bool(state.get("is_active", 0)),
+            "pause_reason": state.get("pause_reason"),
+            "updated_at": state.get("updated_at"),
+            "daily_reset_date": state.get("daily_reset_date") or bot_meta.get("daily_reset_date"),
+        },
+        "total_fees_usd": round(total_fees, 2),
+        "action_counts": action_counts,
+        "daily_stats": daily_stats,
+        "_realized_events": realized_events,
+        "open_positions": open_positions,
+        "closed_positions": closed_positions,
+        "details": {
+            "meta": bot_meta,
+            "accounting_ok": bot_meta.get("accounting_ok") != "0",
+            "maker_summary": maker_summary,
+            "maker_markets": maker_markets,
+            "maker_daily_rewards": daily_rewards,
+            "last_scan_summary": last_scan_summary,
+            "last_tick_summary": last_tick_summary,
+            "skip_summary": skip_summary,
+            "total_skips": total_skips,
+            "trades_log": merged_logs,
+        },
+    }
+    return payload, open_positions, unified_events
+
+
 def collect_archived_bot_summary(
     bot_cfg: dict[str, Any],
     containers_by_name: dict[str, dict[str, Any]],
@@ -4111,6 +4484,8 @@ def collect_snapshot(
                 b_payload, b_open, b_events = collect_poly_bonds(bcfg, containers_by_name, now_utc=now)
             elif mtype == "poly_trackers":
                 b_payload, b_open, b_events = collect_poly_trackers(bcfg, containers_by_name, now_utc=now)
+            elif mtype == "poly_maker":
+                b_payload, b_open, b_events = collect_poly_maker(bcfg, containers_by_name, now_utc=now)
             elif mtype == "poly_news":
                 b_payload, b_open, b_events = collect_poly_news(bcfg, containers_by_name, now_utc=now)
             else:

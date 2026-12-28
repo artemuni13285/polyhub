@@ -11,6 +11,7 @@ import {
   Code2,
   Copy,
   ExternalLink,
+  Layers,
   Pause,
   Play,
   Rss,
@@ -31,6 +32,9 @@ import type {
   ContourEnv,
   CryptoAssetExposure,
   DashboardSnapshot,
+  MakerDailyRewardItem,
+  MakerMarketSlot,
+  MakerSummaryMetrics,
   NewsSignalItem,
   PositionItem,
   RssFeedItem,
@@ -606,8 +610,11 @@ export const BotDetailScreen: React.FC<BotDetailScreenProps> = ({
           {bot.module_type === 'poly_trackers' && (
             <PolyTrackersModule bot={bot} nowMs={countdownNowMs} />
           )}
+          {bot.module_type === 'poly_maker' && (
+            <PolyMakerModule bot={bot} nowMs={countdownNowMs} />
+          )}
           {bot.module_type === 'poly_news' && <PolyNewsModule bot={bot} nowMs={countdownNowMs} />}
-          {!['poly_copy', 'poly_weather', 'poly_crypto', 'poly_sport', 'poly_arb', 'poly_bonds', 'poly_trackers', 'poly_news'].includes(
+          {!['poly_copy', 'poly_weather', 'poly_crypto', 'poly_sport', 'poly_arb', 'poly_bonds', 'poly_trackers', 'poly_maker', 'poly_news'].includes(
             bot.module_type
           ) && <GenericBotModule bot={bot} nowMs={countdownNowMs} />}
         </>
@@ -3853,6 +3860,320 @@ const PolyTrackersModule: React.FC<{ bot: BotData; nowMs: number }> = ({ bot, no
           </div>
         )}
       </section>
+    </div>
+  );
+};
+
+/* 2.11 POLY_MAKER MODULE (Polymarket Liquidity Rewards Shadow/Paper Simulator) */
+
+const PolyMakerModule: React.FC<{ bot: BotData; nowMs: number }> = ({ bot, nowMs }) => {
+  const { t } = useI18n();
+  const msum = (bot.details?.maker_summary || {}) as Partial<MakerSummaryMetrics>;
+  const markets: MakerMarketSlot[] = bot.details?.maker_markets || [];
+  const dailyRewards: MakerDailyRewardItem[] = bot.details?.maker_daily_rewards || [];
+  const openPos = bot.open_positions || [];
+
+  const accruedToday = Number(msum.accrued_today_usd ?? 0);
+  const minThreshold = Number(msum.daily_min_payout_usd ?? 1.0);
+  const thresholdPct = Math.min(100, Math.round((accruedToday / Math.max(0.01, minThreshold)) * 100));
+  const totalPaid = Number(msum.total_paid_rewards_usd ?? 0);
+  const totalBurned = Number(msum.total_burned_rewards_usd ?? 0);
+  const adversePnl = Number(msum.total_adverse_pnl_usd ?? 0);
+  const mergePnl = Number(msum.total_merge_pnl_usd ?? 0);
+  const cbHits = Number(msum.circuit_breaker_hits ?? 0);
+  const estDaily = Number(msum.est_daily_usd ?? 0);
+  const estMonthlyPct = Number(msum.est_monthly_pct ?? 0);
+  const wsConnected = Boolean(msum.ws_connected);
+
+  const statusBadge = (st: string) => {
+    const u = (st || '').toUpperCase();
+    if (u === 'QUOTING') {
+      return 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30';
+    }
+    if (u === 'UNLOADING') {
+      return 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30';
+    }
+    if (u === 'COOLDOWN') {
+      return 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30';
+    }
+    return 'bg-slate-500/15 text-slate-600 dark:text-slate-300 border border-slate-500/30';
+  };
+
+  return (
+    <div data-testid="poly-maker-module" className="space-y-6">
+      {/* 1. Maker Rewards KPI Cards */}
+      <section className="glass-card p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-xl bg-cyan-500/15 text-cyan-500 border border-cyan-500/25 flex items-center justify-center">
+              <Layers className="w-4 h-4" />
+            </div>
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">{t.botDetail.makerTitle}</h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">{t.botDetail.makerSubtitle}</p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 text-xs">
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-semibold ${
+                wsConnected
+                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
+                  : 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30'
+              }`}
+            >
+              <span className={`w-1.5 h-1.5 rounded-full ${wsConnected ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'}`} />
+              WS L2 {wsConnected ? 'LIVE' : 'REST'}
+            </span>
+            <span className="px-2.5 py-1 rounded-full font-semibold bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border border-cyan-500/30">
+              {fmtInt(msum.quoting_slots ?? 0)}/{fmtInt(msum.active_slots ?? markets.length)} QUOTING
+            </span>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3 tabular-nums">
+          <div className="rounded-xl p-3.5 bg-slate-50 dark:bg-slate-900/50 border border-slate-200/70 dark:border-slate-800">
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">{t.botDetail.makerAccruedTodayLabel}</div>
+            <div className="text-base font-bold mt-1 text-cyan-600 dark:text-cyan-400">
+              ${accruedToday.toFixed(4)}
+            </div>
+            <div className="mt-1.5 h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+              <div
+                className={`h-full rounded-full ${accruedToday >= minThreshold ? 'bg-emerald-500' : 'bg-cyan-500'}`}
+                style={{ width: `${thresholdPct}%` }}
+              />
+            </div>
+            <div className="text-[10px] text-slate-500 mt-1">
+              {thresholdPct}% / ${minThreshold.toFixed(2)}
+            </div>
+          </div>
+
+          <div className="rounded-xl p-3.5 bg-slate-50 dark:bg-slate-900/50 border border-slate-200/70 dark:border-slate-800">
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">{t.botDetail.makerTotalPaidLabel}</div>
+            <div className="text-base font-bold mt-1 text-emerald-600 dark:text-emerald-400">
+              {fmtUsd(totalPaid)}
+            </div>
+            {totalBurned > 0 && (
+              <div className="text-[10px] text-amber-600 dark:text-amber-400 mt-1">
+                burned: ${totalBurned.toFixed(2)}
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-xl p-3.5 bg-slate-50 dark:bg-slate-900/50 border border-slate-200/70 dark:border-slate-800">
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">{t.botDetail.makerAdversePnlLabel}</div>
+            <div className={`text-base font-bold mt-1 ${pnlColorClass(adversePnl)}`}>
+              {fmtSignedUsd(adversePnl)}
+            </div>
+          </div>
+
+          <div className="rounded-xl p-3.5 bg-slate-50 dark:bg-slate-900/50 border border-slate-200/70 dark:border-slate-800">
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">{t.botDetail.makerMergePnlLabel}</div>
+            <div className={`text-base font-bold mt-1 ${pnlColorClass(mergePnl)}`}>
+              {fmtSignedUsd(mergePnl)}
+            </div>
+          </div>
+
+          <div className="rounded-xl p-3.5 bg-slate-50 dark:bg-slate-900/50 border border-slate-200/70 dark:border-slate-800">
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">{t.botDetail.makerCircuitBreakerLabel}</div>
+            <div className={`text-base font-bold mt-1 ${cbHits > 0 ? 'text-rose-500' : 'text-slate-800 dark:text-slate-200'}`}>
+              {fmtInt(cbHits)}
+            </div>
+          </div>
+
+          <div className="rounded-xl p-3.5 bg-slate-50 dark:bg-slate-900/50 border border-slate-200/70 dark:border-slate-800">
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">{t.botDetail.makerEstYieldLabel}</div>
+            <div className="text-base font-bold mt-1 text-cyan-600 dark:text-cyan-400">
+              {fmtUsd(estDaily)}/d
+            </div>
+            <div className="text-[10px] text-slate-500 mt-1">~{estMonthlyPct.toFixed(2)}%/mo</div>
+          </div>
+        </div>
+      </section>
+
+      {/* 2. Compact 5 Active Markets Table */}
+      <section className="glass-card overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200/80 dark:border-slate-800">
+          <h3 className="text-sm font-bold text-slate-900 dark:text-white">{t.botDetail.makerMarketsTitle}</h3>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">{t.botDetail.makerMarketsSubtitle}</p>
+        </div>
+
+        {markets.length === 0 ? (
+          <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">{t.botDetail.makerNoMarkets}</div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs tabular-nums">
+              <thead>
+                <tr className="border-b border-slate-200/80 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-900/40">
+                  <th className="py-2.5 px-4 text-left">{t.botDetail.makerColMarket}</th>
+                  <th className="py-2.5 px-3 text-left">{t.botDetail.makerColTier}</th>
+                  <th className="py-2.5 px-3 text-right">{t.botDetail.makerColMid}</th>
+                  <th className="py-2.5 px-3 text-right">{t.botDetail.makerColQuotes}</th>
+                  <th className="py-2.5 px-3 text-right">{t.botDetail.makerColInventory}</th>
+                  <th className="py-2.5 px-3 text-right">{t.botDetail.makerColEstDay}</th>
+                  <th className="py-2.5 px-4 text-right">{t.botDetail.makerColStatus}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200/60 dark:divide-slate-800/70">
+                {markets.map((m) => {
+                  const invTotalCost = (m.inv_yes_cost_usd || 0) + (m.inv_no_cost_usd || 0);
+                  const yesAskEquiv = m.our_no_bid > 0 ? Math.max(0, 1 - m.our_no_bid) : 0;
+                  return (
+                    <tr key={m.condition_id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
+                      <td className="py-3 px-4 max-w-[300px]">
+                        <div className="font-semibold text-slate-900 dark:text-white line-clamp-1">{m.question}</div>
+                        <div className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          v={(m.rewards_max_spread * 100).toFixed(1)}c · pool {fmtUsd(m.daily_pool_usd)}/d · comp {fmtUsd(m.comp_usd_in_zone)} · 72h max {(m.max_1h_jump_72h * 100).toFixed(1)}c
+                        </div>
+                      </td>
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <span
+                          className={`px-2 py-0.5 rounded-md text-[10.5px] font-bold ${
+                            m.tier === 'TIER_A'
+                              ? 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border border-cyan-500/30'
+                              : 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-500/30'
+                          }`}
+                        >
+                          {m.tier === 'TIER_A' ? 'Tier-A' : 'Tier-B'}
+                        </span>
+                      </td>
+                      <td className="py-3 px-3 text-right whitespace-nowrap font-semibold">
+                        {fmtPrice(m.midpoint)}
+                        <div className="text-[10px] text-slate-500 font-normal">
+                          spr {(m.spread_usd * 100).toFixed(1)}c
+                        </div>
+                      </td>
+                      <td className="py-3 px-3 text-right whitespace-nowrap">
+                        <div className="font-semibold text-slate-900 dark:text-white">
+                          {m.our_yes_bid > 0 ? fmtPrice(m.our_yes_bid) : '—'} / {yesAskEquiv > 0 ? fmtPrice(yesAskEquiv) : '—'}
+                        </div>
+                        <div className="text-[10px] text-slate-500">
+                          {fmtInt(m.our_yes_shares)}/{fmtInt(m.our_no_shares)} sh (min {fmtInt(m.rewards_min_size)})
+                        </div>
+                      </td>
+                      <td className="py-3 px-3 text-right whitespace-nowrap">
+                        {invTotalCost > 0.01 ? (
+                          <div>
+                            <div className="font-semibold text-amber-600 dark:text-amber-400">{fmtUsd(invTotalCost)}</div>
+                            <div className="text-[10px] text-slate-500">
+                              Y:{m.inv_yes_shares.toFixed(0)} · N:{m.inv_no_shares.toFixed(0)}
+                            </div>
+                          </div>
+                        ) : (
+                          <span className="text-slate-400">$0.00</span>
+                        )}
+                      </td>
+                      <td className="py-3 px-3 text-right whitespace-nowrap font-bold text-cyan-600 dark:text-cyan-400">
+                        {fmtUsd(m.est_daily_reward_usd)}/d
+                      </td>
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <span className={`px-2 py-0.5 rounded-md text-[10.5px] font-bold ${statusBadge(m.status)}`}>
+                          {m.status}
+                        </span>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* 3. Daily Reward Settlement Log (`maker_daily_rewards`) */}
+      <section className="glass-card overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200/80 dark:border-slate-800">
+          <h3 className="text-sm font-bold text-slate-900 dark:text-white">{t.botDetail.makerDailyTitle}</h3>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">{t.botDetail.makerDailySubtitle}</p>
+        </div>
+
+        {dailyRewards.length === 0 ? (
+          <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">{t.botDetail.makerNoDaily}</div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs tabular-nums">
+              <thead>
+                <tr className="border-b border-slate-200/80 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-900/40">
+                  <th className="py-2.5 px-4 text-left">{t.botDetail.makerColDate}</th>
+                  <th className="py-2.5 px-3 text-right">{t.botDetail.makerColAccrued}</th>
+                  <th className="py-2.5 px-3 text-right">{t.botDetail.makerColPaidBurned}</th>
+                  <th className="py-2.5 px-3 text-right">{t.botDetail.makerColAdverseMerge}</th>
+                  <th className="py-2.5 px-3 text-right">{t.botDetail.makerColCbHits}</th>
+                  <th className="py-2.5 px-4 text-right">{t.botDetail.makerColStatus}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200/60 dark:divide-slate-800/70">
+                {dailyRewards.slice(0, 14).map((dr) => (
+                  <tr key={dr.utc_date} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
+                    <td className="py-2.5 px-4 font-semibold text-slate-900 dark:text-white">
+                      {dr.utc_date}
+                      <span className="ml-2 text-[10px] font-normal text-slate-500">
+                        ({fmtInt(dr.ticks_quoting)}/{fmtInt(dr.ticks_total)} ticks)
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-semibold text-cyan-600 dark:text-cyan-400">
+                      ${dr.accrued_usd.toFixed(4)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right">
+                      {dr.status === 'PAID' ? (
+                        <span className="font-bold text-emerald-600 dark:text-emerald-400">{fmtUsd(dr.paid_usd)}</span>
+                      ) : dr.status === 'BURNED' ? (
+                        <span className="font-semibold text-amber-600 dark:text-amber-400">
+                          -$0 ({dr.burned_usd.toFixed(2)} burned)
+                        </span>
+                      ) : (
+                        <span className="text-slate-400">—</span>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-3 text-right">
+                      <span className={pnlColorClass(dr.adverse_pnl_usd)}>{fmtSignedUsd(dr.adverse_pnl_usd)}</span>
+                      <span className="mx-1 text-slate-400">/</span>
+                      <span className={pnlColorClass(dr.merge_pnl_usd)}>{fmtSignedUsd(dr.merge_pnl_usd)}</span>
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-semibold">{fmtInt(dr.circuit_breaker_hits)}</td>
+                    <td className="py-2.5 px-4 text-right">
+                      <span
+                        className={`px-2 py-0.5 rounded-md text-[10.5px] font-bold ${
+                          dr.status === 'PAID'
+                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
+                            : dr.status === 'BURNED'
+                              ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30'
+                              : 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border border-cyan-500/30'
+                        }`}
+                      >
+                        {dr.status}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {openPos.length > 0 && (
+        <section className="glass-card p-5 space-y-3">
+          <div className="text-sm font-bold text-slate-900 dark:text-white">
+            {t.botDetail.makerColInventory} ({fmtInt(openPos.length)})
+          </div>
+          <div className="space-y-2 text-xs">
+            {openPos.map((p) => (
+              <div
+                key={`${p.id}-${nowMs > 0 ? 'open' : 'o'}`}
+                className="flex items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900/50 border border-slate-200/70 dark:border-slate-800"
+              >
+                <div className="min-w-0">
+                  <div className="font-semibold text-slate-900 dark:text-white truncate">{p.market_label}</div>
+                  <div className="text-[11px] text-slate-500">
+                    {p.outcome} · {p.shares.toFixed(1)} sh @ {fmtPrice(p.entry_vwap)}
+                  </div>
+                </div>
+                <div className="text-right font-semibold whitespace-nowrap">{fmtUsd(p.cost_usd)}</div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
     </div>
   );
 };

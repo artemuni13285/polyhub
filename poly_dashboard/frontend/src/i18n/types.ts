@@ -56,6 +56,7 @@ export interface TranslationDict {
     poly_arb: { name: string; tag: string; subtitle: string };
     poly_bonds: { name: string; tag: string; subtitle: string };
     poly_trackers: { name: string; tag: string; subtitle: string };
+    poly_maker: { name: string; tag: string; subtitle: string };
     poly_news: { name: string; tag: string; subtitle: string };
     generic: { tag: string };
   };
@@ -412,6 +413,33 @@ export interface TranslationDict {
     trackersPosTitle: string;
     trackersPosSubtitle: string;
     trackersColBucketEdge: string;
+    // Maker Rewards (Мейкер)
+    makerTitle: string;
+    makerSubtitle: string;
+    makerAccruedTodayLabel: string;
+    makerTotalPaidLabel: string;
+    makerAdversePnlLabel: string;
+    makerMergePnlLabel: string;
+    makerCircuitBreakerLabel: string;
+    makerEstYieldLabel: string;
+    makerMarketsTitle: string;
+    makerMarketsSubtitle: string;
+    makerNoMarkets: string;
+    makerColMarket: string;
+    makerColTier: string;
+    makerColMid: string;
+    makerColQuotes: string;
+    makerColInventory: string;
+    makerColEstDay: string;
+    makerColStatus: string;
+    makerDailyTitle: string;
+    makerDailySubtitle: string;
+    makerNoDaily: string;
+    makerColDate: string;
+    makerColAccrued: string;
+    makerColPaidBurned: string;
+    makerColAdverseMerge: string;
+    makerColCbHits: string;
   };
   pricing: {
     currentDemoBadge: string;
@@ -686,6 +714,11 @@ export interface TranslationDict {
     bondEarlyExit: string;
     bondDisputeStop: string;
     trackerTp: string;
+    makerRewardPayout: string;
+    makerRewardBurned: string;
+    makerMerge: string;
+    makerAdverseUnload: string;
+    makerCircuitBreaker: string;
     sell: string;
     skipSpread: string;
     skipSuspectEdge: string;

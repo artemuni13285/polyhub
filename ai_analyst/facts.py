@@ -100,6 +100,9 @@ def _enrich_db_extras(db_paths: dict[str, str]) -> dict[str, Any]:
         "trackers_skips": {},
         "trackers_feed": {},
         "trackers_live_events": [],
+        "maker_skips": {},
+        "maker_feed": {},
+        "maker_markets": [],
         "buys_by_window": {"24h": 0, "7d": 0, "all": 0},
     }
     now_utc = datetime.now(timezone.utc)
@@ -468,6 +471,52 @@ def _enrich_db_extras(db_paths: dict[str, str]) -> dict[str, Any]:
         finally:
             tr_conn.close()
 
+    # 7. poly_maker: active 5 slots, reward ticks & skip funnel
+    mk_db_path = db_paths.get("poly_maker") or ""
+    mk_conn = _open_sqlite_ro(mk_db_path)
+    if mk_conn is not None:
+        try:
+            tbls = _get_tables(mk_conn)
+            if "skipped_signals" in tbls:
+                skips_m: dict[str, int] = {}
+                for r in mk_conn.execute(
+                    "SELECT reason, COUNT(*) AS cnt FROM skipped_signals GROUP BY reason ORDER BY cnt DESC LIMIT 12"
+                ).fetchall():
+                    skips_m[str(r["reason"])] = _si(r["cnt"])
+                extras["maker_skips"] = skips_m
+            if "maker_markets" in tbls:
+                mk_rows: list[dict[str, Any]] = []
+                for r in mk_conn.execute(
+                    "SELECT slot_index, tier, question, midpoint, our_yes_shares, our_no_shares, rewards_min_size, est_daily_reward_usd, status FROM maker_markets ORDER BY slot_index ASC LIMIT 10"
+                ).fetchall():
+                    mk_rows.append(
+                        {
+                            "slot": _si(r["slot_index"]),
+                            "tier": str(r["tier"]),
+                            "question": str(r["question"])[:64],
+                            "midpoint": _r2(_sf(r["midpoint"])),
+                            "shares": f"{_si(r['our_yes_shares'])}/{_si(r['our_no_shares'])}",
+                            "min_size": _si(r["rewards_min_size"]),
+                            "est_daily_usd": _r2(_sf(r["est_daily_reward_usd"])),
+                            "status": str(r["status"]),
+                        }
+                    )
+                extras["maker_markets"] = mk_rows
+            if "bot_meta" in tbls:
+                meta = {
+                    str(r["meta_key"]): str(r["meta_value"])
+                    for r in mk_conn.execute("SELECT meta_key, meta_value FROM bot_meta").fetchall()
+                }
+                if "last_tick_summary_json" in meta:
+                    try:
+                        extras["maker_feed"] = json.loads(meta["last_tick_summary_json"])
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        finally:
+            mk_conn.close()
+
     return extras
 
 
@@ -560,6 +609,7 @@ def build_facts_from_snapshot(
     arb_detail: dict[str, Any] = {}
     bonds_detail: dict[str, Any] = {}
     trackers_detail: dict[str, Any] = {}
+    maker_detail: dict[str, Any] = {}
     weather_detail: dict[str, Any] = {}
     present_types: set[str] = set()
 
@@ -900,6 +950,22 @@ def build_facts_from_snapshot(
                 "skip_funnel": skips,
             }
 
+        elif bid in ("poly_maker",) or mtype == "poly_maker":
+            present_types.add("poly_maker")
+            skips = extras["maker_skips"] or {
+                str(s.get("action")): _si(s.get("count"))
+                for s in (det.get("skip_summary") or [])
+                if isinstance(s, dict)
+            }
+            msum = det.get("maker_summary") or {}
+            maker_detail = {
+                "summary": msum,
+                "active_markets": extras["maker_markets"] or (det.get("maker_markets") or [])[:8],
+                "daily_rewards": (det.get("maker_daily_rewards") or [])[:14],
+                "last_tick": extras["maker_feed"] or det.get("last_tick_summary") or {},
+                "skip_funnel": skips,
+            }
+
     init_total = _sf(summary.get("initial_balance_usd"), sum(s["initial_deposit_usd"] for s in strategies_summary))
     realized_total = _sf(summary.get("realized_pnl_usd"), sum(s["realized_pnl_usd"] for s in strategies_summary))
     unreal_total = _sf(summary.get("unrealized_pnl_usd"), sum(s["unrealized_pnl_usd"] for s in strategies_summary))
@@ -984,6 +1050,8 @@ def build_facts_from_snapshot(
         facts_out["bonds_analytics"] = bonds_detail
     if "poly_trackers" in present_types:
         facts_out["trackers_analytics"] = trackers_detail
+    if "poly_maker" in present_types:
+        facts_out["maker_analytics"] = maker_detail
     facts_out["recent_25_closed"] = all_closed_sorted[:25]
     facts_out["top_10_open_movers"] = top_10_open[:10]
     return facts_out

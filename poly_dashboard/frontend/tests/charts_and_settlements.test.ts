@@ -2145,3 +2145,22 @@ test('Count Trackers (poly_trackers) 4-language labels, mobile strings, SKIP_STA
   assert.ok(getMobileStrings('ru').strategy.trackersSummary.length > 0);
   assert.ok(getMobileStrings('en').strategy.trackersSummary.length > 0);
 });
+
+test('Maker Rewards (poly_maker) 4-language labels, mobile strings, REWARD_PAYOUT / MERGE / ADVERSE_UNLOAD resolve cleanly', () => {
+  assert.equal(ru.strategies.poly_maker.name, 'Мейкер');
+  assert.equal(en.strategies.poly_maker.name, 'Maker Rewards');
+
+  for (const dict of [ru, en, fr, vi]) {
+    assert.ok(dict.strategies.poly_maker.name.length > 0);
+    assert.ok(dict.strategies.poly_maker.tag.length > 0);
+    assert.ok(dict.strategies.poly_maker.subtitle.length > 0);
+    assert.ok(humanActionLabel('REWARD_PAYOUT', dict).length > 0);
+    assert.ok(humanActionLabel('MERGE', dict).length > 0);
+    assert.ok(humanActionLabel('ADVERSE_UNLOAD', dict).length > 0);
+  }
+
+  assert.ok(getMobileStrings('ru').strategy.makerSummary.length > 0);
+  assert.ok(getMobileStrings('en').strategy.makerSummary.length > 0);
+  assert.ok(getMobileStrings('fr').strategy.makerSummary.length > 0);
+  assert.ok(getMobileStrings('vi').strategy.makerSummary.length > 0);
+});
