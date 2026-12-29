@@ -493,18 +493,22 @@ def resolve_effective_max_order_pct(
     configured_trade_pct: float | None = None,
     *,
     hard_ceiling_pct: float = HARD_MAX_ORDER_PCT,
+    config_max_order_pct: float | None = None,
 ) -> tuple[float | None, bool]:
     """Reconcile wallet_configs.max_trade_pct with bot config trade_size_pct*100.
 
     Returns ``(effective_max_order_pct, conflict)``:
     - When ``guardrail_pct >= configured_trade_pct`` (healthy, e.g. 4.0% >= 3.5%),
-      returns ``(min(guardrail_pct, hard_ceiling_pct), False)``.
+      returns ``(min(guardrail_pct, ceiling), False)`` where ``ceiling`` also enforces
+      an optional stricter bot-level ``config_max_order_pct``.
     - When ``guardrail_pct < configured_trade_pct`` (stale users.db guardrail, e.g. 3.0% < 3.5%),
-      returns ``(min(configured_trade_pct, hard_ceiling_pct), True)`` so the caller logs an
+      returns ``(min(configured_trade_pct, ceiling), True)`` so the caller logs an
       explicit WARNING instead of silently rejecting every conv=1.0x signal, while still
-      enforcing ``hard_ceiling_pct`` as an absolute upper safety fuse.
+      enforcing ``ceiling`` as an absolute upper safety fuse.
     """
     ceiling = max(0.1, float(hard_ceiling_pct))
+    if config_max_order_pct is not None and float(config_max_order_pct) > 0.0:
+        ceiling = min(ceiling, max(0.1, float(config_max_order_pct)))
     g_pct = float(guardrail_pct) if guardrail_pct is not None and float(guardrail_pct) > 0.0 else 0.0
     c_pct = float(configured_trade_pct) if configured_trade_pct is not None and float(configured_trade_pct) > 0.0 else 0.0
     if g_pct > 0.0 and c_pct > g_pct + 1e-9:
@@ -689,6 +693,7 @@ class ClobExecutor:
         vault_db_path: str | Path | None = None,
         guardrails: WalletSafetyGuardrails | None = None,
         hard_ceiling_pct: float = HARD_MAX_ORDER_PCT,
+        config_max_order_pct: float | None = None,
     ) -> tuple[float | None, bool]:
         """Re-read wallet_configs guardrails and reconcile `cfg.max_order_pct` with config trade_size_pct.
 
@@ -700,6 +705,7 @@ class ClobExecutor:
             g.max_trade_pct,
             configured_trade_pct,
             hard_ceiling_pct=hard_ceiling_pct,
+            config_max_order_pct=config_max_order_pct,
         )
         self.cfg.max_order_pct = eff
         if conflict:

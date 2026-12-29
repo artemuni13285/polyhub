@@ -512,18 +512,19 @@ class TestWeatherCityTotalExposureCap(unittest.TestCase):
         self.assertEqual(raw["kill_switch"]["max_daily_loss_pct"], 0.15)
         self.assertEqual(raw["kill_switch"]["max_drawdown_pct"], 0.20)
 
-        # Verify live_poly_copy scale-up guardrails ($396.06 bank, 3.5% auto-compounding, no USD ceiling,
-        # 75% max open / 25% cash reserve, 7-day horizon, 4 active hold-to-resolve whales)
+        # Verify live_poly_copy 2026-12-29 risk armor guardrails (2.0% stake, 2.5% max_order_pct,
+        # max 3 open/whale, 24h whale_event_cap, whale_daily_stop -4.5%/3L/20h, -7% daily / -14% max_dd)
         copy_cfg_path = REPO_ROOT / "live" / "config.copy.live.json"
         copy_raw = json.loads(copy_cfg_path.read_text(encoding="utf-8"))
         self.assertEqual(copy_raw["execution_mode"], "LIVE_DRY_RUN")
         self.assertEqual(copy_raw["live_order_type"], "FOK")
         self.assertAlmostEqual(copy_raw["initial_balance_usd"], 396.06)
         self.assertEqual(copy_raw["sizing_mode"], "percent")
-        self.assertAlmostEqual(copy_raw["trade_size_pct"], 0.035)
-        self.assertAlmostEqual(copy_raw["max_usd_per_market_pct"], 0.035)
+        self.assertAlmostEqual(copy_raw["trade_size_pct"], 0.02)
+        self.assertAlmostEqual(copy_raw["max_usd_per_market_pct"], 0.02)
+        self.assertAlmostEqual(copy_raw["max_order_pct"], 2.5)
         self.assertEqual(copy_raw["max_buys_per_market"], 1)
-        self.assertEqual(copy_raw["max_open_positions_per_whale"], 5)
+        self.assertEqual(copy_raw["max_open_positions_per_whale"], 3)
         self.assertEqual(copy_raw["min_order_usd"], 5.0)
         self.assertIsNone(copy_raw["hard_max_order_usd"])
         self.assertAlmostEqual(copy_raw["max_total_open_pct"], 0.75)
@@ -533,13 +534,17 @@ class TestWeatherCityTotalExposureCap(unittest.TestCase):
         self.assertEqual(copy_raw["min_whale_price"], 0.40)
         self.assertEqual(copy_raw["max_whale_price"], 0.65)
         self.assertEqual(copy_raw["min_whale_trade_usd"], 200.0)
-        # One correlated event/match can never absorb more than 2 full stakes
+        # Cross-whale event cap preserved at 7%, per-whale event cap 1 per 24h
         ev_pct = copy_raw["max_event_exposure_pct"]
         self.assertGreaterEqual(ev_pct, 0.06)
         self.assertLessEqual(ev_pct, 0.07)
-        self.assertLess(ev_pct, 3 * copy_raw["trade_size_pct"])
-        self.assertEqual(copy_raw["daily_loss_limit_pct"], 15.0)
-        self.assertEqual(copy_raw["max_drawdown_pct"], 20.0)
+        self.assertEqual(copy_raw["max_positions_per_whale_per_event"], 1)
+        self.assertEqual(copy_raw["whale_event_cooldown_hours"], 24)
+        self.assertAlmostEqual(copy_raw["whale_daily_loss_limit_pct"], 4.5)
+        self.assertEqual(copy_raw["whale_consecutive_loss_limit"], 3)
+        self.assertEqual(copy_raw["whale_cooldown_hours"], 20)
+        self.assertEqual(copy_raw["daily_loss_limit_pct"], 7.0)
+        self.assertEqual(copy_raw["max_drawdown_pct"], 14.0)
         active_labels = {
             w["label"].split(" · ")[0]
             for w in copy_raw["tracked_wallets"]
@@ -2040,12 +2045,15 @@ class TestReconcilePositiveDriftDebounce(unittest.TestCase):
         from bot_poly_copy import PolyCopyBot
         from src.config import BotConfig, WalletConfig, load_config
 
-        # 1) Verify live/config.copy.live.json preserves combat parameters & activates max_positions_per_whale_per_event=1
+        # 1) Verify live/config.copy.live.json enforces risk armor & max_positions_per_whale_per_event=1 (24h)
         live_cfg_path = REPO_ROOT / "live" / "config.copy.live.json"
         live_cfg = load_config(live_cfg_path)
         self.assertEqual(live_cfg.max_positions_per_whale_per_event, 1)
+        self.assertAlmostEqual(live_cfg.whale_event_cooldown_hours, 24.0)
         self.assertAlmostEqual(live_cfg.max_event_exposure_pct, 0.07)
-        self.assertAlmostEqual(live_cfg.trade_size_pct, 0.035)
+        self.assertAlmostEqual(live_cfg.trade_size_pct, 0.02)
+        self.assertAlmostEqual(live_cfg.max_order_pct or 0.0, 2.5)
+        self.assertEqual(live_cfg.max_open_positions_per_whale, 3)
         self.assertAlmostEqual(live_cfg.min_whale_price, 0.40)
         self.assertAlmostEqual(live_cfg.max_whale_price, 0.65)
         active_labels = sorted(w.label for w in live_cfg.tracked_wallets if w.is_active)

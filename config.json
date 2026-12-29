@@ -36,7 +36,7 @@
       "address": "0x054964a95e2cb3fc2105a62a1edf3da44979c052",
       "label": "COMEONDUDE · Спорт",
       "category": "Спорт",
-      "is_active": true
+      "is_active": false
     },
     {
       "address": "0x934a375567da25fb5b8989b870d62087fd4ca684",
@@ -60,13 +60,13 @@
       "address": "0x018d6c652ca2f1d428a1186faafcf03b537eac8a",
       "label": "GetsOnBase · Спорт",
       "category": "Спорт",
-      "is_active": true
+      "is_active": false
     },
     {
       "address": "0x79ae097215202b5d01f98e4479fb219102469a4a",
       "label": "CORGII · Киберспорт",
       "category": "Киберспорт",
-      "is_active": true
+      "is_active": false
     },
     {
       "address": "0xde6ac29d109206b9cec30e930115e912028b80dc",
@@ -90,7 +90,7 @@
       "address": "0x853c37a959a5791b849e3f3225c7f5963746bd03",
       "label": "WarriorPooh · События",
       "category": "События",
-      "is_active": true
+      "is_active": false
     },
     {
       "address": "0xa1637e689a20a163ff07daab425c610c5ea44dd3",
@@ -102,7 +102,7 @@
       "address": "0x48185887c8dc95de60ee89722f1d0ee7894cbf0b",
       "label": "Liquidifier · Микс",
       "category": "Микс",
-      "is_active": true,
+      "is_active": false,
       "ignore_whale_sells": true
     },
     {
@@ -115,7 +115,7 @@
       "address": "0x313706f2b891d29c023ea1f75a3bbe81523d723f",
       "label": "jembolen · Спорт",
       "category": "Спорт",
-      "is_active": true
+      "is_active": false
     },
     {
       "address": "0x4892c821a5b14fff5972f7e509d2db2f752f5661",
@@ -145,7 +145,7 @@
       "address": "0xb23e88a3e729951c1992b361435a5c410fcf829a",
       "label": "clazzy1 · События",
       "category": "События",
-      "is_active": true
+      "is_active": false
     },
     {
       "address": "0x4f90a3eafe60584418cb3fc9134785cbe2bf517d",
@@ -199,6 +199,72 @@
       "address": "0xe4b9359975e07a89fa8ada61d2848624c0da4d3a",
       "label": "PeruvianPuffPepper · События",
       "category": "События",
+      "is_active": false,
+      "ignore_whale_sells": true
+    },
+    {
+      "address": "0xaa99a6c279d34492683db6ff1818aa1f8485dbbf",
+      "label": "willsom · Политика/Макро",
+      "category": "Политика/Макро",
+      "is_active": true,
+      "ignore_whale_sells": true,
+      "min_whale_price": 0.35,
+      "max_whale_price": 0.75
+    },
+    {
+      "address": "0x0ffcad4963e25dc150774363f4061ebe840c8236",
+      "label": "perfectnostalgia · Экономика/Политика",
+      "category": "Экономика/Политика",
+      "is_active": true,
+      "ignore_whale_sells": true,
+      "min_whale_price": 0.35,
+      "max_whale_price": 0.75
+    },
+    {
+      "address": "0xc004b035b67be284e0d1db56c39e865df6cac095",
+      "label": "lamyk · Технологии/События",
+      "category": "Технологии/События",
+      "is_active": true,
+      "ignore_whale_sells": true,
+      "min_whale_price": 0.35,
+      "max_whale_price": 0.75
+    },
+    {
+      "address": "0x45bbe85e001a1b1626e94349d45ad6a09f9241a7",
+      "label": "QR1 · Культура/Финансы",
+      "category": "Культура/Финансы",
+      "is_active": true,
+      "ignore_whale_sells": true,
+      "min_whale_price": 0.35,
+      "max_whale_price": 0.75
+    },
+    {
+      "address": "0xe0ad70274728fb9cf3cd847974af69cc5e9fb056",
+      "label": "Crypto-Joe · Политика",
+      "category": "Политика",
+      "is_active": true,
+      "ignore_whale_sells": true,
+      "min_whale_price": 0.35,
+      "max_whale_price": 0.75
+    },
+    {
+      "address": "0x54ce7dd357766fc3255645e55ef41edd51cc9f80",
+      "label": "mde4life1986 · Спорт",
+      "category": "Спорт",
+      "is_active": true,
+      "ignore_whale_sells": true
+    },
+    {
+      "address": "0xbc651060abb7c5f99988c352c8f4f8b2fb2696c8",
+      "label": "double6 · Спорт",
+      "category": "Спорт",
+      "is_active": true,
+      "ignore_whale_sells": true
+    },
+    {
+      "address": "0xe47c09fc713a466b73f8776c26008c4fe38ce31a",
+      "label": "Pro2wo · Киберспорт",
+      "category": "Киберспорт",
       "is_active": true,
       "ignore_whale_sells": true
     }

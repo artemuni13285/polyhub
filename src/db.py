@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ class BotState:
     pause_reason: str | None
     updated_at: str
     daily_reset_date: str | None = None
+    last_pause_reason: str | None = None
 
 
 @dataclass(slots=True)
@@ -68,7 +70,8 @@ CREATE TABLE IF NOT EXISTS bots_state (
     is_active INTEGER NOT NULL DEFAULT 1,
     pause_reason TEXT,
     updated_at TEXT NOT NULL,
-    daily_reset_date TEXT
+    daily_reset_date TEXT,
+    last_pause_reason TEXT
 );
 
 CREATE TABLE IF NOT EXISTS tracked_wallets (
@@ -159,6 +162,27 @@ CREATE TABLE IF NOT EXISTS pending_orders (
 
 CREATE INDEX IF NOT EXISTS idx_pending_orders_bot_status
     ON pending_orders (bot_id, status);
+
+CREATE TABLE IF NOT EXISTS equity_samples (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bot_id TEXT NOT NULL,
+    ts_epoch REAL NOT NULL,
+    equity_usd REAL NOT NULL,
+    realized_equity_usd REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_equity_samples_bot_ts
+    ON equity_samples (bot_id, ts_epoch);
+
+CREATE TABLE IF NOT EXISTS whale_cooldowns (
+    bot_id TEXT NOT NULL,
+    source_wallet TEXT NOT NULL,
+    paused_until_epoch REAL NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    triggered_at TEXT NOT NULL,
+    triggered_epoch REAL NOT NULL DEFAULT 0.0,
+    PRIMARY KEY (bot_id, source_wallet)
+);
 """
 
 
@@ -183,6 +207,25 @@ class SimDatabase:
         cols = {row["name"] for row in await cur.fetchall()}
         if "daily_reset_date" not in cols:
             await self._conn.execute("ALTER TABLE bots_state ADD COLUMN daily_reset_date TEXT;")
+        if "last_pause_reason" not in cols:
+            await self._conn.execute("ALTER TABLE bots_state ADD COLUMN last_pause_reason TEXT;")
+            await self._conn.execute(
+                """
+                UPDATE bots_state
+                   SET last_pause_reason = pause_reason
+                 WHERE is_active = 0 AND pause_reason IS NOT NULL
+                """
+            )
+        else:
+            await self._conn.execute(
+                """
+                UPDATE bots_state
+                   SET last_pause_reason = pause_reason
+                 WHERE is_active = 0
+                   AND pause_reason IS NOT NULL
+                   AND COALESCE(last_pause_reason, '') = ''
+                """
+            )
 
         pcur = await self._conn.execute("PRAGMA table_info(positions);")
         pcols = {row["name"] for row in await pcur.fetchall()}
@@ -286,6 +329,7 @@ class SimDatabase:
         row = await cur.fetchone()
         if row is None:
             return None
+        keys = row.keys() if hasattr(row, "keys") else ()
         return BotState(
             bot_id=row["bot_id"],
             initial_balance_usd=float(row["initial_balance_usd"]),
@@ -296,6 +340,7 @@ class SimDatabase:
             pause_reason=row["pause_reason"],
             updated_at=row["updated_at"],
             daily_reset_date=row["daily_reset_date"],
+            last_pause_reason=row["last_pause_reason"] if "last_pause_reason" in keys else None,
         )
 
     async def update_equity_watermarks(
@@ -323,18 +368,279 @@ class SimDatabase:
         bot_id: str,
         is_active: bool,
         pause_reason: str | None = None,
+        *,
+        clear_last_pause_reason: bool = False,
     ) -> None:
+        now = utc_now_iso()
+        if not is_active:
+            await self.conn.execute(
+                """
+                UPDATE bots_state
+                   SET is_active = 0,
+                       pause_reason = ?,
+                       last_pause_reason = ?,
+                       updated_at = ?
+                 WHERE bot_id = ?
+                """,
+                (pause_reason, pause_reason, now, bot_id),
+            )
+        elif clear_last_pause_reason:
+            await self.conn.execute(
+                """
+                UPDATE bots_state
+                   SET is_active = 1,
+                       pause_reason = ?,
+                       last_pause_reason = NULL,
+                       updated_at = ?
+                 WHERE bot_id = ?
+                """,
+                (pause_reason, now, bot_id),
+            )
+        else:
+            await self.conn.execute(
+                """
+                UPDATE bots_state
+                   SET is_active = 1,
+                       pause_reason = ?,
+                       updated_at = ?
+                 WHERE bot_id = ?
+                """,
+                (pause_reason, now, bot_id),
+            )
+        await self.conn.commit()
+
+    async def clear_last_pause_reason(self, bot_id: str) -> None:
         await self.conn.execute(
             """
             UPDATE bots_state
-               SET is_active = ?,
-                   pause_reason = ?,
+               SET last_pause_reason = NULL,
                    updated_at = ?
              WHERE bot_id = ?
             """,
-            (1 if is_active else 0, pause_reason, utc_now_iso(), bot_id),
+            (utc_now_iso(), bot_id),
         )
         await self.conn.commit()
+
+    # ------------------------------------------------------------------
+    # Rolling 24h equity samples (for 17:00 UTC rollover-proof daily kill-switch)
+    # ------------------------------------------------------------------
+    async def record_equity_sample(
+        self,
+        bot_id: str,
+        equity_usd: float,
+        realized_equity_usd: float | None = None,
+        *,
+        now_epoch: float | None = None,
+        retention_hours: float = 48.0,
+    ) -> None:
+        ts = float(time.time() if now_epoch is None else now_epoch)
+        real_eq = float(equity_usd if realized_equity_usd is None else realized_equity_usd)
+        cutoff = ts - max(24.0, float(retention_hours)) * 3600.0
+        await self.conn.execute(
+            """
+            INSERT INTO equity_samples (bot_id, ts_epoch, equity_usd, realized_equity_usd)
+            VALUES (?, ?, ?, ?)
+            """,
+            (bot_id, ts, float(equity_usd), real_eq),
+        )
+        await self.conn.execute(
+            "DELETE FROM equity_samples WHERE bot_id = ? AND ts_epoch < ?",
+            (bot_id, cutoff),
+        )
+        await self.conn.commit()
+
+    async def get_rolling_24h_peak_equity(
+        self,
+        bot_id: str,
+        *,
+        window_hours: float = 24.0,
+        now_epoch: float | None = None,
+    ) -> float | None:
+        ts = float(time.time() if now_epoch is None else now_epoch)
+        cutoff = ts - max(0.01, float(window_hours)) * 3600.0
+        cur = await self.conn.execute(
+            """
+            SELECT MAX(realized_equity_usd) AS peak_realized
+              FROM equity_samples
+             WHERE bot_id = ? AND ts_epoch >= ?
+            """,
+            (bot_id, cutoff),
+        )
+        row = await cur.fetchone()
+        if row is None or row["peak_realized"] is None:
+            return None
+        return float(row["peak_realized"])
+
+    async def reset_rolling_24h_peak_equity(
+        self,
+        bot_id: str,
+        equity_usd: float,
+        *,
+        now_epoch: float | None = None,
+    ) -> None:
+        ts = float(time.time() if now_epoch is None else now_epoch)
+        eq = float(equity_usd)
+        await self.conn.execute(
+            "DELETE FROM equity_samples WHERE bot_id = ?",
+            (bot_id,),
+        )
+        await self.conn.execute(
+            """
+            INSERT INTO equity_samples (bot_id, ts_epoch, equity_usd, realized_equity_usd)
+            VALUES (?, ?, ?, ?)
+            """,
+            (bot_id, ts, eq, eq),
+        )
+        await self.conn.commit()
+
+    # ------------------------------------------------------------------
+    # Per-whale daily stop cooldowns & rolling 24h whale stats
+    # ------------------------------------------------------------------
+    async def get_whale_cooldown_record(
+        self,
+        bot_id: str,
+        source_wallet: str,
+    ) -> dict[str, Any] | None:
+        wallet_norm = (source_wallet or "").strip().lower()
+        cur = await self.conn.execute(
+            """
+            SELECT bot_id, source_wallet, paused_until_epoch, reason, triggered_at, triggered_epoch
+              FROM whale_cooldowns
+             WHERE bot_id = ? AND LOWER(source_wallet) = ?
+             LIMIT 1
+            """,
+            (bot_id, wallet_norm),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            return None
+        return {
+            "bot_id": str(row["bot_id"]),
+            "source_wallet": str(row["source_wallet"]),
+            "paused_until_epoch": float(row["paused_until_epoch"]),
+            "reason": str(row["reason"] or ""),
+            "triggered_at": str(row["triggered_at"] or ""),
+            "triggered_epoch": float(row["triggered_epoch"] or 0.0),
+        }
+
+    async def get_whale_cooldown(
+        self,
+        bot_id: str,
+        source_wallet: str,
+        *,
+        now_epoch: float | None = None,
+    ) -> dict[str, Any] | None:
+        rec = await self.get_whale_cooldown_record(bot_id, source_wallet)
+        if rec is None:
+            return None
+        now_ts = float(time.time() if now_epoch is None else now_epoch)
+        if rec["paused_until_epoch"] > now_ts:
+            rec["remaining_hours"] = round((rec["paused_until_epoch"] - now_ts) / 3600.0, 2)
+            return rec
+        return None
+
+    async def activate_whale_cooldown(
+        self,
+        bot_id: str,
+        source_wallet: str,
+        cooldown_hours: float,
+        reason: str,
+        *,
+        now_epoch: float | None = None,
+    ) -> tuple[bool, float]:
+        """Persist per-whale cooldown. Returns `(newly_activated, paused_until_epoch)`."""
+        wallet_norm = (source_wallet or "").strip().lower()
+        now_ts = float(time.time() if now_epoch is None else now_epoch)
+        existing = await self.get_whale_cooldown(bot_id, wallet_norm, now_epoch=now_ts)
+        if existing is not None:
+            return False, float(existing["paused_until_epoch"])
+        until_ts = now_ts + max(0.0, float(cooldown_hours)) * 3600.0
+        triggered_iso = datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        await self.conn.execute(
+            """
+            INSERT INTO whale_cooldowns (
+                bot_id, source_wallet, paused_until_epoch, reason, triggered_at, triggered_epoch
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(bot_id, source_wallet) DO UPDATE SET
+                paused_until_epoch = excluded.paused_until_epoch,
+                reason = excluded.reason,
+                triggered_at = excluded.triggered_at,
+                triggered_epoch = excluded.triggered_epoch
+            """,
+            (bot_id, wallet_norm, until_ts, reason, triggered_iso, now_ts),
+        )
+        await self.conn.commit()
+        return True, until_ts
+
+    async def clear_whale_cooldown(self, bot_id: str, source_wallet: str) -> None:
+        wallet_norm = (source_wallet or "").strip().lower()
+        await self.conn.execute(
+            "DELETE FROM whale_cooldowns WHERE bot_id = ? AND LOWER(source_wallet) = ?",
+            (bot_id, wallet_norm),
+        )
+        await self.conn.commit()
+
+    async def get_whale_rolling_24h_stats(
+        self,
+        bot_id: str,
+        source_wallet: str,
+        *,
+        window_hours: float = 24.0,
+        since_epoch_floor: float | None = None,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Compute rolling 24h realized PnL and consecutive closed LOSS streak for a single whale."""
+        wallet_norm = (source_wallet or "").strip().lower()
+        ref = now_utc or datetime.now(timezone.utc)
+        cutoff_dt = ref - timedelta(hours=max(0.01, float(window_hours)))
+        if since_epoch_floor is not None and since_epoch_floor > 0.0:
+            floor_dt = datetime.fromtimestamp(float(since_epoch_floor), tz=timezone.utc)
+            if floor_dt > cutoff_dt:
+                cutoff_dt = floor_dt
+
+        cur = await self.conn.execute(
+            """
+            SELECT timestamp, pnl_usd
+              FROM trades_log
+             WHERE bot_id = ?
+               AND LOWER(source_wallet) = ?
+               AND action IN ('SELL', 'RESOLVE')
+             ORDER BY timestamp DESC, id DESC
+             LIMIT 200
+            """,
+            (bot_id, wallet_norm),
+        )
+        rows = await cur.fetchall()
+        realized_pnl = 0.0
+        consecutive_losses = 0
+        streak_open = True
+        closed_count = 0
+        for r in rows:
+            ts_raw = str(r["timestamp"] or "").strip()
+            if not ts_raw:
+                continue
+            try:
+                dt = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            if dt < cutoff_dt:
+                continue
+            pnl = float(r["pnl_usd"] or 0.0)
+            realized_pnl += pnl
+            closed_count += 1
+            if streak_open:
+                if pnl < -1e-9:
+                    consecutive_losses += 1
+                else:
+                    streak_open = False
+
+        return {
+            "realized_pnl_24h_usd": round(realized_pnl, 6),
+            "consecutive_losses_24h": consecutive_losses,
+            "closed_count_24h": closed_count,
+        }
 
     async def sync_clean_initial_balance(
         self,
@@ -697,8 +1003,15 @@ class SimDatabase:
         wallet_norm: str,
         slug_norm: str,
         nrm_norm: str,
+        *,
+        cooldown_hours: float = 0.0,
+        now_utc: datetime | None = None,
     ) -> int:
-        """Count OPEN positions of one specific whale sharing canonical event_slug or negRiskMarketID."""
+        """Count positions of one specific whale sharing canonical event_slug or negRiskMarketID.
+
+        Always counts currently `OPEN` positions; when `cooldown_hours > 0`, also counts any
+        `CLOSED` position opened by this whale on the same event within the last `cooldown_hours`.
+        """
         if not wallet_norm or (not slug_norm and not nrm_norm):
             return 0
         clauses: list[str] = []
@@ -711,24 +1024,43 @@ class SimDatabase:
             clauses.append("LOWER(neg_risk_market_id) = ?")
             params.append(nrm_norm)
         where_expr = " OR ".join(clauses)
+        status_expr = "status = 'OPEN'" if cooldown_hours <= 0.0 else "status IN ('OPEN', 'CLOSED')"
         cur = await self.conn.execute(
             f"""
-            SELECT event_slug, neg_risk_market_id
+            SELECT status, opened_at, event_slug, neg_risk_market_id
               FROM positions
              WHERE bot_id = ?
                AND LOWER(source_wallet) = ?
-               AND status = 'OPEN'
+               AND {status_expr}
                AND ({where_expr})
             """,
             tuple(params),
         )
         rows = await cur.fetchall()
+        cutoff_dt: datetime | None = None
+        if cooldown_hours > 0.0:
+            ref = now_utc or datetime.now(timezone.utc)
+            cutoff_dt = ref - timedelta(hours=float(cooldown_hours))
         cnt = 0
         for r in rows:
             row_slug = normalize_event_slug(str(r["event_slug"] or ""))
             row_nrm = str(r["neg_risk_market_id"] or "").strip().lower()
-            if (slug_norm and row_slug == slug_norm) or (nrm_norm and row_nrm == nrm_norm):
+            if not ((slug_norm and row_slug == slug_norm) or (nrm_norm and row_nrm == nrm_norm)):
+                continue
+            if str(r["status"] or "").upper() == "OPEN":
                 cnt += 1
+                continue
+            if cutoff_dt is not None:
+                opened_raw = str(r["opened_at"] or "").strip()
+                if opened_raw:
+                    try:
+                        odt = datetime.fromisoformat(opened_raw.replace("Z", "+00:00"))
+                        if odt.tzinfo is None:
+                            odt = odt.replace(tzinfo=timezone.utc)
+                        if odt >= cutoff_dt:
+                            cnt += 1
+                    except ValueError:
+                        pass
         return cnt
 
     async def get_whale_event_open_count(
@@ -737,12 +1069,22 @@ class SimDatabase:
         source_wallet: str,
         event_slug: str = "",
         neg_risk_market_id: str = "",
+        *,
+        cooldown_hours: float = 0.0,
+        now_utc: datetime | None = None,
     ) -> int:
-        """Count OPEN positions of `source_wallet` across all sub-markets sharing canonical event_slug / negRiskMarketID."""
+        """Count OPEN (and optionally recent 24h CLOSED) positions of `source_wallet` on canonical event_slug."""
         wallet_norm = (source_wallet or "").strip().lower()
         slug_norm = normalize_event_slug(event_slug)
         nrm_norm = (neg_risk_market_id or "").strip().lower()
-        return await self._query_whale_event_open_count(bot_id, wallet_norm, slug_norm, nrm_norm)
+        return await self._query_whale_event_open_count(
+            bot_id,
+            wallet_norm,
+            slug_norm,
+            nrm_norm,
+            cooldown_hours=cooldown_hours,
+            now_utc=now_utc,
+        )
 
     async def update_position_event_meta(
         self,
@@ -1233,6 +1575,7 @@ class SimDatabase:
         neg_risk_market_id: str = "",
         max_event_exposure_usd: float = 0.0,
         max_positions_per_whale_per_event: int = 0,
+        whale_event_cooldown_hours: float = 0.0,
         deduct_fee_from_cash: bool = False,
     ) -> tuple[bool, float, str | None, str]:
         """Atomically verify all market/event/dedup/cash guards and commit BUY inside BEGIN IMMEDIATE.
@@ -1327,19 +1670,25 @@ class SimDatabase:
                     f"market_usd_cap (${mkt_cost:.2f} + ${gross_usd:.2f} > ${max_usd_per_market:.2f})",
                 )
 
-            # 2a. Per-whale correlated event cap (max N open positions of the same whale per normalized event_slug)
+            # 2a. Per-whale correlated event cap (max N open / recent-window positions of the same whale per event_slug)
             if max_positions_per_whale_per_event > 0 and (slug_norm or nrm_norm):
                 whale_ev_cnt = await self._query_whale_event_open_count(
-                    bot_id, wallet_norm, slug_norm, nrm_norm
+                    bot_id,
+                    wallet_norm,
+                    slug_norm,
+                    nrm_norm,
+                    cooldown_hours=whale_event_cooldown_hours,
+                    now_utc=now_dt,
                 )
                 if whale_ev_cnt >= max_positions_per_whale_per_event:
                     await self.conn.execute("ROLLBACK;")
                     ev_lbl = slug_norm or nrm_norm[:16]
+                    win_txt = f"/{whale_event_cooldown_hours:g}h" if whale_event_cooldown_hours > 0 else ""
                     return (
                         False,
                         cur_cash,
                         "SKIP_WHALE_EVENT_CAP",
-                        f"whale_event_cap ({ev_lbl}: open={whale_ev_cnt} >= {max_positions_per_whale_per_event})",
+                        f"whale_event_cap ({ev_lbl}: count{win_txt}={whale_ev_cnt} >= {max_positions_per_whale_per_event})",
                     )
 
             # 2b. Correlated event cap across canonical event_slug / negRiskMarketID (P1-6)

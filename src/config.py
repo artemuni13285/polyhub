@@ -20,6 +20,10 @@ DEFAULT_MM_COOLDOWN_SEC = 900.0  # 15 min per-(wallet, condition) cooldown after
 DEFAULT_MM_WALLET_COOLDOWN_SEC = 300.0  # 5 min wallet-level cooldown after MM detection
 DEFAULT_MAX_EVENT_EXPOSURE_PCT = 0.06  # 6% max open exposure per correlated event_slug / negRiskMarketID
 DEFAULT_MAX_POSITIONS_PER_WHALE_PER_EVENT = 0  # 0 = disabled (Live uses 1 to prevent same-whale double bets on one match)
+DEFAULT_WHALE_EVENT_COOLDOWN_HOURS = 0.0  # 0 = OPEN-only (Live uses 24.0h window per whale+event_slug)
+DEFAULT_WHALE_DAILY_LOSS_LIMIT_PCT = 0.0  # 0 = disabled (Live uses 4.5% of equity over rolling 24h)
+DEFAULT_WHALE_CONSECUTIVE_LOSS_LIMIT = 0  # 0 = disabled (Live uses 3 consecutive losses in 24h)
+DEFAULT_WHALE_COOLDOWN_HOURS = 20.0  # Auto-pause duration for a single whale when whale_daily_stop trips
 DEFAULT_WHALE_CONVICTION_MIN_MULT = 0.50
 DEFAULT_WHALE_CONVICTION_MAX_MULT = 1.00
 DEFAULT_WHALE_CONVICTION_DUST_RATIO = 0.25
@@ -37,6 +41,9 @@ class WalletConfig:
     # Hold-to-resolve: when True, whale SELL signals never close our copy position
     # (logged as SKIP_HOLD_TO_RESOLVE). None -> inherit BotConfig.ignore_whale_sells.
     ignore_whale_sells: bool | None = None
+    # Optional per-whale execution & signal price corridor (None -> inherit global BotConfig bounds).
+    min_whale_price: float | None = None
+    max_whale_price: float | None = None
 
 
 @dataclass(slots=True)
@@ -79,6 +86,10 @@ class BotConfig:
     mm_wallet_cooldown_sec: float = DEFAULT_MM_WALLET_COOLDOWN_SEC
     max_event_exposure_pct: float = DEFAULT_MAX_EVENT_EXPOSURE_PCT
     max_positions_per_whale_per_event: int = DEFAULT_MAX_POSITIONS_PER_WHALE_PER_EVENT
+    whale_event_cooldown_hours: float = DEFAULT_WHALE_EVENT_COOLDOWN_HOURS
+    whale_daily_loss_limit_pct: float = DEFAULT_WHALE_DAILY_LOSS_LIMIT_PCT
+    whale_consecutive_loss_limit: int = DEFAULT_WHALE_CONSECUTIVE_LOSS_LIMIT
+    whale_cooldown_hours: float = DEFAULT_WHALE_COOLDOWN_HOURS
     enable_whale_conviction_sizing: bool = True
     whale_conviction_min_mult: float = DEFAULT_WHALE_CONVICTION_MIN_MULT
     whale_conviction_max_mult: float = DEFAULT_WHALE_CONVICTION_MAX_MULT
@@ -94,6 +105,7 @@ class BotConfig:
     max_sell_slippage_pct: float = 5.0
     block_sell_on_high_slippage: bool = False
     max_order_usd: float | None = None
+    max_order_pct: float | None = None
     reaction_delay_sec: float = 8.0
     max_slippage_pct: float = 4.0
     max_slippage_abs: float = 0.03
@@ -139,6 +151,20 @@ class BotConfig:
                     return bool(w.ignore_whale_sells)
                 break
         return bool(self.ignore_whale_sells)
+
+    def wallet_price_bounds(self, address: str) -> tuple[float, float]:
+        """Return effective `(min_price, max_price)` for `address` with fallback to global bounds."""
+        addr = (address or "").strip().lower()
+        lo = float(self.min_whale_price)
+        hi = float(self.max_whale_price)
+        for w in self.tracked_wallets:
+            if w.address == addr:
+                if w.min_whale_price is not None:
+                    lo = float(w.min_whale_price)
+                if w.max_whale_price is not None:
+                    hi = float(w.max_whale_price)
+                break
+        return lo, hi
 
     @property
     def effective_max_usd_per_market(self) -> float:
@@ -199,6 +225,18 @@ def _parse_wallets_json(raw_wallets: Any) -> list[WalletConfig]:
                 is_mm = bool(item.get("is_market_maker", False))
                 raw_ignore = item.get("ignore_whale_sells")
                 ignore_sells = None if raw_ignore is None else _coerce_bool(raw_ignore)
+                raw_min_px = item.get("min_whale_price")
+                raw_max_px = item.get("max_whale_price")
+                min_px = (
+                    float(raw_min_px)
+                    if raw_min_px is not None and str(raw_min_px).strip() != ""
+                    else None
+                )
+                max_px = (
+                    float(raw_max_px)
+                    if raw_max_px is not None and str(raw_max_px).strip() != ""
+                    else None
+                )
                 result.append(
                     WalletConfig(
                         address=addr,
@@ -207,6 +245,8 @@ def _parse_wallets_json(raw_wallets: Any) -> list[WalletConfig]:
                         category=category,
                         is_market_maker=is_mm,
                         ignore_whale_sells=ignore_sells,
+                        min_whale_price=min_px,
+                        max_whale_price=max_px,
                     )
                 )
     return result
@@ -299,6 +339,17 @@ def load_config(config_path: str | None = None) -> BotConfig:
     else:
         resolved_max_order = None
 
+    raw_max_order_pct = raw_cfg.get("max_order_pct")
+    env_max_order_pct = os.getenv("MAX_ORDER_PCT", "").strip()
+    if env_max_order_pct:
+        resolved_max_order_pct: float | None = (
+            float(env_max_order_pct) if float(env_max_order_pct) > 0 else None
+        )
+    elif raw_max_order_pct is not None and str(raw_max_order_pct).strip() != "" and float(raw_max_order_pct) > 0:
+        resolved_max_order_pct = float(raw_max_order_pct)
+    else:
+        resolved_max_order_pct = None
+
     resolved_sizing_mode = os.getenv(
         "SIZING_MODE", str(raw_cfg.get("sizing_mode", "fixed"))
     ).strip().lower()
@@ -337,6 +388,7 @@ def load_config(config_path: str | None = None) -> BotConfig:
             raw_cfg.get("block_sell_on_high_slippage", False)
         ),
         max_order_usd=resolved_max_order,
+        max_order_pct=resolved_max_order_pct,
         initial_balance_usd=_env_float(
             "INITIAL_BALANCE_USD", float(raw_cfg.get("initial_balance_usd", 2000.0))
         ),
@@ -429,6 +481,54 @@ def load_config(config_path: str | None = None) -> BotConfig:
                     raw_cfg.get(
                         "max_positions_per_whale_per_event",
                         DEFAULT_MAX_POSITIONS_PER_WHALE_PER_EVENT,
+                    )
+                ),
+            ),
+        ),
+        whale_event_cooldown_hours=max(
+            0.0,
+            _env_float(
+                "WHALE_EVENT_COOLDOWN_HOURS",
+                float(
+                    raw_cfg.get(
+                        "whale_event_cooldown_hours",
+                        DEFAULT_WHALE_EVENT_COOLDOWN_HOURS,
+                    )
+                ),
+            ),
+        ),
+        whale_daily_loss_limit_pct=max(
+            0.0,
+            _env_float(
+                "WHALE_DAILY_LOSS_LIMIT_PCT",
+                float(
+                    raw_cfg.get(
+                        "whale_daily_loss_limit_pct",
+                        DEFAULT_WHALE_DAILY_LOSS_LIMIT_PCT,
+                    )
+                ),
+            ),
+        ),
+        whale_consecutive_loss_limit=max(
+            0,
+            _env_int(
+                "WHALE_CONSECUTIVE_LOSS_LIMIT",
+                int(
+                    raw_cfg.get(
+                        "whale_consecutive_loss_limit",
+                        DEFAULT_WHALE_CONSECUTIVE_LOSS_LIMIT,
+                    )
+                ),
+            ),
+        ),
+        whale_cooldown_hours=max(
+            0.0,
+            _env_float(
+                "WHALE_COOLDOWN_HOURS",
+                float(
+                    raw_cfg.get(
+                        "whale_cooldown_hours",
+                        DEFAULT_WHALE_COOLDOWN_HOURS,
                     )
                 ),
             ),

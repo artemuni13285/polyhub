@@ -524,6 +524,8 @@ class PortfolioSnapshot:
     daily_pnl_pct: float
     drawdown_usd: float
     drawdown_pct: float
+    daily_base_equity_usd: float = 0.0
+    rolling_24h_peak_equity_usd: float = 0.0
 
 
 class PolyCopyBot:
@@ -568,6 +570,7 @@ class PolyCopyBot:
                 raw_guardrail_pct,
                 configured_trade_pct,
                 hard_ceiling_pct=HARD_MAX_ORDER_PCT,
+                config_max_order_pct=cfg.max_order_pct,
             )
             if guardrail_conflict:
                 logger.warning(
@@ -645,6 +648,8 @@ class PolyCopyBot:
         self._last_redeem_anomalous_detected: bool = False
         self._wallet_labels: dict[str, str] = {}
         self._live_usdc_cache: tuple[float, float] | None = None
+        self._last_known_is_active: bool | None = None
+        self._last_known_pause_reason: str | None = None
 
     @property
     def _is_micro_live(self) -> bool:
@@ -720,6 +725,17 @@ class PolyCopyBot:
                 return False
         return False
 
+    def _wallet_price_bounds(self, address: str) -> tuple[float, float]:
+        """Hot-reloaded per-wallet `(min_whale_price, max_whale_price)` with fallback to global bounds."""
+        getter = getattr(self.cfg, "wallet_price_bounds", None)
+        if callable(getter):
+            try:
+                lo, hi = getter(address)
+                return float(lo), float(hi)
+            except Exception:  # pragma: no cover - defensive
+                pass
+        return float(self.cfg.min_whale_price), float(self.cfg.max_whale_price)
+
     @property
     def _execution_status_label(self) -> str:
         if self.cfg.execution_mode == "LIVE_DRY_RUN":
@@ -754,6 +770,8 @@ class PolyCopyBot:
             initial_balance_usd=self.cfg.initial_balance_usd,
             today_local_date=today_str,
         )
+        self._last_known_is_active = bool(state.is_active)
+        self._last_known_pause_reason = state.pause_reason or state.last_pause_reason
         if self._is_micro_live:
             col_status = await self.executor.get_collateral_status(auto_refresh=True) if self.executor else None
             live_usdc = (
@@ -815,14 +833,23 @@ class PolyCopyBot:
         exec_max_pct_desc = (
             f"max_order_pct={self.executor.cfg.max_order_pct:.1f}%"
             if self.executor is not None and self.executor.cfg.max_order_pct is not None
-            else "max_order_pct=n/a"
+            else (
+                f"max_order_pct={self.cfg.max_order_pct:.1f}%"
+                if self.cfg.max_order_pct is not None
+                else "max_order_pct=n/a"
+            )
+        )
+        whale_stop_desc = (
+            f"-{self.cfg.whale_daily_loss_limit_pct:.1f}%/{self.cfg.whale_consecutive_loss_limit}L/{self.cfg.whale_cooldown_hours:g}h"
+            if (self.cfg.whale_daily_loss_limit_pct > 0.0 or self.cfg.whale_consecutive_loss_limit > 0)
+            else "off"
         )
         logger.info(
             "Инициализировано состояние бота %s [mode=%s, proxy=%s]: cash=$%.2f, peak=$%.2f, active=%s, wallets=%d, "
-            "sizing=%s, trade_size_pct=%.1f%%, %s, max_buys_per_mkt=%dx, dedup=%.0fs, max_open_per_whale=%d, "
+            "sizing=%s, trade_size_pct=%.1f%%, %s, max_buys_per_mkt=%dx, dedup=%.0fs, max_open_pos_per_whale=%d, "
             "price=[$%.2f,$%.2f], neg_slip=-%.0f%%, max_spread=%.0f%%, event_cap=%.0f%%, "
-            "max_pos_per_whale_event=%d, mm_win=%.0fs, conviction=%s, "
-            "poll=%.1fs (step=%.2fs), reaction_delay=%.1fs",
+            "max_pos_per_whale_event=%d(%.0fh), whale_daily_stop=%s, daily_loss=%.1f%%, max_dd=%.1f%%, "
+            "mm_win=%.0fs, conviction=%s, poll=%.1fs (step=%.2fs), reaction_delay=%.1fs",
             state.bot_id,
             self.cfg.execution_mode,
             mask_proxy_url(self.cfg.proxy_url) or "direct",
@@ -842,6 +869,10 @@ class PolyCopyBot:
             self.cfg.max_relative_spread_pct * 100.0,
             self.cfg.max_event_exposure_pct * 100.0,
             self.cfg.max_positions_per_whale_per_event,
+            self.cfg.whale_event_cooldown_hours,
+            whale_stop_desc,
+            self.cfg.daily_loss_limit_pct,
+            self.cfg.max_drawdown_pct,
             self.cfg.mm_window_sec,
             "on" if self.cfg.enable_whale_conviction_sizing else "off",
             self.cfg.poll_interval_sec,
@@ -853,8 +884,17 @@ class PolyCopyBot:
                 "Список tracked_wallets пуст! Добавьте 3-5 кошельков в config.json или через --add-wallet."
             )
         else:
+            def _fmt_active_whale(w: TrackedWallet) -> str:
+                lo, hi = self._wallet_price_bounds(w.address)
+                px_tag = (
+                    f",price=[{lo:.2f},{hi:.2f}]"
+                    if (abs(lo - self.cfg.min_whale_price) > 1e-6 or abs(hi - self.cfg.max_whale_price) > 1e-6)
+                    else ""
+                )
+                return f"{w.label}(ignore_whale_sells={'true' if self._wallet_ignores_sells(w.address) else 'false'}{px_tag})"
+
             active_desc = ", ".join(
-                f"{w.label}(ignore_whale_sells={'true' if self._wallet_ignores_sells(w.address) else 'false'})"
+                _fmt_active_whale(w)
                 for w in wallets
                 if w.is_active
             )
@@ -1103,6 +1143,8 @@ class PolyCopyBot:
         snapshot: PortfolioSnapshot | None = None,
     ) -> None:
         await self.db.set_bot_active(self.cfg.bot_id, is_active=False, pause_reason=reason)
+        self._last_known_is_active = False
+        self._last_known_pause_reason = reason
         self._consecutive_api_errors = 0
         self._ks_daily_mtm_breach_ticks = 0
         self._ks_dd_mtm_breach_ticks = 0
@@ -1121,8 +1163,9 @@ class PolyCopyBot:
         else:
             equity = snapshot.equity_usd
             cash = snapshot.state.cash_usd
-            daily_pnl = snapshot.daily_pnl_usd
-            daily_pct = snapshot.daily_pnl_pct
+            ks_base = snapshot.daily_base_equity_usd or snapshot.state.daily_start_equity_usd
+            daily_pnl = equity - ks_base
+            daily_pct = (daily_pnl / ks_base * 100.0) if ks_base > 0 else snapshot.daily_pnl_pct
             peak = snapshot.state.peak_equity_usd
             dd_pct = snapshot.drawdown_pct
 
@@ -1139,7 +1182,12 @@ class PolyCopyBot:
     # ------------------------------------------------------------------
     # Portfolio valuation (cash + live best bids)
     # ------------------------------------------------------------------
-    async def compute_portfolio_snapshot(self, update_watermarks: bool = False) -> PortfolioSnapshot:
+    async def compute_portfolio_snapshot(
+        self,
+        update_watermarks: bool = False,
+        *,
+        now_epoch: float | None = None,
+    ) -> PortfolioSnapshot:
         state = await self.db.get_bot_state(self.cfg.bot_id)
         assert state is not None
         open_positions = await self.db.get_open_positions(self.cfg.bot_id)
@@ -1253,6 +1301,25 @@ class PolyCopyBot:
             state.daily_start_equity_usd = daily_start
             state.daily_reset_date = reset_date
 
+        if update_watermarks:
+            await self.db.record_equity_sample(
+                self.cfg.bot_id,
+                equity_usd=equity_usd,
+                realized_equity_usd=realized_equity_usd,
+                now_epoch=now_epoch,
+            )
+
+        rolling_24h_peak = await self.db.get_rolling_24h_peak_equity(
+            self.cfg.bot_id,
+            window_hours=24.0,
+            now_epoch=now_epoch,
+        )
+        if rolling_24h_peak is None:
+            rolling_24h_peak = realized_equity_usd
+        else:
+            rolling_24h_peak = max(rolling_24h_peak, realized_equity_usd)
+        daily_base = max(daily_start, rolling_24h_peak)
+
         unrealized_pnl = open_value_usd - open_cost_usd
         total_pnl = equity_usd - state.initial_balance_usd
         total_pnl_pct = (total_pnl / state.initial_balance_usd * 100.0) if state.initial_balance_usd > 0 else 0.0
@@ -1274,6 +1341,8 @@ class PolyCopyBot:
             daily_pnl_pct=daily_pnl_pct,
             drawdown_usd=drawdown_usd,
             drawdown_pct=drawdown_pct,
+            daily_base_equity_usd=daily_base,
+            rolling_24h_peak_equity_usd=rolling_24h_peak,
         )
 
     # ------------------------------------------------------------------
@@ -1328,10 +1397,17 @@ class PolyCopyBot:
                 self.cfg.ignore_whale_sells = reloaded.ignore_whale_sells
                 self.cfg.trade_size_pct = reloaded.trade_size_pct
                 self.cfg.max_usd_per_market_pct = reloaded.max_usd_per_market_pct
+                self.cfg.max_order_pct = reloaded.max_order_pct
                 self.cfg.max_total_open_pct = reloaded.max_total_open_pct
                 self.cfg.min_cash_reserve_pct = reloaded.min_cash_reserve_pct
                 self.cfg.max_event_exposure_pct = reloaded.max_event_exposure_pct
                 self.cfg.max_positions_per_whale_per_event = reloaded.max_positions_per_whale_per_event
+                self.cfg.whale_event_cooldown_hours = reloaded.whale_event_cooldown_hours
+                self.cfg.whale_daily_loss_limit_pct = reloaded.whale_daily_loss_limit_pct
+                self.cfg.whale_consecutive_loss_limit = reloaded.whale_consecutive_loss_limit
+                self.cfg.whale_cooldown_hours = reloaded.whale_cooldown_hours
+                self.cfg.daily_loss_limit_pct = reloaded.daily_loss_limit_pct
+                self.cfg.max_drawdown_pct = reloaded.max_drawdown_pct
                 self.cfg.min_whale_price = reloaded.min_whale_price
                 self.cfg.max_whale_price = reloaded.max_whale_price
                 self.cfg.max_days_to_resolution = reloaded.max_days_to_resolution
@@ -1348,7 +1424,13 @@ class PolyCopyBot:
                     configured_trade_pct = (
                         self.cfg.trade_size_pct * 100.0 if self.cfg.sizing_mode == "percent" else None
                     )
-                    sync_fn(configured_trade_pct=configured_trade_pct)
+                    try:
+                        sync_fn(
+                            configured_trade_pct=configured_trade_pct,
+                            config_max_order_pct=self.cfg.max_order_pct,
+                        )
+                    except TypeError:
+                        sync_fn(configured_trade_pct=configured_trade_pct)
                     if vault_mtime is not None:
                         self._vault_db_mtime = vault_mtime
                 except Exception as exc:
@@ -1359,6 +1441,7 @@ class PolyCopyBot:
         while not self.stop_event.is_set():
             cycle_start = time.monotonic()
             try:
+                await self._check_manual_resume_reanchor(source="poll_wallets_loop")
                 await self._maybe_hot_sync_wallets_from_config()
                 wallets = await self.db.get_active_wallets()
                 self._wallet_labels = {
@@ -1678,6 +1761,146 @@ class PolyCopyBot:
                     )
         return normalize_event_slug(slug), nrm
 
+    async def _compute_whale_open_floating_pnl(
+        self,
+        source_wallet: str,
+        *,
+        cache_ttl_sec: float = 30.0,
+    ) -> float:
+        """Compute floating MTM unrealized PnL across currently OPEN positions of a single whale."""
+        wallet_norm = (source_wallet or "").strip().lower()
+        open_positions = await self.db.get_open_positions(self.cfg.bot_id)
+        whale_open = [p for p in open_positions if (p.source_wallet or "").strip().lower() == wallet_norm]
+        if not whale_open:
+            return 0.0
+
+        now_mono = time.monotonic()
+        floating = 0.0
+        for pos in whale_open:
+            cached = self._mtm_bid_cache.get(pos.token_id)
+            if cached is not None and (now_mono - cached[0]) < cache_ttl_sec:
+                mark_px = cached[1]
+            else:
+                mark_px = float(pos.avg_entry_price)
+                try:
+                    book = await self.api.get_orderbook(pos.token_id)
+                    if book is not None:
+                        bid = get_best_bid(book)
+                        if bid is not None:
+                            mark_px = bid
+                            self._mtm_bid_cache[pos.token_id] = (now_mono, mark_px)
+                        elif get_best_ask(book) is not None:
+                            mark_px = 0.0
+                            self._mtm_bid_cache[pos.token_id] = (now_mono, mark_px)
+                except Exception:
+                    pass
+            floating += (float(pos.shares) * mark_px) - float(pos.cost_usd)
+        return round(floating, 6)
+
+    async def _check_whale_daily_stop(
+        self,
+        wallet: TrackedWallet,
+        *,
+        now_utc: datetime | None = None,
+    ) -> tuple[bool, str]:
+        """Enforce per-whale rolling 24h loss limit and consecutive LOSS stop with 20h auto-cooldown.
+
+        Blocks ONLY this whale (`SKIP_WHALE_DAILY_STOP`) while leaving all other whales active.
+        Sends a one-shot Telegram alert when a fresh cooldown activates.
+        """
+        loss_limit_pct = float(getattr(self.cfg, "whale_daily_loss_limit_pct", 0.0) or 0.0)
+        consec_limit = int(getattr(self.cfg, "whale_consecutive_loss_limit", 0) or 0)
+        if loss_limit_pct <= 0.0 and consec_limit <= 0:
+            return True, "disabled"
+
+        now_dt = now_utc or datetime.now(timezone.utc)
+        now_epoch = now_dt.timestamp()
+        cooldown_hours = max(0.0, float(getattr(self.cfg, "whale_cooldown_hours", 20.0) or 0.0))
+
+        # 1. Existing active cooldown -> block without duplicate TG spam
+        active_cd = await self.db.get_whale_cooldown(
+            self.cfg.bot_id,
+            wallet.address,
+            now_epoch=now_epoch,
+        )
+        if active_cd is not None:
+            return (
+                False,
+                f"whale_daily_stop_cooldown ({active_cd['remaining_hours']:.1f}h left; {active_cd['reason']})",
+            )
+
+        # 2. Avoid re-triggering on stale losses that occurred before a previously expired cooldown
+        prev_rec = await self.db.get_whale_cooldown_record(self.cfg.bot_id, wallet.address)
+        since_floor = (
+            float(prev_rec["triggered_epoch"])
+            if prev_rec is not None and float(prev_rec["paused_until_epoch"]) <= now_epoch
+            else None
+        )
+
+        stats = await self.db.get_whale_rolling_24h_stats(
+            self.cfg.bot_id,
+            wallet.address,
+            window_hours=24.0,
+            since_epoch_floor=since_floor,
+            now_utc=now_dt,
+        )
+        realized_24h = float(stats["realized_pnl_24h_usd"])
+        consec_losses = int(stats["consecutive_losses_24h"])
+        floating_usd = await self._compute_whale_open_floating_pnl(wallet.address)
+
+        trigger_reason = ""
+        if consec_limit > 0 and consec_losses >= consec_limit:
+            trigger_reason = f"consecutive_losses_24h ({consec_losses} >= {consec_limit})"
+
+        if not trigger_reason and loss_limit_pct > 0.0:
+            eff_eq = await self._compute_effective_equity_usd()
+            if eff_eq <= 0.0:
+                st = await self.db.get_bot_state(self.cfg.bot_id)
+                eff_eq = float(st.initial_balance_usd) if st is not None else 0.0
+            total_24h_pnl = realized_24h + floating_usd
+            loss_pct = (total_24h_pnl / eff_eq * 100.0) if eff_eq > 0.0 else 0.0
+            if loss_pct <= -loss_limit_pct + 1e-9:
+                trigger_reason = (
+                    f"whale_24h_loss ({total_24h_pnl:+.2f}$ / eq=${eff_eq:.2f} = {loss_pct:+.2f}% "
+                    f"<= -{loss_limit_pct:.1f}%; real={realized_24h:+.2f}$, mtm={floating_usd:+.2f}$)"
+                )
+
+        if not trigger_reason:
+            return True, "ok"
+
+        newly_activated, _until_epoch = await self.db.activate_whale_cooldown(
+            self.cfg.bot_id,
+            wallet.address,
+            cooldown_hours=cooldown_hours,
+            reason=trigger_reason,
+            now_epoch=now_epoch,
+        )
+        if newly_activated:
+            logger.warning(
+                "WHALE_DAILY_STOP АКТИВИРОВАН [%s] на %.0fч: %s",
+                wallet.label,
+                cooldown_hours,
+                trigger_reason,
+            )
+            try:
+                await self.tg.notify_whale_daily_stop(
+                    bot_id=self.cfg.bot_id,
+                    wallet_label=wallet.label,
+                    wallet_addr=wallet.address,
+                    reason=trigger_reason,
+                    cooldown_hours=cooldown_hours,
+                    realized_24h_usd=realized_24h,
+                    floating_usd=floating_usd,
+                    consecutive_losses=consec_losses,
+                )
+            except Exception as tg_exc:
+                logger.warning("Ошибка отправки Telegram notify_whale_daily_stop: %s", tg_exc)
+
+        return (
+            False,
+            f"whale_daily_stop ({trigger_reason}; cooldown={cooldown_hours:g}h)",
+        )
+
     async def _check_whale_event_cap(
         self,
         source_wallet: str,
@@ -1685,12 +1908,13 @@ class PolyCopyBot:
         neg_risk_market_id: str,
         *,
         include_in_flight: bool = True,
+        now_utc: datetime | None = None,
     ) -> tuple[bool, str]:
-        """Enforce max OPEN positions per (single whale, canonical event_slug / negRiskMarketID).
+        """Enforce max positions per (single whale, canonical event_slug / negRiskMarketID).
 
-        Preserves cross-whale `event_cap` (e.g. 7%) when two distinct whales independently
-        bet on the same match, while preventing a single whale from doubling down across
-        correlated markets of the same match (e.g. ML + Spread or O/U 226.5 + O/U 229.5).
+        Blocks same-whale correlated re-entries while OPEN and, when `whale_event_cooldown_hours > 0`
+        (Live: 24h), also for 24h after a previous entry into the same match even after closure.
+        Preserves cross-whale `event_cap` (e.g. 7%) for distinct whales independently betting the match.
         """
         limit = int(getattr(self.cfg, "max_positions_per_whale_per_event", 0) or 0)
         if limit <= 0:
@@ -1700,11 +1924,14 @@ class PolyCopyBot:
             return True, "no_event_key"
 
         wallet_norm = (source_wallet or "").strip().lower()
+        cooldown_h = float(getattr(self.cfg, "whale_event_cooldown_hours", 0.0) or 0.0)
         db_cnt = await self.db.get_whale_event_open_count(
             self.cfg.bot_id,
             wallet_norm,
             event_slug=event_slug,
             neg_risk_market_id=neg_risk_market_id,
+            cooldown_hours=cooldown_h,
+            now_utc=now_utc,
         )
         pending_cnt = (
             max((self._in_flight_whale_event_counts.get((wallet_norm, k), 0) for k in keys), default=0)
@@ -1714,9 +1941,10 @@ class PolyCopyBot:
         total_cnt = db_cnt + pending_cnt
         if total_cnt >= limit:
             ev_label = (normalize_event_slug(event_slug) or neg_risk_market_id)[:48]
+            win_txt = f"/{cooldown_h:g}h" if cooldown_h > 0.0 else ""
             return (
                 False,
-                f"whale_event_cap ({ev_label}: open={db_cnt}+in_flight={pending_cnt} >= {limit})",
+                f"whale_event_cap ({ev_label}: count{win_txt}={db_cnt}+in_flight={pending_cnt} >= {limit})",
             )
         return True, "ok"
 
@@ -1776,6 +2004,7 @@ class PolyCopyBot:
         whale_usdc: float,
         *,
         sizing: CopySizingPlan | None = None,
+        source_wallet: str = "",
     ) -> tuple[bool, str]:
         state = await self.db.get_bot_state(self.cfg.bot_id)
         if state is None or not state.is_active:
@@ -1785,17 +2014,18 @@ class PolyCopyBot:
         if whale_usdc < self.cfg.min_whale_trade_usd:
             return False, f"whale_size_low (${whale_usdc:.2f} < ${self.cfg.min_whale_trade_usd:.2f})"
 
-        if wallet_price < self.cfg.min_whale_price:
+        min_px, max_px = self._wallet_price_bounds(source_wallet)
+        if wallet_price < min_px:
             return (
                 False,
-                f"price_out_of_range (SKIP_PRICE_LOW: ${wallet_price:.4f} < min ${self.cfg.min_whale_price:.2f}, "
-                f"range [${self.cfg.min_whale_price:.2f}, ${self.cfg.max_whale_price:.2f}])",
+                f"price_out_of_range (SKIP_PRICE_LOW: ${wallet_price:.4f} < min ${min_px:.2f}, "
+                f"range [${min_px:.2f}, ${max_px:.2f}])",
             )
-        if wallet_price > self.cfg.max_whale_price:
+        if wallet_price > max_px:
             return (
                 False,
-                f"price_out_of_range (SKIP_PRICE_HIGH: ${wallet_price:.4f} > max ${self.cfg.max_whale_price:.2f}, "
-                f"range [${self.cfg.min_whale_price:.2f}, ${self.cfg.max_whale_price:.2f}])",
+                f"price_out_of_range (SKIP_PRICE_HIGH: ${wallet_price:.4f} > max ${max_px:.2f}, "
+                f"range [${min_px:.2f}, ${max_px:.2f}])",
             )
 
         plan = sizing
@@ -1921,6 +2151,34 @@ class PolyCopyBot:
                     wallet_price,
                     whale_usdc,
                     mm_reason,
+                )
+            return
+
+        wstop_ok, wstop_reason = await self._check_whale_daily_stop(wallet)
+        if not wstop_ok:
+            inserted = await self.db.record_skip(
+                bot_id=self.cfg.bot_id,
+                action="SKIP_WHALE_DAILY_STOP",
+                source_wallet=wallet.address,
+                tx_hash=tx_hash,
+                market_question=question,
+                token_id=token_id,
+                outcome=outcome,
+                wallet_price=wallet_price,
+                sim_price=None,
+                slippage_pct=None,
+                size_usd=whale_usdc,
+                note=wstop_reason,
+            )
+            if inserted:
+                logger.warning(
+                    "SKIP_WHALE_DAILY_STOP [%s] %s (%s) @ $%.4f ($%.0f): %s",
+                    wallet.label,
+                    question[:50],
+                    outcome,
+                    wallet_price,
+                    whale_usdc,
+                    wstop_reason,
                 )
             return
 
@@ -2054,7 +2312,11 @@ class PolyCopyBot:
         sizing = compute_copy_sizing(eff_eq, self.cfg, conviction_mult=conv_mult)
 
         passed, reason = await self._check_buy_filters(
-            condition_id, wallet_price, whale_usdc, sizing=sizing
+            condition_id,
+            wallet_price,
+            whale_usdc,
+            sizing=sizing,
+            source_wallet=wallet.address,
         )
         if not passed:
             filter_action = "SKIP_FILTER"
@@ -2508,6 +2770,7 @@ class PolyCopyBot:
                 return
 
             paper_fee_rate, paper_fee_exp = await self._paper_fee_schedule(condition_id)
+            w_min_px, w_max_px = self._wallet_price_bounds(wallet.address)
             sim = simulate_buy_from_book(
                 book=book,
                 order_usd=order_usd,
@@ -2515,8 +2778,8 @@ class PolyCopyBot:
                 fee_rate=self.cfg.fee_rate,
                 max_slippage_pct=self.cfg.max_slippage_pct,
                 max_slippage_abs=self.cfg.max_slippage_abs,
-                min_exec_price=self.cfg.min_whale_price,
-                max_exec_price=self.cfg.max_whale_price,
+                min_exec_price=w_min_px,
+                max_exec_price=w_max_px,
                 max_negative_slippage_pct=self.cfg.max_negative_slippage_pct,
                 max_relative_spread_pct=self.cfg.max_relative_spread_pct,
                 fee_schedule_rate=paper_fee_rate,
@@ -2675,8 +2938,37 @@ class PolyCopyBot:
                         )
                     return
 
+                wstop_ok2, wstop_reason2 = await self._check_whale_daily_stop(wallet)
+                if not wstop_ok2:
+                    await self.db.record_skip(
+                        bot_id=self.cfg.bot_id,
+                        action="SKIP_WHALE_DAILY_STOP",
+                        source_wallet=wallet.address,
+                        tx_hash=tx_hash,
+                        market_question=question,
+                        token_id=token_id,
+                        outcome=outcome,
+                        wallet_price=wallet_price,
+                        sim_price=sim.vwap_price,
+                        slippage_pct=sim.slippage_pct,
+                        size_usd=order_usd,
+                        note=f"post_delay_{wstop_reason2}",
+                    )
+                    logger.warning(
+                        "SKIP_WHALE_DAILY_STOP (после задержки) [%s] %s (%s): %s",
+                        wallet.label,
+                        question[:50],
+                        outcome,
+                        wstop_reason2,
+                    )
+                    return
+
                 passed, reason = await self._check_buy_filters(
-                    condition_id, wallet_price, whale_usdc, sizing=sizing
+                    condition_id,
+                    wallet_price,
+                    whale_usdc,
+                    sizing=sizing,
+                    source_wallet=wallet.address,
                 )
                 if not passed:
                     await self.db.record_skip(
@@ -3047,6 +3339,7 @@ class PolyCopyBot:
                         neg_risk_market_id=neg_risk_market_id,
                         max_event_exposure_usd=sizing.max_event_exposure_usd,
                         max_positions_per_whale_per_event=self.cfg.max_positions_per_whale_per_event,
+                        whale_event_cooldown_hours=self.cfg.whale_event_cooldown_hours,
                         deduct_fee_from_cash=False,
                     )
                     return True, c_ok, c_cash, r_act, r_rsn
@@ -4125,23 +4418,34 @@ class PolyCopyBot:
         mode_tag = "MTM / плавающий" if snap.unrealized_pnl_usd < -0.01 else "Факт"
 
         daily_start = snap.state.daily_start_equity_usd
+        rolling_24h_peak = snap.rolling_24h_peak_equity_usd or realized_eq
+        daily_base = max(daily_start, rolling_24h_peak)
+        if snap.daily_base_equity_usd > 0.0:
+            daily_base = max(daily_base, snap.daily_base_equity_usd)
+        ks_daily_pnl_usd = snap.equity_usd - daily_base
+        ks_daily_pnl_pct = (ks_daily_pnl_usd / daily_base * 100.0) if daily_base > 0 else 0.0
         realized_daily_pct = (
-            ((realized_eq - daily_start) / daily_start * 100.0) if daily_start > 0 else 0.0
+            ((realized_eq - daily_base) / daily_base * 100.0) if daily_base > 0 else 0.0
+        )
+        base_note = (
+            f"base=max(day=${daily_start:,.2f}, 24h_peak=${rolling_24h_peak:,.2f}), "
+            if rolling_24h_peak > daily_start + 0.01
+            else ""
         )
         peak_eq = snap.state.peak_equity_usd
         realized_dd_pct = (
             (max(0.0, peak_eq - realized_eq) / peak_eq * 100.0) if peak_eq > 0 else 0.0
         )
 
-        # 1. Daily loss limit check (honest MTM equity)
-        if snap.daily_pnl_pct <= -self.cfg.daily_loss_limit_pct:
+        # 1. Daily loss limit check (honest MTM equity vs max(daily_start, rolling_24h_peak))
+        if ks_daily_pnl_pct <= -self.cfg.daily_loss_limit_pct:
             is_fact_daily = realized_daily_pct <= -self.cfg.daily_loss_limit_pct
             if is_fact_daily:
                 reason = (
                     f"Daily loss limit breached (Факт): "
-                    f"${daily_start:,.2f} -> ${snap.equity_usd:,.2f} "
-                    f"({snap.daily_pnl_pct:+.1f}% <= -{self.cfg.daily_loss_limit_pct:.1f}%, "
-                    f"delta={snap.daily_pnl_usd:+.2f}$, realized={realized_pnl_total:+.2f}$, "
+                    f"${daily_base:,.2f} -> ${snap.equity_usd:,.2f} "
+                    f"({ks_daily_pnl_pct:+.1f}% <= -{self.cfg.daily_loss_limit_pct:.1f}%, "
+                    f"{base_note}delta={ks_daily_pnl_usd:+.2f}$, realized={realized_pnl_total:+.2f}$, "
                     f"mtm={snap.unrealized_pnl_usd:+.2f}$)"
                 )
                 await self._trigger_kill_switch(reason, snapshot=snap)
@@ -4151,21 +4455,22 @@ class PolyCopyBot:
             if self._ks_daily_mtm_breach_ticks >= debounce_ticks:
                 reason = (
                     f"Daily loss limit breached ({mode_tag}, {self._ks_daily_mtm_breach_ticks}/{debounce_ticks} тиков): "
-                    f"${daily_start:,.2f} -> ${snap.equity_usd:,.2f} "
-                    f"({snap.daily_pnl_pct:+.1f}% <= -{self.cfg.daily_loss_limit_pct:.1f}%, "
-                    f"delta={snap.daily_pnl_usd:+.2f}$, realized={realized_pnl_total:+.2f}$, "
+                    f"${daily_base:,.2f} -> ${snap.equity_usd:,.2f} "
+                    f"({ks_daily_pnl_pct:+.1f}% <= -{self.cfg.daily_loss_limit_pct:.1f}%, "
+                    f"{base_note}delta={ks_daily_pnl_usd:+.2f}$, realized={realized_pnl_total:+.2f}$, "
                     f"mtm={snap.unrealized_pnl_usd:+.2f}$)"
                 )
                 await self._trigger_kill_switch(reason, snapshot=snap)
                 return True
             logger.warning(
-                "KILL-SWITCH предупреждение (Daily MTM тик %d/%d): $%.2f -> $%.2f (%.1f%% <= -%.1f%%, realized=%+.2f$, mtm=%+.2f$)",
+                "KILL-SWITCH предупреждение (Daily MTM тик %d/%d): $%.2f -> $%.2f (%.1f%% <= -%.1f%%, %srealized=%+.2f$, mtm=%+.2f$)",
                 self._ks_daily_mtm_breach_ticks,
                 debounce_ticks,
-                daily_start,
+                daily_base,
                 snap.equity_usd,
-                snap.daily_pnl_pct,
+                ks_daily_pnl_pct,
                 self.cfg.daily_loss_limit_pct,
+                base_note,
                 realized_pnl_total,
                 snap.unrealized_pnl_usd,
             )
@@ -4175,7 +4480,7 @@ class PolyCopyBot:
                 self._ks_daily_mtm_breach_ticks,
                 debounce_ticks,
                 snap.equity_usd,
-                snap.daily_pnl_pct,
+                ks_daily_pnl_pct,
                 self.cfg.daily_loss_limit_pct,
             )
             self._ks_daily_mtm_breach_ticks = 0
@@ -4231,9 +4536,120 @@ class PolyCopyBot:
 
         return False
 
+    async def _reanchor_hwm_on_manual_resume(
+        self,
+        *,
+        prev_reason: str,
+        source: str,
+        now_epoch: float | None = None,
+    ) -> tuple[bool, PortfolioSnapshot, str]:
+        """Re-anchor peak_equity_usd, daily_start_equity_usd, and rolling_24h_peak on manual resume.
+
+        Prevents an immediate Kill-Switch re-trigger on tick 1 after manual resume from a
+        `peak_drawdown` / `daily_loss` pause (whether resumed via Telegram `/resume` or externally
+        via Dashboard / TG Hub control bridge writing `is_active: 0 -> 1` in SQLite).
+        """
+        self._consecutive_api_errors = 0
+        self._ks_daily_mtm_breach_ticks = 0
+        self._ks_dd_mtm_breach_ticks = 0
+        await self.db.advance_all_wallets_ts(int(time.time() if now_epoch is None else now_epoch))
+
+        snap = await self.compute_portfolio_snapshot(update_watermarks=False, now_epoch=now_epoch)
+        honest_eq = float(snap.equity_usd)
+        old_peak = float(snap.state.peak_equity_usd)
+        old_daily_start = float(snap.state.daily_start_equity_usd)
+        old_24h_peak = float(snap.rolling_24h_peak_equity_usd)
+        old_daily_base = max(old_daily_start, old_24h_peak)
+
+        old_dd_pct = ((old_peak - honest_eq) / old_peak * 100.0) if old_peak > 0 else 0.0
+        old_daily_pnl_pct = (
+            ((honest_eq - old_daily_base) / old_daily_base * 100.0) if old_daily_base > 0 else 0.0
+        )
+
+        reason_low = (prev_reason or "").lower()
+        was_ks_dd = ("max drawdown" in reason_low) or ("peak_drawdown" in reason_low)
+        was_ks_daily = ("daily loss" in reason_low) or ("daily_loss" in reason_low)
+        dd_would_retrigger = old_dd_pct >= float(self.cfg.max_drawdown_pct) - 1e-9
+        daily_would_retrigger = old_daily_pnl_pct <= -float(self.cfg.daily_loss_limit_pct) + 1e-9
+
+        should_reanchor = was_ks_dd or was_ks_daily or dd_would_retrigger or daily_would_retrigger
+        if should_reanchor:
+            await self.db.update_equity_watermarks(
+                bot_id=self.cfg.bot_id,
+                peak_equity_usd=honest_eq,
+                daily_start_equity_usd=honest_eq,
+                daily_reset_date=self._today_local_str(),
+            )
+            await self.db.reset_rolling_24h_peak_equity(
+                self.cfg.bot_id,
+                honest_eq,
+                now_epoch=now_epoch,
+            )
+            await self.db.clear_last_pause_reason(self.cfg.bot_id)
+            logger.warning(
+                "MANUAL_RESUME_REANCHOR_HWM [%s] (source=%s, prev_reason=%r): "
+                "peak_equity $%.2f -> $%.2f, daily_start $%.2f -> $%.2f, rolling_24h_peak $%.2f -> $%.2f "
+                "(old_dd=-%.1f%%, old_daily=%+.1f%%)",
+                self.cfg.bot_id,
+                source,
+                (prev_reason or "")[:120],
+                old_peak,
+                honest_eq,
+                old_daily_start,
+                honest_eq,
+                old_24h_peak,
+                honest_eq,
+                old_dd_pct,
+                old_daily_pnl_pct,
+            )
+            snap = await self.compute_portfolio_snapshot(update_watermarks=False, now_epoch=now_epoch)
+            reset_note = (
+                f"\nHWM и дневная база перепривязаны к текущей честной equity (${honest_eq:,.2f})."
+            )
+            return True, snap, reset_note
+
+        await self.db.clear_last_pause_reason(self.cfg.bot_id)
+        return False, snap, ""
+
+    async def _check_manual_resume_reanchor(
+        self,
+        *,
+        source: str = "external_db",
+        now_epoch: float | None = None,
+    ) -> bool:
+        """Detect external DB transition `is_active: 0 -> 1` (e.g. TG Hub / Dashboard) and re-anchor HWM."""
+        state = await self.db.get_bot_state(self.cfg.bot_id)
+        if state is None:
+            return False
+
+        if not state.is_active:
+            self._last_known_is_active = False
+            self._last_known_pause_reason = (
+                state.pause_reason or state.last_pause_reason or self._last_known_pause_reason
+            )
+            return False
+
+        transitioned_from_pause = (self._last_known_is_active is False) or bool(
+            (state.last_pause_reason or "").strip()
+        )
+        if transitioned_from_pause:
+            prev_reason = self._last_known_pause_reason or state.last_pause_reason or ""
+            reanchored, _snap, _note = await self._reanchor_hwm_on_manual_resume(
+                prev_reason=prev_reason,
+                source=source,
+                now_epoch=now_epoch,
+            )
+            self._last_known_is_active = True
+            self._last_known_pause_reason = None
+            return reanchored
+
+        self._last_known_is_active = True
+        return False
+
     async def kill_switch_loop(self) -> None:
         logger.info(
-            "Запущен мониторинг Kill-Switch (интервал %.0f сек; дневной лимит -%.1f%%, макс. просадка -%.1f%%, peak=realized, mtm_debounce=%d тика)",
+            "Запущен мониторинг Kill-Switch (интервал %.0f сек; дневной лимит -%.1f%% от max(day_start,24h_peak), "
+            "макс. просадка -%.1f%%, peak=realized, mtm_debounce=%d тика)",
             self.cfg.kill_switch_check_interval_sec,
             self.cfg.daily_loss_limit_pct,
             self.cfg.max_drawdown_pct,
@@ -4242,6 +4658,7 @@ class PolyCopyBot:
         await self._sleep_cancelable(10.0)
         while not self.stop_event.is_set():
             try:
+                await self._check_manual_resume_reanchor(source="kill_switch_loop")
                 snap = await self.compute_portfolio_snapshot(update_watermarks=True)
                 await self._evaluate_kill_switch_snapshot(snap)
             except asyncio.CancelledError:
@@ -5016,39 +5433,31 @@ class PolyCopyBot:
             is_active=False,
             pause_reason="Manual pause via Telegram",
         )
+        self._last_known_is_active = False
+        self._last_known_pause_reason = "Manual pause via Telegram"
         logger.info("Бот поставлен на ручную паузу через Telegram.")
         return "⏸ Бот поставлен на паузу. Новые входы остановлены. Для запуска отправьте /resume"
 
     async def cmd_resume(self, _args: str) -> str:
         state = await self.db.get_bot_state(self.cfg.bot_id)
-        prev_reason = (state.pause_reason or "") if state else ""
+        prev_reason = (
+            (state.pause_reason or state.last_pause_reason or self._last_known_pause_reason or "")
+            if state
+            else ""
+        )
 
-        self._consecutive_api_errors = 0
-        self._ks_daily_mtm_breach_ticks = 0
-        self._ks_dd_mtm_breach_ticks = 0
-        await self.db.advance_all_wallets_ts(int(time.time()))
-
-        snap = await self.compute_portfolio_snapshot(update_watermarks=False)
-        realized_eq = snap.state.cash_usd + snap.open_cost_usd
-        reset_note = ""
-        if "Daily loss" in prev_reason:
-            await self.db.update_equity_watermarks(
-                bot_id=self.cfg.bot_id,
-                peak_equity_usd=max(snap.state.peak_equity_usd, realized_eq),
-                daily_start_equity_usd=snap.equity_usd,
-                daily_reset_date=self._today_local_str(),
-            )
-            reset_note = f"\nБаза дневного PnL сброшена на текущую equity (${snap.equity_usd:,.2f})."
-        elif "Max drawdown" in prev_reason:
-            await self.db.update_equity_watermarks(
-                bot_id=self.cfg.bot_id,
-                peak_equity_usd=realized_eq,
-                daily_start_equity_usd=snap.state.daily_start_equity_usd,
-                daily_reset_date=self._today_local_str(),
-            )
-            reset_note = f"\nПик equity сброшен на текущий реализованный капитал (${realized_eq:,.2f})."
-
-        await self.db.set_bot_active(self.cfg.bot_id, is_active=True, pause_reason=None)
+        _reanchored, snap, reset_note = await self._reanchor_hwm_on_manual_resume(
+            prev_reason=prev_reason,
+            source="telegram_cmd",
+        )
+        await self.db.set_bot_active(
+            self.cfg.bot_id,
+            is_active=True,
+            pause_reason=None,
+            clear_last_pause_reason=True,
+        )
+        self._last_known_is_active = True
+        self._last_known_pause_reason = None
         logger.info("Бот возобновлён через Telegram (prev_reason=%r).", prev_reason)
         return (
             f"🟢 Бот возобновлён! Текущая equity: <b>${snap.equity_usd:,.2f}</b>.\n"

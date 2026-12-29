@@ -211,7 +211,7 @@ class TestSQLiteAccounting(unittest.IsolatedAsyncioTestCase):
         from src.config import load_config
 
         cfg = load_config("config.json")
-        self.assertEqual(len(cfg.tracked_wallets), 27)
+        self.assertEqual(len(cfg.tracked_wallets), 35)
         self.assertEqual(cfg.sizing_mode, "percent")
         self.assertAlmostEqual(cfg.trade_size_pct, 0.035)
         self.assertAlmostEqual(cfg.max_usd_per_market_pct, 0.035)
@@ -224,67 +224,44 @@ class TestSQLiteAccounting(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cfg.min_order_usd, 5.0)
         self.assertEqual(cfg.max_days_to_resolution, 30.0)
         self.assertEqual(cfg.max_open_positions_per_whale, 5)
-        labels = [w.label for w in cfg.tracked_wallets]
-        self.assertEqual(
-            labels,
-            [
-                "COMEONDUDE · Спорт",
-                "Richidd · Спорт/Кибер",
-                "LuckyLoo · Спорт",
-                "Limousin · Спорт",
-                "GetsOnBase · Спорт",
-                "CORGII · Киберспорт",
-                "sange772 · Киберспорт",
-                "Ticklepickles4444 · Киберспорт",
-                "Samael-of-Rome · События",
-                "WarriorPooh · События",
-                "cornboy · Крипта-короткая",
-                "Liquidifier · Микс",
-                "rowdymoose7215 · Спорт",
-                "jembolen · Спорт",
-                "0to200k · Киберспорт",
-                "RNGUzi · Киберспорт",
-                "monohydrate · Крипта-короткая",
-                "iagoWFLD · Крипта-короткая",
-                "clazzy1 · События",
-                "Sdfghji · События",
-                "cosmicxbt · Спорт",
-                "sinasinner · Спорт",
-                "JhonAlexanderHinestroza · Спорт",
-                "skk1ch · Спорт",
-                "fg383dgjdflk2 · Киберспорт",
-                "0xb14d_nba · Спорт",
-                "PeruvianPuffPepper · События",
-            ],
-        )
         self.assertTrue(all(w.category for w in cfg.tracked_wallets))
-        # Audit 2026-12-19 cleanup: Richidd disabled alongside sinasinner/fg383/LuckyLoo/iagoWFLD -> 13/27 active
+        # Audit 2026-12-29 rotation (8 EVICT -> 8 ADD_PAPER): 5 kept + 8 new = 13/35 active
         self.assertEqual(sum(1 for w in cfg.tracked_wallets if w.is_active), 13)
         by_name = {w.label.split(" · ")[0]: w for w in cfg.tracked_wallets}
-        for disabled_name in ("Richidd", "sinasinner", "fg383dgjdflk2", "LuckyLoo", "iagoWFLD"):
-            self.assertFalse(by_name[disabled_name].is_active, f"{disabled_name} must be disabled")
-        for new5_name in ("cosmicxbt", "JhonAlexanderHinestroza", "skk1ch", "0xb14d_nba", "PeruvianPuffPepper"):
-            self.assertTrue(by_name[new5_name].is_active, f"{new5_name} must remain active")
-        self.assertTrue(by_name["Liquidifier"].is_active)
+        for evicted_name in (
+            "CORGII",
+            "Liquidifier",
+            "WarriorPooh",
+            "COMEONDUDE",
+            "GetsOnBase",
+            "jembolen",
+            "clazzy1",
+            "PeruvianPuffPepper",
+            "Richidd",
+            "sinasinner",
+            "fg383dgjdflk2",
+            "LuckyLoo",
+            "iagoWFLD",
+            "Ticklepickles4444",
+        ):
+            self.assertFalse(by_name[evicted_name].is_active, f"{evicted_name} must be disabled")
+        for kept_name in ("Limousin", "skk1ch", "0xb14d_nba", "JhonAlexanderHinestroza", "cosmicxbt"):
+            self.assertTrue(by_name[kept_name].is_active, f"{kept_name} must remain active")
+        for new_non_sport in ("willsom", "perfectnostalgia", "lamyk", "QR1", "Crypto-Joe"):
+            w = by_name[new_non_sport]
+            self.assertTrue(w.is_active, f"{new_non_sport} must be active")
+            self.assertTrue(w.ignore_whale_sells)
+            self.assertEqual(cfg.wallet_price_bounds(w.address), (0.35, 0.75))
+        for new_sport in ("mde4life1986", "double6", "Pro2wo"):
+            w = by_name[new_sport]
+            self.assertTrue(w.is_active, f"{new_sport} must be active")
+            self.assertTrue(w.ignore_whale_sells)
+            self.assertEqual(cfg.wallet_price_bounds(w.address), (0.40, 0.65))
+        self.assertFalse(by_name["Liquidifier"].is_active)
         self.assertTrue(by_name["Liquidifier"].ignore_whale_sells)
         self.assertTrue(cfg.wallet_ignores_sells(by_name["Liquidifier"].address))
-        new_whales = cfg.tracked_wallets[20:]
-        self.assertEqual(len(new_whales), 7)
-        self.assertTrue(all(w.ignore_whale_sells is True for w in new_whales))
-        self.assertTrue(all(cfg.wallet_ignores_sells(w.address) for w in new_whales))
-        self.assertTrue(
-            all(
-                (w.ignore_whale_sells is True if "Liquidifier" in w.label else w.ignore_whale_sells is None)
-                for w in cfg.tracked_wallets[:20]
-            )
-        )
-        self.assertFalse(cfg.wallet_ignores_sells(cfg.tracked_wallets[3].address))  # Limousin unchanged
-        self.assertEqual(len({w.address.lower() for w in cfg.tracked_wallets}), 27)
-        self.assertTrue(all(len(w.address) == 42 and w.address.startswith("0x") for w in new_whales))
-        tickle = next(w for w in cfg.tracked_wallets if "Ticklepickles4444" in w.label)
-        self.assertFalse(tickle.is_active)
-        limousin = next(w for w in cfg.tracked_wallets if "Limousin" in w.label)
-        self.assertTrue(limousin.is_active)
+        self.assertEqual(len({w.address.lower() for w in cfg.tracked_wallets}), 35)
+        self.assertTrue(all(len(w.address) == 42 and w.address.startswith("0x") for w in cfg.tracked_wallets))
 
         with tempfile.TemporaryDirectory() as tmpdir:
             db = SimDatabase(Path(tmpdir) / "sim_bots.db")
@@ -355,8 +332,8 @@ class TestSQLiteAccounting(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(active_after_prune), 13)
 
             wstats = await db.get_wallet_stats("poly_copy")
-            # 13 active tracked wallets + 1 disabled wallet with historical trades (Richidd) = 14 entries
-            self.assertEqual(len(wstats), 14)
+            # 13 active tracked wallets + 2 disabled wallets with historical trades (COMEONDUDE, Richidd) = 15 entries
+            self.assertEqual(len(wstats), 15)
             self.assertEqual(wstats[0]["label"], "COMEONDUDE · Спорт")
             self.assertAlmostEqual(wstats[0]["realized_pnl_usd"], 58.5, places=4)
             self.assertEqual(wstats[0]["skip_slippage"], 1)

@@ -420,3 +420,27 @@ class TelegramNotifier:
             f"Новые покупки заблокированы. После проверки возобновите работу командой /resume"
         )
         await self.send_message(msg)
+
+    async def notify_whale_daily_stop(
+        self,
+        *,
+        bot_id: str,
+        wallet_label: str,
+        wallet_addr: str,
+        reason: str,
+        cooldown_hours: float,
+        realized_24h_usd: float,
+        floating_usd: float,
+        consecutive_losses: int,
+    ) -> bool:
+        msg = (
+            f"🛑 <b>WHALE DAILY STOP — КИТ НА ПАУЗЕ ({cooldown_hours:g}ч)</b>\n\n"
+            f"<b>Бот:</b> <code>{esc(bot_id)}</code>\n"
+            f"<b>Кит:</b> <b>{esc(wallet_label)}</b> (<code>{short_addr(wallet_addr)}</code>)\n"
+            f"<b>Причина:</b> <code>{esc(reason)}</code>\n"
+            f"<b>PnL кита (24ч):</b> реализ. {realized_24h_usd:+.2f}$ | плав. {floating_usd:+.2f}$ | "
+            f"серия LOSS: <b>{consecutive_losses}</b>\n\n"
+            f"Новые входы только этого кита заблокированы (<code>SKIP_WHALE_DAILY_STOP</code>) на {cooldown_hours:g} ч. "
+            f"Остальные киты продолжают работу."
+        )
+        return await self.send_message(msg)
