@@ -654,9 +654,109 @@ class TestDailyKillSwitchRolling24hAndManualResumeReanchor(unittest.IsolatedAsyn
             guardrails=WalletSafetyGuardrails(max_trade_pct=4.0, source="vault_db"),
             config_max_order_pct=2.5,
         )
-        self.assertAlmostEqual(eff2 or 0.0, 2.5)
+        self.assertEqual(eff2 or 0.0, 2.5)
         self.assertFalse(conflict2)
         self.assertAlmostEqual(ex.cfg.max_order_pct or 0.0, 2.5)
+
+    async def test_paper_3tick_fact_drawdown_debounce_prevents_closing_book_false_pause_and_live_cfg_isolated(
+        self,
+    ) -> None:
+        """Reproduces 2026-12-29 22:29:04Z sim_poly_copy 1-tick closing-book dip 57s before Everton WIN:
+        with ks_debounce_fact_drawdown=True (Paper), tick 1 only warns and resets when equity recovers;
+        only 3 consecutive ticks trip Kill-Switch. Also confirms Paper=12 active (no Limousin) and
+        live/config.copy.live.json remains untouched (1/1 Limousin, ks_debounce_fact_drawdown=False)."""
+        paper_cfg = load_config("config.json")
+        live_cfg = load_config("live/config.copy.live.json")
+
+        paper_active = [w.label.split(" · ")[0] for w in paper_cfg.tracked_wallets if w.is_active]
+        self.assertEqual(len(paper_active), 12)
+        self.assertNotIn("Limousin", paper_active)
+        self.assertTrue(paper_cfg.ks_debounce_fact_drawdown)
+        self.assertEqual(paper_cfg.max_positions_per_whale_per_event, 1)
+        self.assertAlmostEqual(paper_cfg.whale_event_cooldown_hours, 24.0)
+        self.assertAlmostEqual(paper_cfg.whale_daily_loss_limit_pct, 4.5)
+        self.assertEqual(paper_cfg.whale_consecutive_loss_limit, 3)
+        self.assertAlmostEqual(paper_cfg.whale_cooldown_hours, 20.0)
+        self.assertAlmostEqual(paper_cfg.trade_size_pct, 0.03)
+        self.assertEqual(paper_cfg.max_open_positions_per_whale, 3)
+
+        live_active = [w.label.split(" · ")[0] for w in live_cfg.tracked_wallets if w.is_active]
+        self.assertEqual(live_active, ["Limousin"])
+        self.assertFalse(live_cfg.ks_debounce_fact_drawdown)
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = BotConfig(
+                bot_id="poly_copy",
+                db_path=str(Path(td) / "paper_ks.db"),
+                execution_mode="PAPER",
+                initial_balance_usd=2000.0,
+                daily_loss_limit_pct=20.0,
+                max_drawdown_pct=30.0,
+                ks_debounce_fact_drawdown=True,
+            )
+            bot = PolyCopyBot(cfg)
+            bot.tg.notify_kill_switch = AsyncMock()
+            await bot.db.connect()
+            try:
+                today = bot._today_local_str()
+                await bot.db.ensure_bot_state(cfg.bot_id, 2000.0, today)
+                # Realized equity = $3,531.28 vs peak $5,191.91 (-32.0% >= 30%), plus open position cost $141.49
+                await bot.db.conn.execute(
+                    "UPDATE bots_state SET cash_usd = 3389.79 WHERE bot_id = ?", (cfg.bot_id,)
+                )
+                await bot.db.update_equity_watermarks(cfg.bot_id, 5191.91, 4030.00, today)
+                await bot.db.commit_buy(
+                    bot_id=cfg.bot_id,
+                    source_wallet=W_OTHER,
+                    tx_hash="0xeverton_open",
+                    condition_id="0xcond_ev",
+                    market_question="Everton vs Man City O/U 2.5",
+                    token_id="tok_ev",
+                    outcome="Under",
+                    wallet_price=0.40,
+                    sim_price=0.40,
+                    slippage_pct=0.0,
+                    gross_usd=141.49,
+                    shares=343.42,
+                    fee_usd=0.0,
+                )
+                # Restore cash so cash + open_cost = $3,531.28 (realized DD = -32.0%)
+                await bot.db.conn.execute(
+                    "UPDATE bots_state SET cash_usd = 3389.79 WHERE bot_id = ?", (cfg.bot_id,)
+                )
+                await bot.db.conn.commit()
+
+                async def tick_bid(px: float) -> bool:
+                    bot.api.get_orderbook = AsyncMock(
+                        return_value={"bids": [{"price": f"{px:.2f}", "size": "500"}], "asks": [{"price": f"{min(0.99, px + 0.01):.2f}", "size": "500"}]}
+                    )
+                    snap = await bot.compute_portfolio_snapshot(update_watermarks=True)
+                    return await bot._evaluate_kill_switch_snapshot(snap)
+
+                # Tick 1: closing-book dip drops MTM to $3,563.50 (-31.4%) while realized=-32.0% -> WARNING 1/3, NOT paused!
+                with self.assertLogs("poly_copy", level="WARNING") as cm:
+                    self.assertFalse(await tick_bid(0.50))
+                self.assertEqual(bot._ks_dd_mtm_breach_ticks, 1)
+                self.assertTrue(any("тик 1/3" in m for m in cm.output))
+                self.assertTrue((await bot.db.get_bot_state(cfg.bot_id)).is_active)
+
+                # Tick 2: book/resolve recovers above -30% floor (bid=0.99 -> eq ~$3,729, -28.2%) -> resets counter to 0!
+                self.assertFalse(await tick_bid(0.99))
+                self.assertEqual(bot._ks_dd_mtm_breach_ticks, 0)
+                self.assertTrue((await bot.db.get_bot_state(cfg.bot_id)).is_active)
+
+                # Sustained 3 consecutive ticks below -30% floor MUST trigger Kill-Switch on tick 3/3
+                self.assertFalse(await tick_bid(0.50))  # 1/3
+                self.assertFalse(await tick_bid(0.50))  # 2/3
+                self.assertTrue((await bot.db.get_bot_state(cfg.bot_id)).is_active)
+                self.assertTrue(await tick_bid(0.50))   # 3/3 -> PAUSED!
+                st = await bot.db.get_bot_state(cfg.bot_id)
+                assert st is not None
+                self.assertFalse(st.is_active)
+                self.assertIn("3/3 тиков", st.pause_reason or "")
+                self.assertEqual(bot.tg.notify_kill_switch.await_count, 1)
+            finally:
+                await bot.db.close()
 
 
 if __name__ == "__main__":

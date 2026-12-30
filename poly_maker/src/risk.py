@@ -89,9 +89,24 @@ class VolatilityCircuitBreaker:
         midpoint: float,
         now_utc: datetime,
     ) -> CircuitBreakerCheck:
-        """Record midpoint observation and trigger 30m cooldown if 60s range >= threshold."""
+        """Record midpoint observation and trigger 30m cooldown if 60s range >= threshold.
+
+        Once a market is already in active COOLDOWN, suppress repeated CB triggers on the
+        same WS sweep burst until cooldown expires (prevents re-firing 6-19ms after hist.clear()).
+        """
         if midpoint <= 0.0 or midpoint >= 1.0:
             return CircuitBreakerCheck(triggered=False, jump_usd=0.0)
+
+        active_cd = self.get_cooldown_until(condition_id, now_utc)
+        if active_cd is not None:
+            # Market is already cooling down: keep rolling buffer clean and never re-trigger CB
+            self._history.pop(condition_id, None)
+            return CircuitBreakerCheck(
+                triggered=False,
+                jump_usd=0.0,
+                cooldown_until=active_cd,
+                reason="IN_COOLDOWN",
+            )
 
         now_ts = now_utc.timestamp()
         hist = self._history.setdefault(condition_id, deque())
@@ -108,9 +123,8 @@ class VolatilityCircuitBreaker:
         if jump >= self.jump_threshold_usd - 1e-9:
             until = now_utc + timedelta(minutes=self.cooldown_minutes)
             self._cooldown_until[condition_id] = until
-            # Reset rolling history so post-cooldown observations start clean
+            # Clear rolling history so post-cooldown observations start on a fresh baseline
             hist.clear()
-            hist.append((now_ts, midpoint))
             return CircuitBreakerCheck(
                 triggered=True,
                 jump_usd=jump,

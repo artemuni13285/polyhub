@@ -269,6 +269,8 @@ class MakerEngine:
         self._markets_by_cid: dict[str, dict[str, Any]] = {}
         self._cid_by_yes_token: dict[str, str] = {}
         self._latest_books: dict[str, NormalizedOrderbook] = {}
+        # Pending settled-unload timers: (condition_id, side) -> (deadline_utc, trigger_reason)
+        self._unload_wait: dict[tuple[str, str], tuple[datetime, str]] = {}
         self._ws_client: ClobMarketWebSocket | None = None
         self._consecutive_api_errors: int = 0
         self._ticks_completed: int = 0
@@ -279,6 +281,85 @@ class MakerEngine:
 
     def _now_utc(self) -> datetime:
         return self._now_fn().astimezone(timezone.utc)
+
+    def is_in_unload_wait(self, condition_id: str) -> bool:
+        return any(cid == condition_id for cid, _ in self._unload_wait)
+
+    def has_pending_unloads(self) -> bool:
+        return bool(self._unload_wait)
+
+    def has_expired_unload_wait(self, now_utc: datetime | None = None) -> bool:
+        ref = now_utc or self._now_utc()
+        return any(ref >= deadline for deadline, _ in self._unload_wait.values())
+
+    def _unload_wait_reason(self, condition_id: str) -> str:
+        parts = []
+        for (cid, side), (deadline, reason) in self._unload_wait.items():
+            if cid == condition_id:
+                parts.append(f"{side}:{reason}@{deadline.strftime('%H:%M:%SZ')}")
+        return "UNLOADING_WAIT(" + ";".join(parts) + ")" if parts else ""
+
+    async def ensure_tier_a_clean_epoch_meta(self, *, now_iso: str | None = None) -> dict[str, str]:
+        """Idempotently anchor `tier_a_clean_start_ts` & `tier_a_clean_start_equity` in `bot_meta` (no DB reset)."""
+        if not self.cfg.scanner.tier_a_only:
+            return {}
+        existing_ts = await self.db.get_meta("tier_a_clean_start_ts")
+        existing_eq = await self.db.get_meta("tier_a_clean_start_equity")
+        if existing_ts and existing_eq:
+            return {"tier_a_clean_start_ts": existing_ts, "tier_a_clean_start_equity": existing_eq}
+        ts = now_iso or self._now_utc().strftime("%Y-%m-%dT%H:%M:%SZ")
+        acct = await self.db.check_accounting()
+        eq_str = f"{float(acct.get('lhs_equity_usd') or 0.0):.2f}"
+        if not existing_ts:
+            await self.db.set_meta("tier_a_clean_start_ts", ts, now_iso=ts)
+            existing_ts = ts
+        if not existing_eq:
+            await self.db.set_meta("tier_a_clean_start_equity", eq_str, now_iso=ts)
+            existing_eq = eq_str
+        logger.info(
+            "TIER_A_CLEAN_EPOCH_MARKED | tier_a_clean_start_ts=%s | tier_a_clean_start_equity=$%s",
+            existing_ts,
+            existing_eq,
+        )
+        return {"tier_a_clean_start_ts": existing_ts, "tier_a_clean_start_equity": existing_eq}
+
+    async def check_pending_unloads_once(self) -> int:
+        """Process any markets whose UNLOADING_WAIT 45s timer has expired (fetching fresh L2 if available)."""
+        now_utc = self._now_utc()
+        expired_cids = sorted({cid for (cid, _), (dl, _) in self._unload_wait.items() if now_utc >= dl})
+        if not expired_cids:
+            return 0
+
+        toks = [
+            str(self._markets_by_cid[c]["yes_token_id"])
+            for c in expired_cids
+            if c in self._markets_by_cid and self._markets_by_cid[c].get("yes_token_id")
+        ]
+        fresh_books: dict[str, NormalizedOrderbook] = {}
+        if toks:
+            try:
+                fresh_books = await self.api.fetch_orderbooks_batch(toks)
+            except Exception as exc:
+                logger.debug("Fresh L2 fetch for expired UNLOADING_WAIT failed (using cached book): %s", exc)
+
+        processed = 0
+        async with self._lock:
+            for cid in expired_cids:
+                mkt = self._markets_by_cid.get(cid)
+                if not mkt:
+                    continue
+                yes_tok = str(mkt.get("yes_token_id") or "")
+                book = fresh_books.get(yes_tok) or self._latest_books.get(cid)
+                if book is not None and book.best_bid > 0.0 and book.best_ask > 0.0:
+                    self._latest_books[cid] = book
+                    bb, ba = book.best_bid, book.best_ask
+                else:
+                    bb = float(mkt.get("best_bid") or 0.0)
+                    ba = float(mkt.get("best_ask") or 0.0)
+                if bb > 0.0 and ba > 0.0 and bb < ba:
+                    await self._process_price_update_locked(cid, best_bid=bb, best_ask=ba, now_utc=self._now_utc())
+                    processed += 1
+        return processed
 
     async def load_existing_markets(self) -> list[dict[str, Any]]:
         rows = await self.db.get_active_markets()
@@ -292,15 +373,19 @@ class MakerEngine:
         return rows
 
     async def run_scan_once(self) -> dict[str, Any]:
-        """Run 6h scanner to populate/maintain 5 calm markets (3 Tier-A + 2 Tier-B)."""
+        """Run 6h scanner to populate/maintain deep Tier-A markets with dynamic slot allocation."""
         now_utc = self._now_utc()
         now_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        await self.ensure_tier_a_clean_epoch_meta(now_iso=now_iso)
         existing = await self.db.get_active_markets()
+        state_pre = await self.db.get_bot_state()
+        avail_cash = float(state_pre.get("cash_usd") or self.cfg.initial_balance_usd)
 
         try:
             selected, rotated_out, stats = await self.scanner.scan_and_select(
                 existing_slots=existing,
                 now_utc=now_utc,
+                available_cash_usd=avail_cash,
             )
             self._consecutive_api_errors = 0
         except Exception as exc:
@@ -318,6 +403,7 @@ class MakerEngine:
                 if rcid and rcid not in selected_cids:
                     self.adapter.cancel_market_quotes(rcid, now_utc=now_utc)
                     self.circuit_breaker.forget_market(rcid)
+                    self._unload_wait = {k: v for k, v in self._unload_wait.items() if k[0] != rcid}
                     await self.db.log_skip(
                         reason="ROTATE_OUT",
                         condition_id=rcid,
@@ -326,16 +412,21 @@ class MakerEngine:
                         now_iso=now_iso,
                     )
 
-            # Remove obsolete maker_markets rows not in new selection
+            # Remove obsolete maker_markets rows not in new selection (including when K == 0!)
             if selected_cids:
                 placeholders = ",".join("?" for _ in selected_cids)
                 await self.db.conn.execute(
                     f"DELETE FROM maker_markets WHERE condition_id NOT IN ({placeholders})",
                     tuple(selected_cids),
                 )
-                await self.db.conn.commit()
+            else:
+                # Keep only rows that still hold open inventory; drop all flat non-qualifying slots
+                await self.db.conn.execute(
+                    "DELETE FROM maker_markets WHERE inv_yes_shares <= 1e-6 AND inv_no_shares <= 1e-6"
+                )
+            await self.db.conn.commit()
 
-            # Upsert selected slots 1..N
+            # Upsert selected slots 1..K with their dynamically allocated slot_capital_usd
             state = await self.db.get_bot_state()
             bot_active = bool(int(state.get("is_active", 1)))
             cal_check = check_macro_calendar_stop(
@@ -353,13 +444,14 @@ class MakerEngine:
                 inv_no_sh = float(prev.get("inv_no_shares") or 0.0)
                 inv_no_avg = float(prev.get("inv_no_avg_price") or 0.0)
                 inv_no_cost = float(prev.get("inv_no_cost_usd") or 0.0)
+                slot_cap = float(cand.allocated_slot_capital_usd or self.cfg.slot_capital_usd)
 
                 quote = compute_equal_share_quote(
                     midpoint=cand.book.midpoint,
                     max_spread_usd=cand.rewards_max_spread,
                     tick_size=cand.tick_size,
                     min_size=cand.rewards_min_size,
-                    slot_capital_usd=self.cfg.slot_capital_usd,
+                    slot_capital_usd=slot_cap,
                     offset_ratio=self.cfg.quoting.spread_offset_ratio,
                     unload_offset_ratio=self.cfg.quoting.unload_offset_ratio,
                     best_bid=cand.book.best_bid,
@@ -375,6 +467,9 @@ class MakerEngine:
                 if not bot_active:
                     status = "PAUSED"
                     status_reason = str(state.get("pause_reason") or "paused")
+                elif self.is_in_unload_wait(cand.condition_id):
+                    status = "UNLOADING_WAIT"
+                    status_reason = self._unload_wait_reason(cand.condition_id)
                 elif cal_check.active:
                     status = "COOLDOWN"
                     status_reason = cal_check.reason
@@ -414,7 +509,7 @@ class MakerEngine:
                     "fee_type": cand.fee_type,
                     "fee_rate": cand.fee_rate,
                     "fee_exponent": cand.fee_exponent,
-                    "slot_capital_usd": self.cfg.slot_capital_usd,
+                    "slot_capital_usd": slot_cap,
                     "midpoint": cand.book.midpoint,
                     "best_bid": cand.book.best_bid,
                     "best_ask": cand.book.best_ask,
@@ -457,7 +552,8 @@ class MakerEngine:
             await self.db.set_meta("last_scan_summary_json", json.dumps(stats), now_iso=now_iso)
 
         logger.info(
-            "Scan done | sampling=%d pre=%d gamma=%d l2=%d vol_aud=%d -> selected=%d (TierA=%d TierB=%d) est=$%.2f/day",
+            "Scan done | mode=%s sampling=%d pre=%d gamma=%d l2=%d vol_aud=%d -> selected=%d (TierA=%d TierB=%d) alloc=$%.2f reserve=$%.2f est=$%.2f/day",
+            "TIER_A_ONLY" if self.cfg.scanner.tier_a_only else "DUAL_TIER",
             stats["sampling_markets_total"],
             stats["pre_filtered"],
             stats["gamma_passed"],
@@ -466,6 +562,8 @@ class MakerEngine:
             stats["selected_count"],
             stats["tier_a_count"],
             stats["tier_b_count"],
+            stats.get("allocated_capital_usd", 0.0),
+            stats.get("idle_cash_reserve_usd", 0.0),
             stats["est_total_daily_usd"],
         )
         return stats
@@ -554,8 +652,12 @@ class MakerEngine:
                     rows = await self.db.get_active_markets()
                     self._markets_by_cid = {str(r["condition_id"]): r for r in rows}
                     mkt = self._markets_by_cid.get(condition_id, mkt)
+                    if float(mkt.get("inv_yes_shares") or 0.0) <= 1e-6:
+                        self._unload_wait.pop((condition_id, "YES"), None)
+                    if float(mkt.get("inv_no_shares") or 0.0) <= 1e-6:
+                        self._unload_wait.pop((condition_id, "NO"), None)
 
-        # 3. Volatility Circuit Breaker (|Δmid| >= 2.0¢ in 60s -> 30-min COOLDOWN)
+        # 3. Volatility Circuit Breaker (|Δmid| >= 2.0¢ in 60s -> 30-min COOLDOWN; suppressed while in COOLDOWN)
         cb = self.circuit_breaker.observe_midpoint(condition_id, midpoint, now_utc)
         if cb.triggered:
             self.adapter.cancel_market_quotes(condition_id, now_utc=now_utc)
@@ -576,39 +678,90 @@ class MakerEngine:
                 cb.reason,
             )
 
-        # 4. Forced ADVERSE_UNLOAD check (unrealized <= -5¢/share OR circuit breaker with inventory)
+        # 4. Forced ADVERSE_UNLOAD with 45s UNLOADING_WAIT settle delay (no instant 6ms dump into swept vacuum!)
         unloaded_pnl = 0.0
-        for side_u, sh_key, avg_key, exit_bid in (
-            ("YES", "inv_yes_shares", "inv_yes_avg_price", best_bid),
-            ("NO", "inv_no_shares", "inv_no_avg_price", round(max(0.001, 1.0 - best_ask), 6)),
+        in_cb_cooldown = self.circuit_breaker.is_in_cooldown(condition_id, now_utc)
+        settle_sec = max(0, int(self.cfg.risk.unload_settle_delay_sec))
+        for side_u, sh_key, avg_key, cost_key, exit_bid in (
+            ("YES", "inv_yes_shares", "inv_yes_avg_price", "inv_yes_cost_usd", best_bid),
+            ("NO", "inv_no_shares", "inv_no_avg_price", "inv_no_cost_usd", round(max(0.001, 1.0 - best_ask), 6)),
         ):
             sh = float(mkt.get(sh_key) or 0.0)
+            if sh <= 1e-6:
+                self._unload_wait.pop((condition_id, side_u), None)
+                continue
+
             avg_px = float(mkt.get(avg_key) or 0.0)
-            must_unload, u_reason = should_force_adverse_unload(
-                shares=sh,
-                avg_entry_price=avg_px,
-                current_best_bid=exit_bid,
-                loss_per_share_threshold=self.cfg.risk.adverse_unload_loss_per_share,
-                circuit_breaker_triggered=cb.triggered,
+            cost_usd = float(mkt.get(cost_key) or round(sh * avg_px, 6))
+            fee_usd = calc_taker_fee_usd(
+                sh,
+                exit_bid,
+                fee_rate=float(mkt.get("fee_rate") or 0.0),
+                fee_exponent=float(mkt.get("fee_exponent") or 1.0),
             )
-            if must_unload:
-                fee_usd = calc_taker_fee_usd(
-                    sh,
-                    exit_bid,
-                    fee_rate=float(mkt.get("fee_rate") or 0.0),
-                    fee_exponent=float(mkt.get("fee_exponent") or 1.0),
+            net_if_exit = round(sh * max(0.001, exit_bid) - fee_usd, 6)
+            at_breakeven = net_if_exit >= cost_usd - 1e-6
+
+            wait_key = (condition_id, side_u)
+            pending_wait = self._unload_wait.get(wait_key)
+
+            execute_reason = ""
+            if pending_wait is not None:
+                deadline_utc, orig_reason = pending_wait
+                if at_breakeven:
+                    execute_reason = f"ADVERSE_UNLOAD_SETTLED:breakeven_recovery({orig_reason})"
+                elif now_utc >= deadline_utc:
+                    execute_reason = f"ADVERSE_UNLOAD_SETTLED:settled_{settle_sec}s({orig_reason})"
+                else:
+                    # Still waiting for L2 orderbook depth to recover -> keep quotes cancelled
+                    self.adapter.cancel_market_quotes(condition_id, now_utc=now_utc)
+            else:
+                must_unload, u_reason = should_force_adverse_unload(
+                    shares=sh,
+                    avg_entry_price=avg_px,
+                    current_best_bid=exit_bid,
+                    loss_per_share_threshold=self.cfg.risk.adverse_unload_loss_per_share,
+                    circuit_breaker_triggered=(cb.triggered or in_cb_cooldown),
                 )
+                if must_unload:
+                    if settle_sec <= 0 or at_breakeven:
+                        execute_reason = f"ADVERSE_UNLOAD_SETTLED:{u_reason}"
+                    else:
+                        deadline_utc = now_utc + timedelta(seconds=settle_sec)
+                        self._unload_wait[wait_key] = (deadline_utc, u_reason)
+                        self.adapter.cancel_market_quotes(condition_id, now_utc=now_utc)
+                        wait_str = self._unload_wait_reason(condition_id)
+                        await self.db.conn.execute(
+                            "UPDATE maker_markets SET status = 'UNLOADING_WAIT', status_reason = ?, updated_at = ? WHERE condition_id = ?",
+                            (wait_str, now_iso, condition_id),
+                        )
+                        await self.db.conn.commit()
+                        logger.warning(
+                            "UNLOADING_WAIT [%s] %s %s %.2fsh entry=$%.4f cur_bid=$%.4f -> holding %ds until %s (%s)",
+                            mkt.get("tier"),
+                            str(mkt.get("question", ""))[:40],
+                            side_u,
+                            sh,
+                            avg_px,
+                            exit_bid,
+                            settle_sec,
+                            deadline_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            u_reason,
+                        )
+
+            if execute_reason:
+                self._unload_wait.pop(wait_key, None)
                 net_proc, u_pnl, _ = await self.db.execute_adverse_unload(
                     condition_id=condition_id,
                     side=side_u,
                     exit_bid_price=exit_bid,
                     fee_usd=fee_usd,
-                    reason=u_reason,
+                    reason=execute_reason,
                     now_iso=now_iso,
                 )
                 unloaded_pnl += u_pnl
                 logger.warning(
-                    "ADVERSE_UNLOAD [%s] %s %s %.2fsh @ bid $%.4f (fee=$%.4f) -> net=$%.2f pnl=$%+.2f (%s)",
+                    "ADVERSE_UNLOAD_SETTLED [%s] %s %s %.2fsh @ bid $%.4f (fee=$%.4f) -> net=$%.2f pnl=$%+.2f (%s)",
                     mkt.get("tier"),
                     str(mkt.get("question", ""))[:40],
                     side_u,
@@ -617,7 +770,7 @@ class MakerEngine:
                     fee_usd,
                     net_proc,
                     u_pnl,
-                    u_reason,
+                    execute_reason,
                 )
                 rows = await self.db.get_active_markets()
                 self._markets_by_cid = {str(r["condition_id"]): r for r in rows}
@@ -631,7 +784,7 @@ class MakerEngine:
             after_minutes=self.cfg.risk.calendar_stop_after_minutes,
         )
         cd_until = self.circuit_breaker.get_cooldown_until(condition_id, now_utc)
-        if not bot_active or cal.active or cd_until is not None:
+        if not bot_active or cal.active or cd_until is not None or self.is_in_unload_wait(condition_id):
             self.adapter.cancel_market_quotes(condition_id, now_utc=now_utc)
         else:
             need_requote = (
@@ -784,6 +937,9 @@ class MakerEngine:
                 if not bot_active:
                     status = "PAUSED"
                     paused_reason = str(state.get("pause_reason") or "bot_paused")
+                elif self.is_in_unload_wait(cid):
+                    status = "UNLOADING_WAIT"
+                    paused_reason = self._unload_wait_reason(cid) or "UNLOADING_WAIT"
                 elif cal.active:
                     status = "COOLDOWN"
                     paused_reason = cal.reason

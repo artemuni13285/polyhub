@@ -128,6 +128,7 @@ class BotConfig:
     daily_loss_limit_pct: float = 5.0
     max_drawdown_pct: float = 15.0
     max_consecutive_api_errors: int = 5
+    ks_debounce_fact_drawdown: bool = False
 
     # Telegram & scheduling
     telegram_bot_token: str = ""
@@ -617,6 +618,10 @@ def load_config(config_path: str | None = None) -> BotConfig:
         ),
         max_consecutive_api_errors=_env_int(
             "MAX_CONSECUTIVE_API_ERRORS", int(raw_cfg.get("max_consecutive_api_errors", 5))
+        ),
+        ks_debounce_fact_drawdown=_env_bool(
+            "KS_DEBOUNCE_FACT_DRAWDOWN",
+            _coerce_bool(raw_cfg.get("ks_debounce_fact_drawdown", False)),
         ),
         telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
         telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", "").strip(),

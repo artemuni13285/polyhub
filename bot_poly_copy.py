@@ -1408,6 +1408,7 @@ class PolyCopyBot:
                 self.cfg.whale_cooldown_hours = reloaded.whale_cooldown_hours
                 self.cfg.daily_loss_limit_pct = reloaded.daily_loss_limit_pct
                 self.cfg.max_drawdown_pct = reloaded.max_drawdown_pct
+                self.cfg.ks_debounce_fact_drawdown = reloaded.ks_debounce_fact_drawdown
                 self.cfg.min_whale_price = reloaded.min_whale_price
                 self.cfg.max_whale_price = reloaded.max_whale_price
                 self.cfg.max_days_to_resolution = reloaded.max_days_to_resolution
@@ -4488,7 +4489,7 @@ class PolyCopyBot:
         # 2. Max drawdown limit check (realized HWM peak vs honest MTM equity)
         if snap.drawdown_pct >= self.cfg.max_drawdown_pct:
             is_fact_dd = realized_dd_pct >= self.cfg.max_drawdown_pct
-            if is_fact_dd:
+            if is_fact_dd and not bool(getattr(self.cfg, "ks_debounce_fact_drawdown", False)):
                 reason = (
                     f"Max drawdown breached (Факт): "
                     f"peak ${peak_eq:,.2f} -> ${snap.equity_usd:,.2f} "
@@ -4499,10 +4500,11 @@ class PolyCopyBot:
                 await self._trigger_kill_switch(reason, snapshot=snap)
                 return True
 
+            dd_mode_tag = "Факт" if is_fact_dd else mode_tag
             self._ks_dd_mtm_breach_ticks += 1
             if self._ks_dd_mtm_breach_ticks >= debounce_ticks:
                 reason = (
-                    f"Max drawdown breached ({mode_tag}, {self._ks_dd_mtm_breach_ticks}/{debounce_ticks} тиков): "
+                    f"Max drawdown breached ({dd_mode_tag}, {self._ks_dd_mtm_breach_ticks}/{debounce_ticks} тиков): "
                     f"peak ${peak_eq:,.2f} -> ${snap.equity_usd:,.2f} "
                     f"(-{snap.drawdown_pct:.1f}% >= -{self.cfg.max_drawdown_pct:.1f}%, "
                     f"dd=-{snap.drawdown_usd:.2f}$, realized={realized_pnl_total:+.2f}$, "
@@ -4511,7 +4513,8 @@ class PolyCopyBot:
                 await self._trigger_kill_switch(reason, snapshot=snap)
                 return True
             logger.warning(
-                "KILL-SWITCH предупреждение (Drawdown MTM тик %d/%d): peak $%.2f -> $%.2f (-%.1f%% >= -%.1f%%, dd=-%.2f$, realized=%+.2f$, mtm=%+.2f$)",
+                "KILL-SWITCH предупреждение (Drawdown %s тик %d/%d): peak $%.2f -> $%.2f (-%.1f%% >= -%.1f%%, dd=-%.2f$, realized=%+.2f$, mtm=%+.2f$)",
+                dd_mode_tag,
                 self._ks_dd_mtm_breach_ticks,
                 debounce_ticks,
                 peak_eq,
@@ -4649,11 +4652,12 @@ class PolyCopyBot:
     async def kill_switch_loop(self) -> None:
         logger.info(
             "Запущен мониторинг Kill-Switch (интервал %.0f сек; дневной лимит -%.1f%% от max(day_start,24h_peak), "
-            "макс. просадка -%.1f%%, peak=realized, mtm_debounce=%d тика)",
+            "макс. просадка -%.1f%%, peak=realized, mtm_debounce=%d тика, fact_dd_debounce=%s)",
             self.cfg.kill_switch_check_interval_sec,
             self.cfg.daily_loss_limit_pct,
             self.cfg.max_drawdown_pct,
             self._ks_mtm_debounce_ticks,
+            "on" if self.cfg.ks_debounce_fact_drawdown else "off",
         )
         await self._sleep_cancelable(10.0)
         while not self.stop_event.is_set():

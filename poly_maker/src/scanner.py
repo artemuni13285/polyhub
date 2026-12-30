@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -192,6 +193,7 @@ class CandidateMarket:
     max_1h_jump_72h: float = 0.0
     jumps_ge_2c_72h: int = 0
     tier: str = ""  # TIER_A | TIER_B
+    allocated_slot_capital_usd: float = 1000.0
 
 
 class PolymarketMakerAPIClient:
@@ -372,16 +374,73 @@ def _extract_daily_pool(raw_market: dict[str, Any]) -> float:
     return round(total, 4)
 
 
+def compute_dynamic_slot_capital(
+    num_slots: int,
+    *,
+    available_cash_usd: float,
+    max_slot_capital_usd: float = 1650.0,
+) -> float:
+    """Distribute `available_cash_usd` evenly across `num_slots` (capped at `max_slot_capital_usd`).
+
+    Floors to cents so `num_slots * slot_cap <= available_cash_usd` strictly holds and any surplus
+    remains safely idle in cash.
+    """
+    if num_slots <= 0 or available_cash_usd <= 0.0 or max_slot_capital_usd <= 0.0:
+        return 0.0
+    raw = min(float(max_slot_capital_usd), float(available_cash_usd) / float(num_slots))
+    return round(math.floor(raw * 100.0 + 1e-9) / 100.0, 2)
+
+
+def recompute_candidate_for_slot_capital(
+    cand: CandidateMarket,
+    slot_capital_usd: float,
+    cfg: MakerConfig,
+) -> tuple[EqualShareQuote, RewardEstimate]:
+    """Recompute Equal-Share quote & self-diluted daily reward estimate for a given `slot_capital_usd`."""
+    qc = cfg.quoting
+    quote = compute_equal_share_quote(
+        midpoint=cand.book.midpoint,
+        max_spread_usd=cand.rewards_max_spread,
+        tick_size=cand.tick_size,
+        min_size=cand.rewards_min_size,
+        slot_capital_usd=slot_capital_usd,
+        offset_ratio=qc.spread_offset_ratio,
+        unload_offset_ratio=qc.unload_offset_ratio,
+        best_bid=cand.book.best_bid,
+        best_ask=cand.book.best_ask,
+        inventory_skew_cap_pct=cfg.risk.inventory_skew_cap_pct,
+    )
+    rew = estimate_rewards_for_quote(
+        quote,
+        book_comp=cand.comp,
+        daily_pool_usd=cand.daily_pool_usd,
+        max_spread_usd=cand.rewards_max_spread,
+        min_size=cand.rewards_min_size,
+        c_penalty=qc.single_sided_penalty_c,
+        min_single_sided_mid=qc.single_sided_min_mid,
+        max_single_sided_mid=qc.single_sided_max_mid,
+    )
+    return quote, rew
+
+
 def select_maker_basket(
     *,
     audited_candidates: Sequence[CandidateMarket],
     existing_slots: Sequence[dict[str, Any]],
     cfg: MakerConfig,
     now_utc: datetime,
+    available_cash_usd: float | None = None,
 ) -> tuple[list[CandidateMarket], list[dict[str, Any]], dict[str, int]]:
-    """Select 5 diversified slots (3 Tier-A + 2 Tier-B, max 1 per event_slug) with anti-churn protection.
+    """Select up to `total_slots` diversified slots (max 1 per event_slug) with anti-churn protection.
 
-    Returns (final_selected_5, rotated_out_info, skip_counts).
+    In `tier_a_only=True` mode:
+    - Strictly selects ONLY deep `TIER_A` markets (pool >= $150/d, comp >= $80k [priority >= $100k],
+      72h max_1h <= 2.5c & jumps_ge_2c <= 1, mid in [0.15, 0.85], min_size <= 500 with N >= 1.25*min_size,
+      est gross reward >= $1.00/day on allocated slot capital).
+    - NEVER selects `TIER_B` and NEVER falls back to thin books if fewer than `total_slots` qualify.
+    - Dynamically allocates `min(max_slot_capital_usd, available_cash_usd / K)` per slot; idle cash stays unallocated.
+
+    Returns (final_selected, rotated_out_info, skip_counts).
     """
     sc: ScannerConfig = cfg.scanner
     by_cid = {c.condition_id: c for c in audited_candidates}
@@ -390,9 +449,183 @@ def select_maker_basket(
     def _bump(reason: str) -> None:
         skip_counts[reason] = skip_counts.get(reason, 0) + 1
 
-    # Classify every audited candidate into TIER_A / TIER_B / excluded
-    tier_a_pool: list[CandidateMarket] = []
-    tier_b_pool: list[CandidateMarket] = []
+    avail_cash = (
+        float(available_cash_usd)
+        if available_cash_usd is not None
+        else float(cfg.initial_balance_usd)
+    )
+    avail_cash = max(0.0, avail_cash)
+
+    if sc.tier_a_only:
+        max_slots = max(1, min(int(cfg.total_slots), int(cfg.tier_a_slots or cfg.total_slots)))
+        upper_cap = min(float(cfg.max_slot_capital_usd), avail_cash) if avail_cash > 0.0 else float(cfg.max_slot_capital_usd)
+        safety_mult = max(1.0, float(sc.min_size_safety_mult))
+        min_daily_est = max(float(sc.tier_a_min_est_daily_reward_usd), float(sc.rotate_min_est_daily_reward_usd))
+
+        def _strict_tier_a_failure(c: CandidateMarket, *, is_existing: bool, slot_cap: float) -> str:
+            if c.vol_points_72h < sc.vol_min_points:
+                return "SKIP_VOL_INSUFFICIENT_HISTORY"
+            if c.max_1h_jump_72h > sc.tier_a_max_1h_jump_usd + 1e-9 or c.jumps_ge_2c_72h > sc.tier_a_max_jumps_ge_2c:
+                return "SKIP_VOL_72H"
+            if c.daily_pool_usd < sc.tier_a_min_daily_pool_usd - 1e-9:
+                return "SKIP_LOW_POOL"
+            if c.comp.comp_usd_in_zone < sc.tier_a_min_comp_buffer_usd - 1e-9:
+                return "SKIP_COMP_BUFFER_LT_80K"
+            if not (sc.min_midpoint - 1e-9 <= c.book.midpoint <= sc.max_midpoint + 1e-9):
+                return "SKIP_MIDPOINT_RANGE"
+            if c.rewards_min_size <= 0.0 or c.rewards_min_size > sc.max_rewards_min_size + 1e-9:
+                return "SKIP_MIN_SIZE_GT_MAX"
+            if c.rewards_max_spread < sc.min_rewards_max_spread_usd - 1e-9:
+                return "SKIP_NARROW_MAX_SPREAD"
+            if c.book.spread > sc.max_live_spread_usd + 1e-9:
+                return "SKIP_WIDE_SPREAD"
+            if c.one_day_price_change > sc.max_one_day_price_change + 1e-9:
+                return "SKIP_1D_PRICE_CHANGE"
+            min_dte = sc.rotate_min_dte_days if is_existing else sc.min_dte_days
+            if c.dte_days < min_dte - 1e-9:
+                return "SKIP_DTE"
+            q_cap, r_cap = recompute_candidate_for_slot_capital(c, slot_cap, cfg)
+            if not q_cap.is_two_sided_eligible:
+                return "SKIP_EQUAL_SHARE_MIN_SIZE"
+            if min(q_cap.yes_shares, q_cap.no_shares) < c.rewards_min_size * safety_mult - 1e-9:
+                return "SKIP_EQUAL_SHARE_MIN_SIZE_SAFETY"
+            if r_cap.est_daily_usd < min_daily_est - 1e-9:
+                return "SKIP_LOW_EST_REWARD"
+            return ""
+
+        tier_a_pool: list[CandidateMarket] = []
+        existing_cids = {str(r.get("condition_id") or "") for r in existing_slots}
+        for c in audited_candidates:
+            fail_reason = _strict_tier_a_failure(
+                c, is_existing=(c.condition_id in existing_cids), slot_cap=upper_cap
+            )
+            if fail_reason:
+                _bump(fail_reason)
+                continue
+            q_up, r_up = recompute_candidate_for_slot_capital(c, upper_cap, cfg)
+            c.quote = q_up
+            c.reward = r_up
+            c.tier = "TIER_A"
+            tier_a_pool.append(c)
+
+        # Priority: comp_buffer >= $100k first, then highest est_daily_reward_usd, then calmest 72h vol
+        tier_a_pool.sort(
+            key=lambda c: (
+                0 if c.comp.comp_usd_in_zone >= sc.tier_a_preferred_comp_buffer_usd - 1e-9 else 1,
+                -c.reward.est_daily_usd,
+                c.max_1h_jump_72h,
+                -c.comp.comp_usd_in_zone,
+            )
+        )
+
+        selected: list[CandidateMarket] = []
+        inventory_cids: set[str] = set()
+        used_events: set[str] = set()
+        used_cids: set[str] = set()
+        rotated_out: list[dict[str, Any]] = []
+
+        # 1. Anti-churn: retain existing slots ONLY if they pass strict TIER_A (or currently hold inventory)
+        for ex in sorted(existing_slots, key=lambda r: int(r.get("slot_index", 0))):
+            cid = str(ex.get("condition_id") or "")
+            cand = by_cid.get(cid)
+            has_inventory = (
+                float(ex.get("inv_yes_shares") or 0.0) > 1e-4 or float(ex.get("inv_no_shares") or 0.0) > 1e-4
+            )
+            if cand is None:
+                if not has_inventory:
+                    rotated_out.append(
+                        {"condition_id": cid, "question": ex.get("question", ""), "reason": "tier_a_only_evict:disappeared_or_filtered"}
+                    )
+                continue
+
+            fail_reason = _strict_tier_a_failure(cand, is_existing=True, slot_cap=upper_cap)
+            if fail_reason and not has_inventory:
+                rotated_out.append(
+                    {
+                        "condition_id": cid,
+                        "question": cand.question,
+                        "reason": f"tier_a_only_evict:{fail_reason}(pool=${cand.daily_pool_usd:.0f},comp=${cand.comp.comp_usd_in_zone:.0f},max1h={cand.max_1h_jump_72h*100:.1f}c,j2c={cand.jumps_ge_2c_72h})",
+                    }
+                )
+                continue
+
+            if cand.event_key and cand.event_key in used_events and not has_inventory:
+                rotated_out.append({"condition_id": cid, "question": cand.question, "reason": "duplicate_event_slug"})
+                continue
+
+            cand.tier = "TIER_A" if not fail_reason else str(ex.get("tier") or "TIER_A")
+            selected.append(cand)
+            used_cids.add(cand.condition_id)
+            if has_inventory:
+                inventory_cids.add(cand.condition_id)
+            if cand.event_key:
+                used_events.add(cand.event_key)
+
+        # 2. Fill remaining slots strictly from tier_a_pool (NO Tier-B, NO thin-book fallback!)
+        for cand in tier_a_pool:
+            if len(selected) >= max_slots:
+                break
+            if cand.condition_id in used_cids:
+                continue
+            if cand.event_key and cand.event_key in used_events:
+                _bump("SKIP_EVENT_CAP")
+                continue
+            cand.tier = "TIER_A"
+            selected.append(cand)
+            used_cids.add(cand.condition_id)
+            if cand.event_key:
+                used_events.add(cand.event_key)
+
+        # 3. Dynamic slot capital allocation & final verification on ACTUAL allocated slot capital
+        while selected:
+            slot_cap = compute_dynamic_slot_capital(
+                len(selected),
+                available_cash_usd=avail_cash,
+                max_slot_capital_usd=cfg.max_slot_capital_usd,
+            )
+            failing: list[tuple[float, str, CandidateMarket]] = []
+            for cand in selected:
+                q_act, r_act = recompute_candidate_for_slot_capital(cand, slot_cap, cfg)
+                cand.quote = q_act
+                cand.reward = r_act
+                cand.allocated_slot_capital_usd = slot_cap
+                if cand.condition_id in inventory_cids:
+                    continue
+                if not q_act.is_two_sided_eligible:
+                    failing.append((r_act.est_daily_usd, "SKIP_EQUAL_SHARE_MIN_SIZE", cand))
+                elif min(q_act.yes_shares, q_act.no_shares) < cand.rewards_min_size * safety_mult - 1e-9:
+                    failing.append((r_act.est_daily_usd, "SKIP_EQUAL_SHARE_MIN_SIZE_SAFETY", cand))
+                elif r_act.est_daily_usd < min_daily_est - 1e-9:
+                    failing.append((r_act.est_daily_usd, "SKIP_LOW_EST_REWARD", cand))
+            if not failing:
+                break
+            # Drop the single weakest failing market and re-allocate capital among the remaining slots
+            failing.sort(key=lambda item: item[0])
+            _, drop_reason, drop_cand = failing[0]
+            selected.remove(drop_cand)
+            _bump(drop_reason)
+            if drop_cand.condition_id in existing_cids:
+                rotated_out.append(
+                    {
+                        "condition_id": drop_cand.condition_id,
+                        "question": drop_cand.question,
+                        "reason": f"tier_a_only_evict:{drop_reason}(est=${drop_cand.reward.est_daily_usd:.2f}@${slot_cap:.0f})",
+                    }
+                )
+
+        # Final deterministic ordering: $100k+ preferred first, then highest est_daily_reward_usd
+        selected.sort(
+            key=lambda c: (
+                0 if c.comp.comp_usd_in_zone >= sc.tier_a_preferred_comp_buffer_usd - 1e-9 else 1,
+                -c.reward.est_daily_usd,
+                c.max_1h_jump_72h,
+            )
+        )
+        return selected[:max_slots], rotated_out, skip_counts
+
+    # Legacy dual-tier (Tier-A + Tier-B) path when tier_a_only=False
+    tier_a_pool_leg: list[CandidateMarket] = []
+    tier_b_pool_leg: list[CandidateMarket] = []
 
     for c in audited_candidates:
         if c.vol_points_72h < sc.vol_min_points:
@@ -416,23 +649,21 @@ def select_maker_basket(
         )
         if is_tier_a:
             c.tier = "TIER_A"
-            tier_a_pool.append(c)
+            tier_a_pool_leg.append(c)
         elif is_tier_b:
             c.tier = "TIER_B"
-            tier_b_pool.append(c)
+            tier_b_pool_leg.append(c)
         else:
             _bump("SKIP_TIER_CRITERIA")
 
-    # Sort Tier-A by calmest + best yield; Tier-B by best est_daily_reward_usd descending
-    tier_a_pool.sort(key=lambda c: (-c.reward.est_daily_usd, c.max_1h_jump_72h, -c.comp.comp_usd_in_zone))
-    tier_b_pool.sort(key=lambda c: (-c.reward.est_daily_usd, c.max_1h_jump_72h))
+    tier_a_pool_leg.sort(key=lambda c: (-c.reward.est_daily_usd, c.max_1h_jump_72h, -c.comp.comp_usd_in_zone))
+    tier_b_pool_leg.sort(key=lambda c: (-c.reward.est_daily_usd, c.max_1h_jump_72h))
 
-    selected: list[CandidateMarket] = []
-    used_events: set[str] = set()
-    used_cids: set[str] = set()
-    rotated_out: list[dict[str, Any]] = []
+    selected_leg: list[CandidateMarket] = []
+    used_events_leg: set[str] = set()
+    used_cids_leg: set[str] = set()
+    rotated_out_leg: list[dict[str, Any]] = []
 
-    # 1. Anti-churn: retain currently active healthy slots (don't shuffle without strong reason!)
     for ex in sorted(existing_slots, key=lambda r: int(r.get("slot_index", 0))):
         cid = str(ex.get("condition_id") or "")
         cand = by_cid.get(cid)
@@ -440,10 +671,9 @@ def select_maker_basket(
             float(ex.get("inv_yes_shares") or 0.0) > 1e-4 or float(ex.get("inv_no_shares") or 0.0) > 1e-4
         )
         if cand is None:
-            rotated_out.append({"condition_id": cid, "question": ex.get("question", ""), "reason": "disappeared_or_filtered"})
+            rotated_out_leg.append({"condition_id": cid, "question": ex.get("question", ""), "reason": "disappeared_or_filtered"})
             continue
 
-        # Must rotate if toxic volatility, DTE < 7d, or est reward < $1.15/day (unless holding inventory)
         toxic_vol = (
             cand.vol_points_72h >= sc.vol_min_points
             and (cand.max_1h_jump_72h > sc.max_1h_jump_usd + 1e-9 or cand.jumps_ge_2c_72h > sc.max_jumps_ge_2c)
@@ -459,76 +689,51 @@ def select_maker_basket(
                 reasons.append(f"dte={cand.dte_days:.1f}d<{sc.rotate_min_dte_days}d")
             if low_reward:
                 reasons.append(f"est=${cand.reward.est_daily_usd:.2f}<${sc.rotate_min_est_daily_reward_usd:.2f}")
-            rotated_out.append({"condition_id": cid, "question": cand.question, "reason": ";".join(reasons)})
+            rotated_out_leg.append({"condition_id": cid, "question": cand.question, "reason": ";".join(reasons)})
             continue
 
-        if cand.event_key and cand.event_key in used_events:
-            rotated_out.append({"condition_id": cid, "question": cand.question, "reason": "duplicate_event_slug"})
+        if cand.event_key and cand.event_key in used_events_leg:
+            rotated_out_leg.append({"condition_id": cid, "question": cand.question, "reason": "duplicate_event_slug"})
             continue
 
         if not cand.tier:
             cand.tier = str(ex.get("tier") or "TIER_A")
-        selected.append(cand)
-        used_cids.add(cand.condition_id)
+        cand.allocated_slot_capital_usd = float(cfg.slot_capital_usd)
+        selected_leg.append(cand)
+        used_cids_leg.add(cand.condition_id)
         if cand.event_key:
-            used_events.add(cand.event_key)
+            used_events_leg.add(cand.event_key)
 
     def _try_add(pool: Sequence[CandidateMarket], target_tier: str, max_for_tier: int) -> None:
-        cur_tier_cnt = sum(1 for s in selected if s.tier == target_tier)
+        cur_tier_cnt = sum(1 for s in selected_leg if s.tier == target_tier)
         for cand in pool:
-            if len(selected) >= cfg.total_slots or cur_tier_cnt >= max_for_tier:
+            if len(selected_leg) >= cfg.total_slots or cur_tier_cnt >= max_for_tier:
                 break
-            if cand.condition_id in used_cids:
+            if cand.condition_id in used_cids_leg:
                 continue
-            if cand.event_key and cand.event_key in used_events:
+            if cand.event_key and cand.event_key in used_events_leg:
                 _bump("SKIP_EVENT_CAP")
                 continue
             cand.tier = target_tier
-            selected.append(cand)
-            used_cids.add(cand.condition_id)
+            cand.allocated_slot_capital_usd = float(cfg.slot_capital_usd)
+            selected_leg.append(cand)
+            used_cids_leg.add(cand.condition_id)
             if cand.event_key:
-                used_events.add(cand.event_key)
+                used_events_leg.add(cand.event_key)
             cur_tier_cnt += 1
 
-    # 2. Fill 3 Tier-A + 2 Tier-B strictly enforcing event uniqueness
-    _try_add(tier_a_pool, "TIER_A", cfg.tier_a_slots)
-    _try_add(tier_b_pool, "TIER_B", cfg.tier_b_slots)
+    _try_add(tier_a_pool_leg, "TIER_A", cfg.tier_a_slots)
+    _try_add(tier_b_pool_leg, "TIER_B", cfg.tier_b_slots)
+    if len(selected_leg) < cfg.total_slots:
+        _try_add(tier_a_pool_leg, "TIER_A", cfg.total_slots)
+    if len(selected_leg) < cfg.total_slots:
+        _try_add(tier_b_pool_leg, "TIER_B", cfg.total_slots)
 
-    # 3. Graceful fallback if either bucket had fewer strict candidates than target slots
-    if len(selected) < cfg.total_slots:
-        _try_add(tier_a_pool, "TIER_A", cfg.total_slots)
-    if len(selected) < cfg.total_slots:
-        _try_add(tier_b_pool, "TIER_B", cfg.total_slots)
-
-    # Final fallback: calm markets passing global 72h vol + est >= $1.15/day if < 5 filled
-    if len(selected) < cfg.total_slots:
-        fallback_pool = [
-            c
-            for c in audited_candidates
-            if c.condition_id not in used_cids
-            and c.vol_points_72h >= sc.vol_min_points
-            and c.max_1h_jump_72h <= sc.max_1h_jump_usd + 1e-9
-            and c.jumps_ge_2c_72h <= sc.max_jumps_ge_2c
-            and c.reward.est_daily_usd >= sc.rotate_min_est_daily_reward_usd
-        ]
-        fallback_pool.sort(key=lambda c: -c.reward.est_daily_usd)
-        for cand in fallback_pool:
-            if len(selected) >= cfg.total_slots:
-                break
-            if cand.event_key and cand.event_key in used_events:
-                _bump("SKIP_EVENT_CAP")
-                continue
-            cand.tier = "TIER_A" if cand.daily_pool_usd >= sc.tier_a_min_daily_pool_usd else "TIER_B"
-            selected.append(cand)
-            used_cids.add(cand.condition_id)
-            if cand.event_key:
-                used_events.add(cand.event_key)
-
-    return selected[: cfg.total_slots], rotated_out, skip_counts
+    return selected_leg[: cfg.total_slots], rotated_out_leg, skip_counts
 
 
 class MarketScanner:
-    """End-to-end 6h scanner: /sampling-markets -> Gamma -> POST /books -> 72h /v2/prices-history -> 5 slots."""
+    """End-to-end 6h scanner: /sampling-markets -> Gamma -> POST /books -> 72h /v2/prices-history -> Tier-A slots."""
 
     def __init__(self, *, cfg: MakerConfig, api: PolymarketMakerAPIClient) -> None:
         self.cfg = cfg
@@ -539,6 +744,7 @@ class MarketScanner:
         *,
         existing_slots: Sequence[dict[str, Any]],
         now_utc: datetime,
+        available_cash_usd: float | None = None,
     ) -> tuple[list[CandidateMarket], list[dict[str, Any]], dict[str, Any]]:
         sc = self.cfg.scanner
         qc = self.cfg.quoting
@@ -547,8 +753,22 @@ class MarketScanner:
         def _bump(k: str) -> None:
             skip_counts[k] = skip_counts.get(k, 0) + 1
 
+        avail_cash = (
+            float(available_cash_usd)
+            if available_cash_usd is not None
+            else float(self.cfg.initial_balance_usd)
+        )
+        avail_cash = max(0.0, avail_cash)
+        eval_slot_cap = (
+            min(float(self.cfg.max_slot_capital_usd), avail_cash)
+            if (sc.tier_a_only and avail_cash > 0.0)
+            else float(self.cfg.slot_capital_usd)
+        )
+        safety_mult = max(1.0, float(sc.min_size_safety_mult)) if sc.tier_a_only else 1.0
+
         raw_markets = await self.api.fetch_sampling_markets(max_pages=sc.max_sampling_pages)
         existing_cids = {str(r.get("condition_id") or "") for r in existing_slots}
+        min_pool_pre = sc.tier_a_min_daily_pool_usd if sc.tier_a_only else sc.tier_b_min_daily_pool_usd
 
         pre_filtered: list[dict[str, Any]] = []
         for m in raw_markets:
@@ -565,7 +785,7 @@ class MarketScanner:
                 continue
 
             daily_pool = _extract_daily_pool(m)
-            if daily_pool < sc.tier_b_min_daily_pool_usd - 1e-9 and cid not in existing_cids:
+            if daily_pool < min_pool_pre - 1e-9 and cid not in existing_cids:
                 _bump("SKIP_LOW_POOL")
                 continue
 
@@ -573,7 +793,7 @@ class MarketScanner:
             min_size = float(rew.get("min_size") or 0.0)
             max_spread = normalize_max_spread_usd(rew.get("max_spread"))
             if min_size <= 0.0 or min_size > sc.max_rewards_min_size + 1e-9:
-                _bump("SKIP_MIN_SIZE_GT_200")
+                _bump("SKIP_MIN_SIZE_GT_MAX")
                 continue
             if max_spread < sc.min_rewards_max_spread_usd - 1e-9:
                 _bump("SKIP_NARROW_MAX_SPREAD")
@@ -688,6 +908,12 @@ class MarketScanner:
         # Fetch deduplicated L2 orderbooks via POST /books (YES tokens only!)
         books_map = await self.api.fetch_orderbooks_batch([x["yes_token_id"] for x in gamma_passed])
 
+        min_daily_l2 = (
+            max(float(sc.tier_a_min_est_daily_reward_usd), float(sc.rotate_min_est_daily_reward_usd))
+            if sc.tier_a_only
+            else float(sc.rotate_min_est_daily_reward_usd)
+        )
+
         l2_passed: list[CandidateMarket] = []
         for item in gamma_passed:
             cid = item["condition_id"]
@@ -712,12 +938,16 @@ class MarketScanner:
                 min_single_sided_mid=qc.single_sided_min_mid,
                 max_single_sided_mid=qc.single_sided_max_mid,
             )
+            if sc.tier_a_only and comp.comp_usd_in_zone < sc.tier_a_min_comp_buffer_usd - 1e-9 and cid not in existing_cids:
+                _bump("SKIP_COMP_BUFFER_LT_80K")
+                continue
+
             quote = compute_equal_share_quote(
                 midpoint=mid,
                 max_spread_usd=item["rewards_max_spread"],
                 tick_size=tick,
                 min_size=item["rewards_min_size"],
-                slot_capital_usd=self.cfg.slot_capital_usd,
+                slot_capital_usd=eval_slot_cap,
                 offset_ratio=qc.spread_offset_ratio,
                 unload_offset_ratio=qc.unload_offset_ratio,
                 best_bid=book.best_bid,
@@ -726,6 +956,9 @@ class MarketScanner:
             )
             if not quote.is_two_sided_eligible:
                 _bump("SKIP_EQUAL_SHARE_MIN_SIZE")
+                continue
+            if sc.tier_a_only and min(quote.yes_shares, quote.no_shares) < item["rewards_min_size"] * safety_mult - 1e-9 and cid not in existing_cids:
+                _bump("SKIP_EQUAL_SHARE_MIN_SIZE_SAFETY")
                 continue
 
             rew_est = estimate_rewards_for_quote(
@@ -738,7 +971,7 @@ class MarketScanner:
                 min_single_sided_mid=qc.single_sided_min_mid,
                 max_single_sided_mid=qc.single_sided_max_mid,
             )
-            if rew_est.est_daily_usd < sc.rotate_min_est_daily_reward_usd and cid not in existing_cids:
+            if rew_est.est_daily_usd < min_daily_l2 - 1e-9 and cid not in existing_cids:
                 _bump("SKIP_LOW_EST_REWARD")
                 continue
 
@@ -768,34 +1001,49 @@ class MarketScanner:
                     comp=comp,
                     quote=quote,
                     reward=rew_est,
+                    allocated_slot_capital_usd=eval_slot_cap,
                 )
             )
 
-        # Prioritize top Tier-A & Tier-B candidates (plus any existing active slots) for 72h volatility audit
+        # Build 72h volatility audit list (in tier_a_only mode, strictly deep Tier-A + existing slots)
         tier_a_cands = [
             c
             for c in l2_passed
-            if c.daily_pool_usd >= sc.tier_a_min_daily_pool_usd and c.comp.comp_usd_in_zone >= sc.tier_a_min_comp_buffer_usd
+            if c.daily_pool_usd >= sc.tier_a_min_daily_pool_usd - 1e-9
+            and c.comp.comp_usd_in_zone >= sc.tier_a_min_comp_buffer_usd - 1e-9
         ]
-        tier_b_cands = [
-            c
-            for c in l2_passed
-            if sc.tier_b_min_daily_pool_usd <= c.daily_pool_usd <= sc.tier_b_max_daily_pool_usd
-            and sc.tier_b_min_comp_usd <= c.comp.comp_usd_in_zone <= sc.tier_b_max_comp_usd
-            and c.reward.est_daily_usd >= sc.tier_b_min_est_daily_reward_usd
-        ]
-        tier_a_cands.sort(key=lambda c: -c.reward.est_daily_usd)
-        tier_b_cands.sort(key=lambda c: -c.reward.est_daily_usd)
+        tier_a_cands.sort(
+            key=lambda c: (
+                0 if c.comp.comp_usd_in_zone >= sc.tier_a_preferred_comp_buffer_usd - 1e-9 else 1,
+                -c.reward.est_daily_usd,
+            )
+        )
 
-        half_limit = max(15, sc.max_vol_audit_candidates // 2)
         audit_list: list[CandidateMarket] = []
         seen_audit: set[str] = set()
-        for group in (
-            [c for c in l2_passed if c.condition_id in existing_cids],
-            tier_a_cands[:half_limit],
-            tier_b_cands[:half_limit],
-            sorted(l2_passed, key=lambda c: -c.reward.est_daily_usd)[:15],
-        ):
+        if sc.tier_a_only:
+            groups = (
+                [c for c in l2_passed if c.condition_id in existing_cids],
+                tier_a_cands[: sc.max_vol_audit_candidates],
+            )
+        else:
+            tier_b_cands = [
+                c
+                for c in l2_passed
+                if sc.tier_b_min_daily_pool_usd <= c.daily_pool_usd <= sc.tier_b_max_daily_pool_usd
+                and sc.tier_b_min_comp_usd <= c.comp.comp_usd_in_zone <= sc.tier_b_max_comp_usd
+                and c.reward.est_daily_usd >= sc.tier_b_min_est_daily_reward_usd
+            ]
+            tier_b_cands.sort(key=lambda c: -c.reward.est_daily_usd)
+            half_limit = max(15, sc.max_vol_audit_candidates // 2)
+            groups = (
+                [c for c in l2_passed if c.condition_id in existing_cids],
+                tier_a_cands[:half_limit],
+                tier_b_cands[:half_limit],
+                sorted(l2_passed, key=lambda c: -c.reward.est_daily_usd)[:15],
+            )
+
+        for group in groups:
             for c in group:
                 if c.condition_id not in seen_audit:
                     seen_audit.add(c.condition_id)
@@ -825,12 +1073,17 @@ class MarketScanner:
             existing_slots=existing_slots,
             cfg=self.cfg,
             now_utc=now_utc,
+            available_cash_usd=avail_cash,
         )
         for k, v in sel_skips.items():
             skip_counts[k] = skip_counts.get(k, 0) + v
 
+        allocated_cap = round(sum(float(c.allocated_slot_capital_usd) for c in selected), 2)
+        idle_reserve = round(max(0.0, avail_cash - allocated_cap), 2)
+
         stats = {
             "scanned_at": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "tier_a_only": bool(sc.tier_a_only),
             "sampling_markets_total": len(raw_markets),
             "pre_filtered": len(pre_filtered),
             "gamma_passed": len(gamma_passed),
@@ -839,6 +1092,8 @@ class MarketScanner:
             "selected_count": len(selected),
             "tier_a_count": sum(1 for c in selected if c.tier == "TIER_A"),
             "tier_b_count": sum(1 for c in selected if c.tier == "TIER_B"),
+            "allocated_capital_usd": allocated_cap,
+            "idle_cash_reserve_usd": idle_reserve,
             "rotated_out": len(rotated_out),
             "est_total_daily_usd": round(sum(c.reward.est_daily_usd for c in selected), 2),
             "skips": skip_counts,

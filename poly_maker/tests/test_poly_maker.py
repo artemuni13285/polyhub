@@ -503,19 +503,47 @@ def test_scanner_filters_sports_short_crypto_72h_vol_and_event_uniqueness() -> N
     _, max_t, _ = analyze_72h_volatility(pts_toxic, now_utc=now)
     assert max_t == pytest.approx(0.06)
 
-    # Build 4 Tier-A candidates (2 share same event_slug!) + 2 Tier-B candidates -> must pick 3 unique Tier-A + 2 Tier-B
+    # Build deep Tier-A + thin Tier-B candidates under strict TIER_A_ONLY mode (default on MakerConfig)
     cfg = MakerConfig()
-    book = parse_orderbook(_make_raw_book("tok", [(0.48, 60000), (0.495, 1000)], [(0.52, 60000), (0.505, 1000)]))
-    assert book is not None
-    quote = compute_equal_share_quote(midpoint=0.50, max_spread_usd=0.045, tick_size=0.001, min_size=100, slot_capital_usd=1000.0)
-    comp_a = compute_book_competition(book, max_spread_usd=0.045, min_size=100)
-    book_b = parse_orderbook(_make_raw_book("tokb", [(0.48, 8000), (0.495, 500)], [(0.52, 8000), (0.505, 500)]))
-    assert book_b is not None
-    comp_b = compute_book_competition(book_b, max_spread_usd=0.045, min_size=100)
+    assert cfg.scanner.tier_a_only is True
+    assert cfg.scanner.tier_a_min_comp_buffer_usd == pytest.approx(80000.0)
+    assert cfg.scanner.max_rewards_min_size == pytest.approx(500.0)
 
-    def _cand(cid: str, ev: str, pool: float, comp_m, max_j: float, j2: int, est_d: float) -> CandidateMarket:
-        rew = estimate_rewards_for_quote(quote, book_comp=comp_m, daily_pool_usd=pool, max_spread_usd=0.045, min_size=100)
-        rew.est_daily_usd = est_d
+    # Deep $100k+ Tier-A book vs $85k Tier-A book vs crowded $450k low-yield book vs thin $25k Tier-B book
+    book_100k = parse_orderbook(_make_raw_book("tok100", [(0.48, 120000), (0.495, 10000)], [(0.52, 120000), (0.505, 10000)]))
+    book_85k = parse_orderbook(_make_raw_book("tok85", [(0.48, 86000), (0.495, 1000)], [(0.52, 86000), (0.505, 1000)]))
+    book_crowded = parse_orderbook(_make_raw_book("tokcrowd", [(0.48, 350000), (0.495, 20000)], [(0.52, 350000), (0.505, 20000)]))
+    book_thin = parse_orderbook(_make_raw_book("tokb", [(0.48, 15000), (0.495, 500)], [(0.52, 15000), (0.505, 500)]))
+    assert book_100k is not None and book_85k is not None and book_crowded is not None and book_thin is not None
+    comp_100k = compute_book_competition(book_100k, max_spread_usd=0.045, min_size=100)
+    comp_85k = compute_book_competition(book_85k, max_spread_usd=0.045, min_size=100)
+    comp_crowded = compute_book_competition(book_crowded, max_spread_usd=0.045, min_size=100)
+    comp_thin = compute_book_competition(book_thin, max_spread_usd=0.045, min_size=100)
+    assert comp_100k.comp_usd_in_zone >= 100000.0
+    assert 80000.0 <= comp_85k.comp_usd_in_zone < 100000.0
+    assert comp_crowded.comp_usd_in_zone >= 300000.0
+    assert comp_thin.comp_usd_in_zone < 80000.0
+
+    def _cand(
+        cid: str,
+        ev: str,
+        pool: float,
+        bk,
+        comp_m,
+        max_j: float,
+        j2: int,
+        min_sz: float = 100.0,
+    ) -> CandidateMarket:
+        q = compute_equal_share_quote(
+            midpoint=bk.midpoint,
+            max_spread_usd=0.045,
+            tick_size=0.001,
+            min_size=min_sz,
+            slot_capital_usd=1650.0,
+            best_bid=bk.best_bid,
+            best_ask=bk.best_ask,
+        )
+        rew = estimate_rewards_for_quote(q, book_comp=comp_m, daily_pool_usd=pool, max_spread_usd=0.045, min_size=min_sz)
         return CandidateMarket(
             condition_id=cid,
             event_slug=ev,
@@ -529,7 +557,7 @@ def test_scanner_filters_sports_short_crypto_72h_vol_and_event_uniqueness() -> N
             neg_risk=False,
             neg_risk_market_id="",
             tick_size=0.001,
-            rewards_min_size=100.0,
+            rewards_min_size=min_sz,
             rewards_max_spread=0.045,
             daily_pool_usd=pool,
             volume_24h_usd=20000.0,
@@ -537,9 +565,9 @@ def test_scanner_filters_sports_short_crypto_72h_vol_and_event_uniqueness() -> N
             fee_type="zero_fees",
             fee_rate=0.0,
             fee_exponent=1.0,
-            book=book,
+            book=bk,
             comp=comp_m,
-            quote=quote,
+            quote=q,
             reward=rew,
             vol_points_72h=72,
             max_1h_jump_72h=max_j,
@@ -547,21 +575,194 @@ def test_scanner_filters_sports_short_crypto_72h_vol_and_event_uniqueness() -> N
         )
 
     cands = [
-        _cand("a1", "fed-june-2027", 500.0, comp_a, 0.015, 0, 8.0),
-        _cand("a1_dup", "fed-june-2027", 450.0, comp_a, 0.012, 0, 7.5),  # same event_slug -> blocked!
-        _cand("a2", "us-pres-2028", 400.0, comp_a, 0.010, 0, 6.0),
-        _cand("a3", "eu-rates-2027", 300.0, comp_a, 0.020, 1, 5.0),
-        _cand("b1", "figure-ai-2028", 60.0, comp_b, 0.020, 1, 9.5),
-        _cand("b2", "openai-ipo-2027", 50.0, comp_b, 0.030, 2, 8.2),
-        _cand("toxic", "wild-market", 200.0, comp_b, 0.060, 5, 25.0),  # fails 72h vol!
+        _cand("a1_france_ms300", "france-2027", 500.0, book_100k, comp_100k, 0.010, 0, min_sz=300.0),  # min_size=300 -> UNLOCKED!
+        _cand("a1_dup", "france-2027", 480.0, book_100k, comp_100k, 0.010, 0, min_sz=200.0),  # duplicate event_slug -> blocked!
+        _cand("a2_85k", "us-pres-2028", 400.0, book_85k, comp_85k, 0.020, 1, min_sz=200.0),  # $85k comp -> Tier-A (after $100k+)
+        _cand("a_low_yield", "low-yield-fed", 200.0, book_crowded, comp_crowded, 0.005, 0, min_sz=100.0),  # est < $1.00/d even at $1,650 -> rejected!
+        _cand("a_ms_600", "too-big-minsize", 600.0, book_100k, comp_100k, 0.005, 0, min_sz=600.0),  # min_size > 500 -> rejected!
+        _cand("b1_thin", "b200-rental", 285.0, book_thin, comp_thin, 0.015, 0, min_sz=200.0),  # comp < $80k -> NEVER selected!
+        _cand("b2_thin", "h100-rental", 80.0, book_thin, comp_thin, 0.015, 0, min_sz=200.0),  # pool < $150 & thin -> NEVER selected!
+        _cand("toxic", "wild-market", 600.0, book_100k, comp_100k, 0.040, 3, min_sz=100.0),  # fails 72h vol!
     ]
-    selected, _, _ = select_maker_basket(audited_candidates=cands, existing_slots=[], cfg=cfg, now_utc=now)
-    assert len(selected) == 5
-    assert sum(1 for c in selected if c.tier == "TIER_A") == 3
-    assert sum(1 for c in selected if c.tier == "TIER_B") == 2
-    assert len({c.event_slug for c in selected}) == 5  # strictly 1 per event_slug!
+    # Also include an old thin Tier-B slot in existing_slots (no inventory) -> MUST be rotated out!
+    existing = [{"slot_index": 1, "condition_id": "b1_thin", "question": "Old B200", "tier": "TIER_B", "inv_yes_shares": 0.0, "inv_no_shares": 0.0}]
+    selected, rotated_out, _ = select_maker_basket(
+        audited_candidates=cands,
+        existing_slots=existing,
+        cfg=cfg,
+        now_utc=now,
+        available_cash_usd=4843.23,
+    )
+    # Only 2 strict Tier-A markets qualify -> NEVER backfills with Tier-B, allocates $1,650/slot (idle cash stays in reserve)!
+    assert len(selected) == 2
+    assert all(c.tier == "TIER_A" for c in selected)
+    assert [c.condition_id for c in selected] == ["a1_france_ms300", "a2_85k"]  # $100k+ prioritized first!
+    assert all(c.allocated_slot_capital_usd == pytest.approx(1650.0) for c in selected)
+    assert sum(c.allocated_slot_capital_usd for c in selected) == pytest.approx(3300.0)
+    assert all(c.reward.est_daily_usd >= 1.00 for c in selected)
+    assert any(r["condition_id"] == "b1_thin" for r in rotated_out)
+    assert "b1_thin" not in {c.condition_id for c in selected}
+    assert "b2_thin" not in {c.condition_id for c in selected}
+    assert "a_low_yield" not in {c.condition_id for c in selected}
+    assert "a_ms_600" not in {c.condition_id for c in selected}
     assert "a1_dup" not in {c.condition_id for c in selected}
     assert "toxic" not in {c.condition_id for c in selected}
+
+    # Verify dynamic split when 3 strict Tier-A markets share $4,843.23 -> $1,614.41 each (<= cash_usd strictly)
+    cands_3 = cands + [_cand("a3_100k", "dem-pres-2028", 650.0, book_100k, comp_100k, 0.015, 1, min_sz=200.0)]
+    sel3, _, _ = select_maker_basket(
+        audited_candidates=cands_3,
+        existing_slots=[],
+        cfg=cfg,
+        now_utc=now,
+        available_cash_usd=4843.23,
+    )
+    assert len(sel3) == 3
+    assert all(c.tier == "TIER_A" for c in sel3)
+    assert all(c.allocated_slot_capital_usd == pytest.approx(1614.41) for c in sel3)
+    assert round(sum(c.allocated_slot_capital_usd for c in sel3), 2) <= 4843.23
+
+
+def test_circuit_breaker_suppresses_retrigger_during_cooldown_and_waits_45s_before_settled_unload(
+    tmp_path: Path,
+) -> None:
+    """Reproduces the 2026-12-29 18:39:46Z sweep:
+    1) CB fires ONCE on initial jump and is suppressed for the entire 30m COOLDOWN (no 6-19ms re-fires).
+    2) Toxic fill inside +500ms cancel race enters UNLOADING_WAIT for 45s instead of dumping at t+6ms into vacuum.
+    3) After 45s, exits at the recovered best_bid with feeSchedule (`ADVERSE_UNLOAD_SETTLED`) and accounting_ok=True.
+    4) Early breakeven recovery before 45s exits immediately at breakeven.
+    """
+
+    async def _run() -> None:
+        t0 = datetime(2026, 12, 29, 18, 39, 40, tzinfo=timezone.utc)
+        clock = [t0]
+        cfg = MakerConfig(db_path=str(tmp_path / "maker_wait45.db"))
+        cfg.risk.unload_settle_delay_sec = 45
+        db = MakerDB(cfg.db_path)
+        await db.connect(initial_balance_usd=5000.0)
+
+        class _DummyAPI:
+            http_429_count = 0
+            http_5xx_count = 0
+
+        engine = MakerEngine(cfg=cfg, db=db, api=_DummyAPI(), now_fn=lambda: clock[0])  # type: ignore[arg-type]
+        mkt_row = {
+            "slot_index": 1,
+            "condition_id": "0xsw1",
+            "event_slug": "deep-tier-a-sweep",
+            "event_title": "Deep Tier-A",
+            "question": "Deep Tier-A Market?",
+            "tier": "TIER_A",
+            "yes_token_id": "tok_sw_y",
+            "no_token_id": "tok_sw_n",
+            "end_date": "2027-06-30T00:00:00Z",
+            "tick_size": 0.01,
+            "rewards_min_size": 200.0,
+            "rewards_max_spread": 0.045,
+            "daily_pool_usd": 400.0,
+            "fee_type": "economics_fees",
+            "fee_rate": 0.01,
+            "fee_exponent": 1.0,
+            "slot_capital_usd": 1000.0,
+            "midpoint": 0.175,
+            "best_bid": 0.17,
+            "best_ask": 0.18,
+            "spread_usd": 0.01,
+            "status": "QUOTING",
+        }
+        await db.upsert_market_slot(mkt_row, now_iso=t0.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        await engine.load_existing_markets()
+        meta = await engine.ensure_tier_a_clean_epoch_meta(now_iso=t0.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        assert meta["tier_a_clean_start_ts"] == t0.strftime("%Y-%m-%dT%H:%M:%SZ")
+        assert meta["tier_a_clean_start_equity"] == "5000.00"
+
+        # Seed resting quotes at mid=0.175 (yes_bid=0.15, no_bid=0.80 -> yes_ask=0.20, 1052 sh)
+        async with engine._lock:
+            await engine._process_price_update_locked("0xsw1", best_bid=0.17, best_ask=0.18, now_utc=clock[0])
+        ords = engine.adapter.get_active_orders("0xsw1")
+        assert len(ords) == 2
+
+        # t+6.553s: first WS sweep tick moves mid 0.175 -> 0.205 (+3.0c) -> CB #1 fires ONCE, starts +500ms cancel race
+        clock[0] = t0 + timedelta(seconds=6, milliseconds=553)
+        async with engine._lock:
+            r_cb1 = await engine._process_price_update_locked("0xsw1", best_bid=0.19, best_ask=0.22, now_utc=clock[0])
+        assert r_cb1["circuit_breaker"] is True
+        assert engine.circuit_breaker.is_in_cooldown("0xsw1", clock[0]) is True
+
+        # t+6.589s (+36ms inside cancel_race_500ms!): book spikes to 0.24 / 0.28 (NO bid vacuum = 0.72)
+        # Toxic fill lands (NO @ 0.80), CB MUST NOT re-fire, and position MUST enter UNLOADING_WAIT (NOT sell @ 0.72!)
+        clock[0] = t0 + timedelta(seconds=6, milliseconds=589)
+        async with engine._lock:
+            r_fill = await engine._process_price_update_locked("0xsw1", best_bid=0.24, best_ask=0.28, now_utc=clock[0])
+        assert r_fill["fills"] == 1
+        assert r_fill["circuit_breaker"] is False  # NO repeated CB trigger during cooldown!
+        assert r_fill["unloaded_pnl"] == 0.0  # NO instant 6ms dump into vacuum!
+        assert engine.is_in_unload_wait("0xsw1") is True
+        assert len(await db.get_open_positions()) == 1
+
+        # Verify DB status is UNLOADING_WAIT and only 1 CIRCUIT_BREAKER row was recorded
+        cur_cb = await db.conn.execute("SELECT COUNT(*) FROM skipped_signals WHERE reason = 'CIRCUIT_BREAKER'")
+        assert int((await cur_cb.fetchone())[0]) == 1
+        mkt_wait = (await db.get_active_markets())[0]
+        assert mkt_wait["status"] == "UNLOADING_WAIT"
+
+        # t+6.600s & t+26s (still < 45s): repeated wild ticks MUST NOT re-trigger CB or unload early
+        clock[0] = t0 + timedelta(seconds=26)
+        async with engine._lock:
+            r_mid = await engine._process_price_update_locked("0xsw1", best_bid=0.21, best_ask=0.24, now_utc=clock[0])
+        assert r_mid["circuit_breaker"] is False
+        assert r_mid["unloaded_pnl"] == 0.0
+        assert len(await db.get_open_positions()) == 1
+
+        # t+52s (>= 45s after t+6.589s): book recovered to 0.21 / 0.22 (NO bid = 0.78!) -> ADVERSE_UNLOAD_SETTLED @ 0.78!
+        clock[0] = t0 + timedelta(seconds=52)
+        async with engine._lock:
+            r_settle = await engine._process_price_update_locked("0xsw1", best_bid=0.21, best_ask=0.22, now_utc=clock[0])
+        assert r_settle["unloaded_pnl"] < 0.0
+        assert r_settle["unloaded_pnl"] > -30.0  # ~ -$22.85 (@0.78 - fee) instead of -$84.16 (@0.72)!
+        assert engine.is_in_unload_wait("0xsw1") is False
+        assert len(await db.get_open_positions()) == 0
+
+        cur_tr = await db.conn.execute(
+            "SELECT action, price, fee_usd, note FROM trades_log WHERE action = 'ADVERSE_UNLOAD' ORDER BY id DESC LIMIT 1"
+        )
+        tr = await cur_tr.fetchone()
+        assert tr is not None
+        assert float(tr["price"]) == pytest.approx(0.78)
+        assert float(tr["fee_usd"]) > 0.0  # economics_fees applied!
+        assert "ADVERSE_UNLOAD_SETTLED" in str(tr["note"])
+        assert (await db.check_accounting())["accounting_ok"] is True
+
+        # Early breakeven recovery before 45s: open NO @ 0.80, trigger wait at bid=0.74, bounce to bid=0.81 at +10s
+        t_be = t0 + timedelta(minutes=40)  # cooldown expired
+        clock[0] = t_be
+        mkt_cur = (await db.get_active_markets())[0]
+        await db.record_toxic_fill(market=mkt_cur, side="NO", price=0.80, shares=200.0, note="test_be", now_iso=t_be.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        await engine.load_existing_markets()
+        async with engine._lock:
+            # Drop bid to 0.74 (-6c <= -5c) -> enters UNLOADING_WAIT
+            await engine._process_price_update_locked("0xsw1", best_bid=0.25, best_ask=0.26, now_utc=clock[0])
+        assert engine.is_in_unload_wait("0xsw1") is True
+        clock[0] = t_be + timedelta(seconds=10)  # < 45s, price bounces so NO bid = 0.81 (net > cost)
+        async with engine._lock:
+            r_be = await engine._process_price_update_locked("0xsw1", best_bid=0.18, best_ask=0.19, now_utc=clock[0])
+        assert r_be["unloaded_pnl"] > 0.0
+        assert engine.is_in_unload_wait("0xsw1") is False
+        assert (await db.check_accounting())["accounting_ok"] is True
+
+        # Verify pure VolatilityCircuitBreaker does not re-trigger during cooldown
+        cb_unit = VolatilityCircuitBreaker(window_seconds=60, jump_threshold_usd=0.02, cooldown_minutes=30)
+        assert cb_unit.observe_midpoint("m", 0.50, t0).triggered is False
+        assert cb_unit.observe_midpoint("m", 0.53, t0 + timedelta(seconds=1)).triggered is True
+        assert cb_unit.observe_midpoint("m", 0.57, t0 + timedelta(seconds=1, milliseconds=15)).triggered is False
+        assert cb_unit.observe_midpoint("m", 0.45, t0 + timedelta(minutes=10)).triggered is False
+        # After 30m cooldown expires: baseline starts clean, next 3c jump CAN trigger again
+        assert cb_unit.observe_midpoint("m", 0.45, t0 + timedelta(minutes=32)).triggered is False
+        assert cb_unit.observe_midpoint("m", 0.48, t0 + timedelta(minutes=32, seconds=5)).triggered is True
+
+        await db.close()
+
+    asyncio.run(_run())
 
 
 def test_inventory_skew_cap_unloading_ws_parsing_and_paper_only_guard(tmp_path: Path) -> None:

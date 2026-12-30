@@ -213,22 +213,29 @@ class TestSQLiteAccounting(unittest.IsolatedAsyncioTestCase):
         cfg = load_config("config.json")
         self.assertEqual(len(cfg.tracked_wallets), 35)
         self.assertEqual(cfg.sizing_mode, "percent")
-        self.assertAlmostEqual(cfg.trade_size_pct, 0.035)
-        self.assertAlmostEqual(cfg.max_usd_per_market_pct, 0.035)
+        self.assertAlmostEqual(cfg.trade_size_pct, 0.03)
+        self.assertAlmostEqual(cfg.max_usd_per_market_pct, 0.03)
         self.assertEqual(cfg.max_buys_per_market, 1)
         self.assertAlmostEqual(cfg.max_event_exposure_pct, 0.07)
+        self.assertEqual(cfg.max_positions_per_whale_per_event, 1)
+        self.assertAlmostEqual(cfg.whale_event_cooldown_hours, 24.0)
+        self.assertAlmostEqual(cfg.whale_daily_loss_limit_pct, 4.5)
+        self.assertEqual(cfg.whale_consecutive_loss_limit, 3)
+        self.assertAlmostEqual(cfg.whale_cooldown_hours, 20.0)
         self.assertAlmostEqual(cfg.min_whale_price, 0.40)
         self.assertAlmostEqual(cfg.max_whale_price, 0.65)
         self.assertAlmostEqual(cfg.max_drawdown_pct, 30.0)
+        self.assertTrue(cfg.ks_debounce_fact_drawdown)
         self.assertIsNone(cfg.hard_max_order_usd)
         self.assertEqual(cfg.min_order_usd, 5.0)
         self.assertEqual(cfg.max_days_to_resolution, 30.0)
-        self.assertEqual(cfg.max_open_positions_per_whale, 5)
+        self.assertEqual(cfg.max_open_positions_per_whale, 3)
         self.assertTrue(all(w.category for w in cfg.tracked_wallets))
-        # Audit 2026-12-29 rotation (8 EVICT -> 8 ADD_PAPER): 5 kept + 8 new = 13/35 active
-        self.assertEqual(sum(1 for w in cfg.tracked_wallets if w.is_active), 13)
+        # Paper 2026-12-30: Limousin paused in Paper only -> 4 kept + 8 new = 12/35 active
+        self.assertEqual(sum(1 for w in cfg.tracked_wallets if w.is_active), 12)
         by_name = {w.label.split(" · ")[0]: w for w in cfg.tracked_wallets}
         for evicted_name in (
+            "Limousin",
             "CORGII",
             "Liquidifier",
             "WarriorPooh",
@@ -244,8 +251,8 @@ class TestSQLiteAccounting(unittest.IsolatedAsyncioTestCase):
             "iagoWFLD",
             "Ticklepickles4444",
         ):
-            self.assertFalse(by_name[evicted_name].is_active, f"{evicted_name} must be disabled")
-        for kept_name in ("Limousin", "skk1ch", "0xb14d_nba", "JhonAlexanderHinestroza", "cosmicxbt"):
+            self.assertFalse(by_name[evicted_name].is_active, f"{evicted_name} must be disabled in Paper")
+        for kept_name in ("skk1ch", "0xb14d_nba", "JhonAlexanderHinestroza", "cosmicxbt"):
             self.assertTrue(by_name[kept_name].is_active, f"{kept_name} must remain active")
         for new_non_sport in ("willsom", "perfectnostalgia", "lamyk", "QR1", "Crypto-Joe"):
             w = by_name[new_non_sport]
@@ -327,13 +334,13 @@ class TestSQLiteAccounting(unittest.IsolatedAsyncioTestCase):
                 cfg.tracked_wallets + [_WC(address="0xdead00000000000000000000000000000000beef", label="Dormant")],
                 now_ts=1797000005,
             )
-            self.assertEqual(len(await db.get_active_wallets()), 14)
+            self.assertEqual(len(await db.get_active_wallets()), 13)
             active_after_prune = await db.sync_tracked_wallets(cfg.tracked_wallets, now_ts=1797000010)
-            self.assertEqual(len(active_after_prune), 13)
+            self.assertEqual(len(active_after_prune), 12)
 
             wstats = await db.get_wallet_stats("poly_copy")
-            # 13 active tracked wallets + 2 disabled wallets with historical trades (COMEONDUDE, Richidd) = 15 entries
-            self.assertEqual(len(wstats), 15)
+            # 12 active tracked wallets + 2 disabled wallets with historical trades (COMEONDUDE, Richidd) = 14 entries
+            self.assertEqual(len(wstats), 14)
             self.assertEqual(wstats[0]["label"], "COMEONDUDE · Спорт")
             self.assertAlmostEqual(wstats[0]["realized_pnl_usd"], 58.5, places=4)
             self.assertEqual(wstats[0]["skip_slippage"], 1)
